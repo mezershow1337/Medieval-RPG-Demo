@@ -627,7 +627,7 @@ def build_cells():
                 pts = [(math.sin(a) * L * s, y0 + math.cos(a) * L * s) for s in (q / 5 for q in range(6))]
                 fl.line(pts, 0.012, 0.007, 0.001, (156, 162, 148))
                 for (px, py) in pts[1:]:
-                    fl.disc((px, py - 0.015), 0.02, 0.002, (192, 180, 116) if rnd.random() < 0.7 else (170, 168, 130), 7)
+                    fl.disc((px, py - 0.015), 0.017, 0.002, (164, 160, 118) if rnd.random() < 0.7 else (150, 156, 132), 7)
 
     for name, f in [("sage", sage), ("wormwood", wormwood), ("yarrow", yarrow), ("plantain", plantain), ("mallow", mallow),
                     ("mint", mint), ("comfrey", comfrey), ("henbane", henbane), ("woad", woad), ("inula", inula),
@@ -1075,7 +1075,7 @@ def m_artemisia(rnd):
         p.tube(pts, 0.005, 0.0025, stem, ph)
         alternate_leaves(p, pts, leaf, rnd, ph, 10, 0.09, 0.075, 0.06, 0.62, droop=0.35, up=0.35, shrink=0.5)
         c, dd = along(pts, 0.62)
-        p.cross(c, h * 0.42, 0.14, rect_of("sp_wormwood"), ph, rnd.uniform(0, 3), lean=(dd.x * 0.5, dd.y * 0.5, 1.0))
+        p.cross(c, h * 0.34, 0.1, rect_of("sp_wormwood"), ph, rnd.uniform(0, 3), lean=(dd.x * 0.5, dd.y * 0.5, 1.0))
     return p, H
 
 
@@ -1306,6 +1306,12 @@ def build_models(out_dir, only=None):
             continue
         for v in range(VARIANTS):
             rnd = random.Random(7000 + i * 101 + v * 13)
+            nm = f"herb_{name}_{v}"
+            # Старые объекты/сетки с этим именем мешают: Blender дал бы новой сетке суффикс .001.
+            for ob in [o for o in bpy.data.objects if o.name == nm or o.name.startswith(nm + ".")]:
+                bpy.data.objects.remove(ob, do_unlink=True)
+            for me in [m for m in bpy.data.meshes if m.name == nm or m.name.startswith(nm + ".")]:
+                bpy.data.meshes.remove(me)
             plant, h = fn(rnd)
             me = plant.to_mesh(f"herb_{name}_{v}")
             ob = bpy.data.objects.new(me.name, me)
