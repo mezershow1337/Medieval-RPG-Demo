@@ -902,6 +902,10 @@ class Plant:
 
     def to_mesh(self, name):
         bmesh.ops.recalc_face_normals(self.bm, faces=self.bm.faces)
+        # Гладкие нормали: сложенный по жилке лист и круглый стебель без граней (снизу широкие
+        # листья мальвы и окопника читались плоскими многоугольниками).
+        for f in self.bm.faces:
+            f.smooth = True
         me = bpy.data.meshes.new(name)
         self.bm.to_mesh(me)
         self.bm.free()
