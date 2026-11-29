@@ -435,7 +435,7 @@ fn spawn_remote_shield(p: &mut ChildSpawnerCommands, kind: ShieldKind) {
 }
 
 /// Где левая рука держит щит (ремни на обратной стороне).
-const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
+pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
 
 fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot) {
     let pos: Vec3 = snap.pos.into();
@@ -1276,7 +1276,7 @@ fn animate_remote(
         let crouch_target = if r.crouching { 1.0 } else { 0.0 };
         r.crouch += (crouch_target - r.crouch) * (1.0 - (-10.0 * dt).exp());
 
-        let (want_hilt, want_dir) = combat::weapon_pose(&r.fighter.action, r.fighter.weapon, now);
+        let (want_hilt, want_dir) = combat::shown_weapon_pose(&r.fighter.action, r.fighter.weapon, r.fighter.has_shield, now);
         // Сглаживаем смену фаз (комбо, отбитый удар, снимок сервера пришёл с опозданием).
         let k = 1.0 - (-30.0 * dt).exp();
         let (hilt, dir) = match r.weapon_smooth {
