@@ -679,11 +679,12 @@ pub fn bed(b: &mut Builder, r: Rect) {
     // Шерстяное одеяло, сложенное в ногах, и подушка в изголовье (у стены с меньшим x/z).
     let along_x = r.w() > r.d();
     let (foot, head) = if along_x {
-        (Rect::new(r.x1 - r.w() * 0.4, r.z0 + 0.06, r.x1 - 0.08, r.z1 - 0.06), Rect::new(r.x0 + 0.1, r.z0 + 0.14, r.x0 + 0.5, r.z1 - 0.14))
+        (Rect::new(r.x1 - r.w() * 0.66, r.z0 + 0.03, r.x1 - 0.05, r.z1 - 0.03), Rect::new(r.x0 + 0.1, r.z0 + 0.14, r.x0 + 0.5, r.z1 - 0.14))
     } else {
-        (Rect::new(r.x0 + 0.06, r.z1 - r.d() * 0.4, r.x1 - 0.06, r.z1 - 0.08), Rect::new(r.x0 + 0.14, r.z0 + 0.1, r.x1 - 0.14, r.z0 + 0.5))
+        (Rect::new(r.x0 + 0.03, r.z1 - r.d() * 0.66, r.x1 - 0.03, r.z1 - 0.05), Rect::new(r.x0 + 0.14, r.z0 + 0.1, r.x1 - 0.14, r.z0 + 0.5))
     };
-    pillow(b, Mat::Felt, foot, MATTRESS_TOP - 0.01, 0.07);
+    // Войлочное одеяло на две трети тюфяка: голый тюфяк в полутьме читался белой доской.
+    pillow(b, Mat::Felt, foot, MATTRESS_TOP - 0.02, 0.06);
     pillow(b, Mat::Canvas, head, MATTRESS_TOP - 0.01, 0.12);
     let along = if along_x { Vec3::X } else { Vec3::Z };
     b.bed(r.center(0.62), along);
@@ -898,7 +899,8 @@ pub fn hearth(b: &mut Builder, p: Vec3) {
         stone(b, mat, p + Vec3::new(a.cos() * r, size * 0.45, a.sin() * r), size, &mut rng);
     }
     embers(b, p, 0.32, &mut rng);
-    hidden(b, p - Vec3::new(0.6, 0.0, 0.6), p + Vec3::new(0.6, 0.2, 0.6));
+    // Без коллизии, как и раньше: камни по колено не выше ступеньки, а места (грот, дом)
+    // часто ставят точку прямо у очага.
 }
 
 /// Зола и сажа под костром: неровное пятно (не круг), к краю светлее.
@@ -1269,10 +1271,24 @@ pub fn awning(b: &mut Builder, a: Vec3, c: Vec3, out: Vec3, depth: f32, h: f32) 
 pub fn awning_of(b: &mut Builder, a: Vec3, c: Vec3, out: Vec3, depth: f32, h: f32, cloth: Mat) {
     let low = h - 0.5;
     let p = [a + Vec3::Y * h, c + Vec3::Y * h, c + out * depth + Vec3::Y * low, a + out * depth + Vec3::Y * low];
-    // Полотно натянуто — по нему, как по крыше, не провалиться.
+    // Полотно натянуто — по нему, как по крыше, не провалиться. Ткань провисает между стеной и
+    // передней жердью и чуть волнится вдоль (а не ровная доска), с обеих сторон.
+    let (nu, nv) = (((c - a).length() / 0.4).ceil().max(2.0) as usize, 5usize);
+    let at = |i: usize, j: usize| {
+        let (u, v) = (i as f32 / nu as f32, j as f32 / nv as f32);
+        let back = p[0] + (p[1] - p[0]) * u;
+        let front = p[3] + (p[2] - p[3]) * u;
+        let wave = (u * nu as f32 * 0.5 * std::f32::consts::PI).sin() * 0.015;
+        back + (front - back) * v - Vec3::Y * ((depth * 0.035 + wave) * 4.0 * v * (1.0 - v))
+    };
     b.roof(cloth, |m| {
-        m.quad(p, Vec3::Y + out * 0.3);
-        m.quad(p, -Vec3::Y - out * 0.3);
+        for i in 0..nu {
+            for j in 0..nv {
+                let q = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                m.quad(q, Vec3::Y + out * 0.3);
+                m.quad([q[1], q[0], q[3], q[2]], -Vec3::Y - out * 0.3);
+            }
+        }
     });
     let m = b.mesh(cloth);
     // Подзор: полотно свисает с переднего края полосой с вырезами-«языками».
@@ -1292,13 +1308,15 @@ pub fn awning_of(b: &mut Builder, a: Vec3, c: Vec3, out: Vec3, depth: f32, h: f3
     // Жерди — от земли под каждой (а не от нуля мира: у моря земля ниже нуля, и жерди
     // уходили в небо): в своих координатах постройки земля — уровень `a`/`c`, в мировых — рельеф.
     let local = b.local;
-    let w = b.mesh(Mat::Wood);
     for (q, base) in [(p[2], c.y), (p[3], a.y)] {
         let foot = if local { base } else { crate::level::ground_y(q.x, q.z).min(base) };
-        w.beam(Vec3::new(q.x, foot - 0.15, q.z), q, 0.04, 0.04, Vec3::X);
+        pole(b, Vec3::new(q.x, foot - 0.15, q.z), q + Vec3::Y * 0.06, 0.045);
     }
-    // Жердь по переднему краю, на ней натянуто полотно.
-    w.beam(p[3] + out * 0.02, p[2] + out * 0.02, 0.03, 0.03, Vec3::Y);
+    // Жердь по переднему краю, на ней натянуто полотно; к стене — по жерди на краях.
+    pole(b, p[3] + out * 0.02 - Vec3::Y * 0.03, p[2] + out * 0.02 - Vec3::Y * 0.03, 0.035);
+    for (e, f) in [(p[0], p[3]), (p[1], p[2])] {
+        pole(b, e - Vec3::Y * 0.03, f - Vec3::Y * 0.03, 0.025);
+    }
 }
 
 // ---------------- растения ----------------

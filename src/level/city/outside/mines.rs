@@ -482,7 +482,8 @@ fn mine(b: &mut Builder) {
     models::face_cliff(b, mx, y, fz, x0, x1, brow);
     // Бока выемки смотрят внутрь (на площадку), иначе снаружи видна щель в небо.
     for (x, n) in [(x0, Vec3::X), (x1, Vec3::NEG_X)] {
-        let lo = |p: Vec2| ground_y(p.x, p.y).min(inner_y(p.x, p.y));
+        // До уступа низ борта — пол площадки: иначе между полом и рельефом у кромки щель в небо.
+        let lo = |p: Vec2| { let g = ground_y(p.x, p.y).min(inner_y(p.x, p.y)); if p.y < fz { g.min(models::yard_y(p.x, p.y) - 0.05) } else { g } };
         let hi = |p: Vec2| ground_y(p.x, p.y).max(inner_y(p.x, p.y));
         // Две части — до уступа и за ним: иначе квадрат через линию уступа срезает угол (щель).
         for (za, zb) in [(hole.z0, fz - 0.001), (fz + 0.001, hole.z1)] {
@@ -703,7 +704,8 @@ fn knoll_dressing(b: &mut Builder, rng: &mut Rng) {
     path_ribbon(b, &trail, 1.3);
     path_ribbon(b, &roast_trail(), 1.2);
     // Крепёжный лес у устья: штабель окорённых стоек на подкладках.
-    let ts = g(mx - 6.2, fz - 3.6);
+    // Стоит на полу площадки (он ниже рельефа карты высот — вырез в горке), а не на рельефе.
+    let ts = Vec3::new(mx - 6.2, models::yard_y(mx - 6.2, fz - 3.6), fz - 3.6);
     b.at(ts.x, ts.z);
     for sx in [-1.1f32, 1.1] {
         models::log(b, ts + Vec3::new(sx, 0.07, -0.75), ts + Vec3::new(sx, 0.07, 0.75), 0.075, 0.07, 3000 + (sx > 0.0) as u32);
@@ -1190,4 +1192,28 @@ fn quarry(b: &mut Builder) {
     }
     b.mesh(Mat::Canvas).beam(apex, t + Vec3::Y * 1.2, 0.015, 0.015, Vec3::X);
     pick_tool(b, Vec3::new(c.x - 1.0, y, c.y - 0.3), Vec3::new(c.x - 0.9, y + 1.0, c.y - 0.05), Vec3::X);
+}
+
+#[cfg(test)]
+mod seam_probe {
+    use super::*;
+
+    /// Шов между своей землёй площадки рудника и картой высот вокруг выреза.
+    #[test]
+    #[ignore]
+    fn print_yard_seams() {
+        let hole = mine_hole();
+        let (_, fz) = MINE_FACE;
+        println!("hole {:?} fz {fz} floor {}", hole, mine_floor());
+        for k in 0..=12 {
+            let z = hole.z0 + (fz - hole.z0) * k as f32 / 12.0;
+            for x in [hole.x0, hole.x1] {
+                println!("side x={x:.1} z={z:.1}: yard {:.2} ground_in {:.2} ground_out {:.2}", models::yard_y(x, z), ground_y(x + 0.01, z), ground_y(x - 0.01, z));
+            }
+        }
+        for k in 0..=6 {
+            let x = hole.x0 + hole.w() * k as f32 / 6.0;
+            println!("front x={x:.1}: yard {:.2} ground {:.2}", models::yard_y(x, hole.z0), ground_y(x, hole.z0 - 0.01));
+        }
+    }
 }

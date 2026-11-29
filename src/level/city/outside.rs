@@ -876,7 +876,7 @@ fn campfire(b: &mut Builder, p: Vec3) {
     kit::campfire(b, p, 0.85);
     // Сиденья — брёвна с корой, на земле (концы по рельефу).
     for k in 0..3u32 {
-        let a = k as f32 / 3.0 * TAU + 1.0;
+        let a = k as f32 / 3.0 * TAU + 2.0;
         let c = p + Vec3::new(a.cos(), 0.0, a.sin()) * 2.6;
         let t = Vec3::new(-a.sin(), 0.0, a.cos()) * 0.9;
         let (ya, yc) = (ground_y((c - t).x, (c - t).z), ground_y((c + t).x, (c + t).z));
@@ -1477,4 +1477,26 @@ fn camp_forge(b: &mut Builder, r: Rect, name: &'static str) {
         let l = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
         kit::forge_set(t, name, Vec3::new(l.x0 + 1.3, 0.0, l.cz() + 0.15), Vec3::X, true);
     });
+}
+
+#[cfg(test)]
+mod floor_probe {
+    use super::*;
+
+    /// Высоты полов хижин на террасах (для снимков изнутри).
+    #[test]
+    #[ignore]
+    fn print_hut_floors() {
+        let c = highlands::sites().camp;
+        let hut = Rect::new(c.x - 6.5, c.y - 12.0, c.x + 0.5, c.y - 6.5);
+        println!("shep hut {:?} floor {:.2} ground {:.2}", hut, terrace_levels(hut.inset(-1.0)).1, ground_y(hut.cx(), hut.cz()));
+        let r = fishing::HUT;
+        println!("fish hut {:?} floor {:.2} ground {:.2}", r, terrace_levels(r.inset(-0.8)).1, ground_y(r.cx(), r.cz()));
+        let g = GOTH_VILLAGE;
+        for (dx, dz) in [(-15.0f32, -11.0f32), (2.0, -17.0)] {
+            let p = Vec2::new(g.x + dx, g.z + dz);
+            let r = Rect::new(p.x - 3.7, p.y - 3.7, p.x + 3.7, p.y + 3.7);
+            println!("goth {p:?} floor {:.2} ground {:.2}", terrace_levels(r.inset(-1.2)).1, ground_y(p.x, p.y));
+        }
+    }
 }

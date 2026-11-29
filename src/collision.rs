@@ -316,6 +316,13 @@ impl LevelColliders {
         self.1.ground.as_ref().is_some_and(|g| g.in_hole(x, z))
     }
 
+    /// Есть ли над точкой (x, z) коробка, задевающая высоты `y0..y1` (кровля, перекрытие).
+    /// Землю не смотрит: один проход по ближним коробкам — дёшево, годится для травы.
+    pub fn box_over(&self, x: f32, z: f32, y0: f32, y1: f32) -> bool {
+        let a = Aabb { min: Vec3::new(x, y0, z), max: Vec3::new(x, y1, z) };
+        self.near(a).any(|c| x > c.min.x && x < c.max.x && z > c.min.z && z < c.max.z && c.max.y > y0 && c.min.y < y1)
+    }
+
     /// Коробки, которые могут пересекаться с `a`.
     fn near<'a>(&'a self, a: Aabb) -> impl Iterator<Item = &'a Aabb> + 'a {
         self.near_ids(a).map(move |i| &self.0[i])

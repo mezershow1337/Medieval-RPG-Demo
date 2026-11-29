@@ -707,7 +707,7 @@ pub fn grass_allowed(x: f32, z: f32, y: f32, colliders: &crate::collision::Level
         return false;
     }
     // Под крышей (изба, шалаш, навес) трава не растёт: над точкой в 1–5 м — кровля или перекрытие.
-    !colliders.samples_hit_solid(Vec3::new(x, y + 1.0, z), Vec3::new(x, y + 5.0, z), 9)
+    !colliders.box_over(x, z, y + 1.0, y + 5.0)
 }
 
 /// Меш травы на участке: скрещённые карточки с пучками из атласа (луговой пучок, ковыль,
