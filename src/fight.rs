@@ -468,7 +468,9 @@ fn animate_view_sword(
     shake: Res<Shake>,
     local: Query<(&LocalPlayer, &LocalFighter, Has<crate::swim::Swimming>)>,
     mut camera: Query<&mut Transform, (With<PlayerCamera>, Without<ViewSword>)>,
-    mut sword: Query<(&mut Transform, &mut Visibility, &Children), (With<ViewSword>, Without<PlayerCamera>)>,
+    // Без `Children`: у кулаков модели оружия нет, и без детей сущность иначе выпадала из
+    // запроса — вся рука от первого лица переставала двигаться (кулаков было не видно).
+    mut sword: Query<(&mut Transform, &mut Visibility, Option<&Children>), (With<ViewSword>, Without<PlayerCamera>)>,
     mut blades: Query<(&Blade, &mut MeshMaterial3d<StandardMaterial>)>,
     mut tints: ResMut<crate::rig::BladeTints>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -576,7 +578,7 @@ fn animate_view_sword(
             *gt = g;
         }
     }
-    for c in children.iter() {
+    for &c in children.into_iter().flatten() {
         if let Ok((b, mut m)) = blades.get_mut(c) {
             m.0 = if riposte && hints.0 { assets.blade_red.clone() } else { tints.get(&mut materials, &b.0, f.finish) };
         }
@@ -866,4 +868,26 @@ fn decay_effects(time: Res<Time>, mut banner: ResMut<Banner>, mut flash: ResMut<
     banner.time_left = (banner.time_left - dt).max(0.0);
     flash.0 = (flash.0 - dt * 1.5).max(0.0);
     shake.0 = (shake.0 - dt * 3.0).max(0.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Где на экране (NDC, −1..1) кулак в покое и в стойке от первого лица.
+    fn fist_on_screen(action: &Action) -> Vec2 {
+        let (hilt, dir) = combat::view_weapon_pose(action, combat::WeaponKind::Fists, 0.0);
+        let (hilt, _) = view_framing(hilt, dir);
+        let p = Vec3::new(-0.06, -0.25 + VIEW_LIFT, -0.04) + hilt;
+        let t = 40f32.to_radians().tan();
+        Vec2::new(p.x / (-p.z * t * 16.0 / 9.0), p.y / (-p.z * t))
+    }
+
+    #[test]
+    fn fists_are_in_frame() {
+        for a in [Action::Idle, Action::Guard { t: 1.0 }] {
+            let p = fist_on_screen(&a);
+            assert!(p.x.abs() < 0.9 && p.y.abs() < 0.9, "{a:?}: кулак за краем кадра {p:?}");
+        }
+    }
 }
