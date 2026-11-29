@@ -311,6 +311,8 @@ struct Body {
     /// Повороты костей (кроме корня — его ведёт Transform особи).
     pose: Vec<Quat>,
     sitting: bool,
+    /// Отбрасывает ли сейчас тень (см. [`casts_shadow`]).
+    shadow: bool,
 }
 
 fn spawn_critters(mut commands: Commands, models: Res<FaunaModels>) {
@@ -351,7 +353,7 @@ fn spawn_critters(mut commands: Commands, models: Res<FaunaModels>) {
                 commands.entity(s).insert(Visibility::Hidden);
             }
             let pose = vec![Quat::IDENTITY; model.rest.len()];
-            commands.entity(e).insert(Body { joints, rest: model.rest.clone(), fly, sit, pose, sitting: false });
+            commands.entity(e).insert(Body { joints, rest: model.rest.clone(), fly, sit, pose, sitting: false, shadow: true });
             if kind.is_bird() {
                 commands.entity(e).insert(Bird::new(kind, i as u64));
             } else {
@@ -874,12 +876,32 @@ fn live_birds(
         if far && (t * 7.0 + b.slot.x * 3.0).fract() > 0.5 {
             continue;
         }
+        // Тень — только у низко летящих и сидящих (см. `casts_shadow`).
+        let shadow = casts_shadow(kind, sitting, b.pos.y - ground_or_water(b.pos.x, b.pos.z));
+        if body.shadow != shadow && !matches!(kind, Kind::Swallow | Kind::Bat | Kind::Jackdaw) {
+            body.shadow = shadow;
+            for &e in body.fly.iter().chain(&body.sit) {
+                if shadow {
+                    commands.entity(e).remove::<NotShadowCaster>();
+                } else {
+                    commands.entity(e).insert(NotShadowCaster);
+                }
+            }
+        }
         let pose = if sitting { sit_pose(&b, t) } else { fly_pose(&b) };
         if body.sitting != sitting || body.pose != pose {
             body.sitting = sitting;
             body.pose = pose;
         }
     }
+}
+
+/// Тень птицы видна, только пока птица низко. Солнце — не точка, а диск в полградуса: у птицы
+/// на высоте h край тени размыт на h/108, и чуть выше собственной ширины крыла (~четверть размаха)
+/// тень расплывается в ничто. Карта теней же рисует её резкой: ворона в двадцати метрах над
+/// дорогой давала тёмный «серп» в два метра, а парящий сип — пятно на земле, которого в жизни не бывает.
+fn casts_shadow(kind: Kind, sitting: bool, height: f32) -> bool {
+    sitting || height < kind.flight().span * 11.0
 }
 
 /// Шаг жизни одной птицы.
@@ -1593,6 +1615,15 @@ mod tests {
         for p in &sites[&Kind::Seal].perches {
             assert!(!crate::water::is_water(p.pos.x, p.pos.z));
         }
+    }
+
+    #[test]
+    fn high_birds_cast_no_shadow() {
+        // Сидящая ворона и чайка над самой водой — с тенью; ворона над крышами и парящий сип — без.
+        assert!(casts_shadow(Kind::Crow, true, 0.0));
+        assert!(casts_shadow(Kind::Gull, false, 3.0));
+        assert!(!casts_shadow(Kind::Crow, false, 20.0));
+        assert!(!casts_shadow(Kind::Vulture, false, 70.0));
     }
 
     #[test]

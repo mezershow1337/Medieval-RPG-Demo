@@ -1189,7 +1189,14 @@ fn fragment(
             road_c = mix(road_c, mix(road_c, soil.albedo, 0.45) * vec3<f32>(0.82, 0.8, 0.76), path_k);
             // Подсыпка: ямы и топкие места жители засыпали щебнем, кто как — пятнами.
             let grav = smoothstep(0.35, 0.75, rd.w + (fbm(wp.xz * 1.1 + vec2<f32>(6.1, 0.7)) - 0.5) * 0.5);
-            road_c = mix(road_c, gravel.albedo * vec3<f32>(1.08, 1.04, 0.95), grav * mix(0.85, 0.6, path_k));
+            // Щебень местный, известняк с землёй: не белый, а серо-бурый, и вбит в грунт.
+            let grav_c = mix(gravel.albedo * vec3<f32>(0.84, 0.8, 0.72), dirt.albedo, 0.35);
+            road_c = mix(road_c, grav_c, grav * mix(0.75, 0.55, path_k));
+            // Земля дороги не одного тона: где-то пыль светлее, где-то сырее и темнее
+            // (низины, тень, конский навоз, вытоптанная глина), большими пятнами.
+            let tone = fbm(wp.xz * 0.045 + vec2<f32>(4.2, 1.9));
+            let damp = smoothstep(0.55, 0.78, fbm(wp.xz * 0.19 + vec2<f32>(8.8, 3.1)));
+            road_c = road_c * vec3<f32>(0.86, 0.82, 0.75) * mix(0.84, 1.1, tone) * mix(1.0, 0.72, damp * (1.0 - rut * 0.6));
             // Отдельные камни, вросшие в дорогу.
             let stones = peb_far * smoothstep(0.52, 0.72, fbm(wp.xz * 0.9 + vec2<f32>(2.1, 4.4))) * mix(0.5, 1.0, max(path_k, grav));
             road_c *= mix(1.0, mix(0.82, 1.16, peb.z) * (1.0 - 0.4 * peb_gap), stones * 0.7);

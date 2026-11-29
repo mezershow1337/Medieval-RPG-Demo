@@ -112,7 +112,9 @@ fn islands(n: &Near, p: Vec2) -> f32 {
             let median = strip - (0.47 - run).max(0.0) * 14.0;
             // Островки и «укусы» травы с краёв: дорогу тут давно не подновляли.
             let blob = (fbm(p.x * 0.21, p.y * 0.21, 7307) + 0.18 * fbm(p.x * 0.9, p.y * 0.9, 7309) - 0.66) * 7.0;
-            median.max(blob) - (1.0 - kept) * 3.0
+            // Мелкие выщербины травы по кромке — и у ворот тоже: края никто не ровнял.
+            let bite = (n.across - 0.86 + (fbm(p.x * 0.45, p.y * 0.45, 7323) - 0.5) * 0.55) * 5.0;
+            (median.max(blob) - (1.0 - kept) * 3.0).max(bite)
         }
         RoadKind::Trail => (fbm(p.x * 0.3, p.y * 0.3, 7311) - 0.69) * 5.0 - (1.0 - kept) * 3.0,
         RoadKind::Footpath => -1.0,
@@ -126,7 +128,9 @@ fn gravel(n: &Near, p: Vec2) -> f32 {
         RoadKind::Cart => {
             let patch = smoothstep(0.6, 0.68, fbm(p.x * 0.09 + 3.0, p.y * 0.09, 7313) + 0.12 * fbm(p.x * 0.7, p.y * 0.7, 7317));
             // У ворот дорога засыпана щебнем сплошь.
-            patch.max(1.0 - smoothstep(30.0, 80.0, city))
+            // У ворот подсыпано чаще, но тоже пятнами: где возили, там и сыпали.
+            let near = 1.0 - smoothstep(30.0, 90.0, city);
+            patch.max(near * smoothstep(0.38, 0.62, fbm(p.x * 0.16 + 1.7, p.y * 0.16, 7321)))
         }
         RoadKind::Trail => 0.35 + 0.5 * smoothstep(0.45, 0.7, fbm(p.x * 0.4, p.y * 0.4, 7319)),
         RoadKind::Footpath => 0.15,
