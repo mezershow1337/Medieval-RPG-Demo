@@ -1121,6 +1121,36 @@ fn kind_slug(k: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Пороги аудита для всей карты: число мест (скоплений в 4 м) по видам. Новые висящие
+    /// вещи, мерцание или проступающая земля в чужом PR валят этот тест — отчёт с координатами:
+    /// `medieval_rpg audit <папка>`. Пороги — чуть выше нынешних; исправили — опустите.
+    #[test]
+    fn whole_map_passes_audit() {
+        const LIMITS: [(&str, usize); 5] = [("висит", 50), ("почти касается", 70), ("щель", 12), ("земля сквозь", 40), ("мерцание", 5)];
+        let issues = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                let layout = super::super::build_active();
+                audit(&layout)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let mut order: Vec<usize> = (0..issues.len()).collect();
+        order.sort_by(|&a, &b| issues[a].kind.cmp(issues[b].kind).then(issues[b].size.total_cmp(&issues[a].size)));
+        let sorted: Vec<Issue> = order.iter().map(|&i| issues[i].clone()).collect();
+        let groups = cluster(&sorted, 4.0);
+        let mut bad = Vec::new();
+        for (kind, limit) in LIMITS {
+            let here: Vec<&Vec<usize>> = groups.iter().filter(|g| sorted[g[0]].kind == kind).collect();
+            if here.len() > limit {
+                let first = &sorted[here[0][0]];
+                bad.push(format!("{kind}: {} мест при пороге {limit} (например {:?} у {:.1?}: {})", here.len(), first.mat, (first.min + first.max) * 0.5, first.note));
+            }
+        }
+        assert!(bad.is_empty(), "аудит карты:\n{}", bad.join("\n"));
+    }
+
     #[test]
     fn overlap_of_coplanar_triangles() {
         let a = [Vec3::ZERO, Vec3::X, Vec3::Z];

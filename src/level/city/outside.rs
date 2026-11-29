@@ -312,10 +312,14 @@ fn stele(b: &mut Builder, p: Vec3, cross: bool) {
 
 /// Плитовая могила: перекрыта известняковыми плитами, обложена камнем; стела — в головах (на западе).
 fn slab_grave(b: &mut Builder, p: Vec2, rng: &mut Rng) {
-    let y = ground_y(p.x, p.y);
+    // На склоне — по верхнему углу (иначе рельеф проступал сквозь обкладку), а обкладка
+    // уходит в землю ниже нижнего угла.
+    let corners = [(-1.15f32, -0.5f32), (1.15, -0.5), (-1.15, 0.5), (1.15, 0.5), (0.0, 0.0)].map(|(dx, dz)| ground_y(p.x + dx, p.y + dz));
+    let y = corners.iter().copied().fold(f32::MIN, f32::max);
+    let low = corners.iter().copied().fold(f32::MAX, f32::min);
     let base = Vec3::new(p.x, y, p.y);
     let m = b.mesh(Mat::Rubble);
-    m.cuboid(base + Vec3::new(-1.15, -0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
+    m.cuboid(base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
     let m = b.mesh(Mat::Limestone);
     let n = 3;
     for k in 0..n {
@@ -352,7 +356,9 @@ fn sarcophagus(b: &mut Builder, p: Vec2, rng: &mut Rng) {
 fn crypt(b: &mut Builder, p: Vec2) {
     let y = ground_y(p.x, p.y);
     let base = Vec3::new(p.x, y, p.y);
-    b.solid([p.x - 1.6, y - 0.6, p.y - 1.3], [p.x + 1.2, y + 1.2, p.y + 1.3], Mat::Rubble);
+    // Камера — под холмиком, снаружи её не видно; раньше бутовый короб углами торчал
+    // из холмика. Опора для ног — невидимый короб целиком внутри холмика.
+    kit::hidden(b, Vec3::new(p.x - 1.4, y - 0.6, p.y - 1.0), Vec3::new(p.x + 1.0, y + 0.8, p.y + 1.0));
     // Невысокий земляной холмик над камерой.
     let mound = [(2.6, -0.3), (2.3, 0.2), (1.8, 0.75), (1.1, 1.15), (0.4, 1.32), (0.0, 1.35)];
     b.mesh(Mat::Terrain).lathe(base - Vec3::new(0.2, 0.0, 0.0), &mound, 14);

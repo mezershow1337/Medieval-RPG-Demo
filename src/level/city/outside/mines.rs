@@ -963,6 +963,13 @@ fn burnt_patch(b: &mut Builder, c: Vec3, r: f32, rng: &mut Rng) {
 /// Штабель нарезанного дёрна (пласты травой вниз) — им укрывают кучу.
 fn sod_stack(b: &mut Builder, p: Vec3, yaw: f32, rng: &mut Rng) {
     let (dir, side) = (Vec3::new(yaw.sin(), 0.0, yaw.cos()), Vec3::new(yaw.cos(), 0.0, -yaw.sin()));
+    // На склоне штабель ложится нижним краем на землю (верхний край уходит в склон),
+    // а не висит углом над ним.
+    let low = [(-0.8f32, -0.4f32), (0.8, -0.4), (-0.8, 0.4), (0.8, 0.4)]
+        .map(|(s, d)| { let q = p + side * s + dir * d; crate::level::ground_y(q.x, q.z) })
+        .into_iter()
+        .fold(p.y, f32::min);
+    let p = Vec3::new(p.x, low, p.z);
     for layer in 0..3 {
         let n = 3 - layer;
         for k in 0..n {
