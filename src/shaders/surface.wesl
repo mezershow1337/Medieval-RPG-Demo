@@ -325,9 +325,15 @@ fn caustics(wp: vec3<f32>, sun: vec3<f32>, dist: f32) -> f32 {
     for (var i = 0; i < 4; i++) {
         let tt = t * (1.0 - 3.5 / f32(i + 1));
         ip = p + vec2<f32>(cos(tt - ip.x) + sin(tt + ip.y), sin(tt - ip.y) + cos(tt + ip.x));
-        c += 1.0 / length(vec2<f32>(p.x / (sin(ip.x + tt) / 0.005), p.y / (cos(ip.y + tt) / 0.005)));
+        // Делитель не даём обнулить: 0/0 давал NaN, и он расползался по копии кадра чёрными
+        // пятнами (вода сверху показывает дно через эту копию).
+        var sx = sin(ip.x + tt);
+        var cy = cos(ip.y + tt);
+        sx = select(sx, 1e-4, abs(sx) < 1e-4);
+        cy = select(cy, 1e-4, abs(cy) < 1e-4);
+        c += 1.0 / max(length(vec2<f32>(p.x / (sx / 0.005), p.y / (cy / 0.005))), 1e-3);
     }
-    c = 1.17 - pow(c / 4.0, 1.4);
+    c = 1.17 - pow(max(c / 4.0, 0.0), 1.4);
     let v = pow(abs(c), 8.0);
     // Вдали жилки мельче пикселя и только рябят: остаётся ровная средняя прибавка.
     let far = smoothstep(14.0, 34.0, dist);
@@ -1184,7 +1190,9 @@ fn fragment(
                 let rwarp = (fbm(wp.xz * 0.3 + vec2<f32>(2.2, 0.7)) - 0.5) * 7.0;
                 let rp = dot(wp.xz, rdir) * 8.5 + rwarp + (fbm(wp.xz * 1.6) - 0.5) * 1.8;
                 let raa = 1.0 - smoothstep(0.35, 1.4, fwidth(rp));
-                let crest = pow(0.5 + 0.5 * sin(rp), 2.0);
+                // Без pow: при отрицательном основании (sin чуть меньше −1) pow даёт NaN.
+                let crest0 = clamp(0.5 + 0.5 * sin(rp), 0.0, 1.0);
+                let crest = crest0 * crest0;
                 let slope_r = cos(rp) * (0.5 + 0.5 * sin(rp));
                 let sand_n = normalize(vec3<f32>(-rdir.x * slope_r * 0.35 * raa, 1.0, -rdir.y * slope_r * 0.35 * raa));
                 let grain = fbm(wp.xz * 11.0 + vec2<f32>(wp.y, 3.0));

@@ -323,7 +323,8 @@ fn underwater_view(
     let mut wall = None;
     let t = time.elapsed_secs_wrapped();
     let (light, night) = mood.as_ref().map_or((1.0, 0.0), |m| (m.0.lux / 100_000.0, m.0.night));
-    let light = light.clamp(0.02, 1.0).sqrt() * (1.0 - 0.6 * night);
+    // Ночью под водой темно, но не чернота: толща чуть светится лунным светом.
+    let light = (light.clamp(0.02, 1.0).sqrt() * (1.0 - 0.6 * night)).max(0.1);
     for (e, gt, cam, mut fog) in &mut cams {
         let p = gt.translation();
         let under = crate::water::is_water(p.x, p.z) && p.y < crate::water::surface_y(p.x, p.z, t) - 0.03;
