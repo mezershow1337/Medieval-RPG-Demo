@@ -79,6 +79,7 @@ impl Plugin for TorchPlugin {
                     update_embers,
                     fire_mood,
                     torch_sounds,
+                    torch_npc_shots.run_if(crate::settings::env_flag("MRPG_TORCH_NPC_SHOTS")),
                     torch_shots.run_if(crate::settings::env_flag("MRPG_TORCH_SHOTS")).before(animate_view_torch).after(crate::player::PlayerMoveSet),
                 ),
             )
@@ -691,8 +692,10 @@ fn view_pose(s: &ViewTorchState, t: f32) -> (Vec3, Vec3) {
     let rest_grip = Vec3::new(-0.3, -0.43, -0.43);
     let rest_axis = Vec3::new(0.17, 1.0, -0.3).normalize();
     // Над головой (V): выше, ближе к центру, древко почти отвесно.
-    let high_grip = Vec3::new(-0.2, -0.07, -0.36);
-    let high_axis = Vec3::new(0.08, 1.0, -0.12).normalize();
+    // Кулак вынесен вперёд (предплечье вперёд-вверх, кисть отогнута), иначе древко шло бы
+    // вдоль предплечья и кулак не мог бы его обхватить.
+    let high_grip = Vec3::new(-0.17, -0.16, -0.5);
+    let high_axis = Vec3::new(0.1, 1.0, -0.2).normalize();
     // Убран: ниже кадра, головой вперёд-вниз.
     let low_grip = Vec3::new(-0.36, -0.95, -0.22);
     let low_axis = Vec3::new(0.3, 0.6, -0.75).normalize();
@@ -747,6 +750,9 @@ fn animate_view_torch(
     let two_hands = crate::client::weapon_grips(f.fighter.weapon).1.is_some() || f.fighter.weapon == crate::combat::WeaponKind::Bow;
     let busy = crate::work_client::hands_busy(work.as_deref()) || fishing.is_some_and(|h| h.0);
     let up = held && !swimming && !busy && !two_hands && !f.fighter.is_dead();
+    if held != (state.held > 0.0) || (up && state.shown == 0.0) || (!up && state.shown == 1.0) {
+        debug!("свой факел: в руке {held}, поднят {up} (плавание {swimming}, занят {busy}, двуручное {two_hands}, {:?})", f.fighter.weapon);
+    }
     state.held = if held { state.held + dt } else { 0.0 };
     // Поднять: 0.55 с, убрать: 0.4 с.
     let target = if up { 1.0 } else { 0.0 };
@@ -815,7 +821,7 @@ fn animate_view_torch(
 
 /// Снимки своего факела за одну загрузку: `MRPG_TORCH_SHOTS="имя:поза:поворот°:наклон°;…"`
 /// (позы: `rest`, `high`, `windup`, `strike`, `guard`, `walk`), кадры — в `MRPG_TOUR_DIR`.
-/// Первый снимок через `MRPG_TOUR_FRAMES` кадров (по умолчанию 60) после входа, следующие — через 14.
+/// Первый снимок через `MRPG_TOUR_FRAMES` кадров (по умолчанию 150) после того, как факел в руке, следующие — через 14.
 fn torch_shots(
     mut commands: Commands,
     mut local: Query<(&mut LocalPlayer, &mut LocalFighter)>,
@@ -824,6 +830,11 @@ fn torch_shots(
     mut exit: MessageWriter<AppExit>,
 ) {
     let Ok((mut p, mut f)) = local.single_mut() else { return };
+    // Ждём, пока факел окажется в руке и разгорится.
+    if step.0 == 0 && state.held < 4.0 {
+        step.1 = 0;
+        return;
+    }
     let spec = std::env::var("MRPG_TORCH_SHOTS").unwrap_or_default();
     let shots: Vec<Vec<&str>> = spec.split(';').map(|v| v.split(':').map(str::trim).collect::<Vec<_>>()).filter(|v| v.len() >= 2).collect();
     let (i, n, yaw0) = &mut *step;
@@ -854,13 +865,73 @@ fn torch_shots(
         f.fighter.action = a;
         f.fighter.guard_held = pose == "guard";
     }
-    let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(150);
     let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
     if *n >= if *i == 0 { first } else { 14 } {
         info!("факел: снимок {}", shot[0]);
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{}.png", shot[0])));
         *i += 1;
         *n = 0;
+    }
+}
+
+/// Снимки жителей с факелами (с `MRPG_CAM`, без входа на сервер): `MRPG_TORCH_NPC_SHOTS=n` —
+/// камера ожидания по очереди находит n носителей факела ближе всего к себе и снимает каждого
+/// спереди, сбоку и снизу, следя за ним, пока он идёт. Кадры — `MRPG_TOUR_DIR/npc<i>_<вид>.png`.
+#[allow(clippy::type_complexity)]
+fn torch_npc_shots(
+    mut commands: Commands,
+    mut cams: Query<&mut Transform, With<crate::client::WaitingCamera>>,
+    fires: Query<(Entity, &TorchFire, &GlobalTransform)>,
+    mut st: Local<(u32, usize, Vec<Entity>, Vec3)>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let want: usize = std::env::var("MRPG_TORCH_NPC_SHOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
+    let Ok(mut cam) = cams.single_mut() else { return };
+    let (n, k, picks, origin) = &mut *st;
+    *n += 1;
+    if *n < first {
+        *origin = cam.translation;
+        return;
+    }
+    if picks.is_empty() {
+        let mut v: Vec<(Entity, f32)> = fires.iter().filter(|(_, f, _)| f.kind == FireKind::Hand).map(|(e, _, g)| (e, g.translation().distance(*origin))).collect();
+        v.sort_by(|a, b| a.1.total_cmp(&b.1));
+        info!("факелы жителей: {} в мире, ближайшие {:?}", v.len(), v.iter().take(want).map(|x| x.1).collect::<Vec<_>>());
+        if v.is_empty() {
+            exit.write(AppExit::Success);
+            return;
+        }
+        picks.extend(v.iter().take(want).map(|x| x.0));
+        *n = first;
+    }
+    let views = ["front", "side", "below"];
+    let Some(&who) = picks.get(*k / views.len()) else {
+        exit.write(AppExit::Success);
+        return;
+    };
+    let Ok((_, _, g)) = fires.get(who) else {
+        *k += views.len();
+        return;
+    };
+    let head = g.translation();
+    let body = head - Vec3::Y * 0.75;
+    let view = *k % views.len();
+    let a = (who.index_u32() as f32) * 1.3 + view as f32 * 2.1;
+    let dist = if view == 2 { 2.4 } else { 3.3 };
+    let flat = Vec3::new(a.cos(), 0.0, a.sin()) * dist;
+    let mut eye = body + flat;
+    let ground = crate::level::ground_y(eye.x, eye.z).max(body.y - 1.6);
+    eye.y = if view == 2 { ground + 0.3 } else { ground + 1.65 };
+    *cam = Transform::from_translation(eye).looking_at(if view == 2 { head - Vec3::Y * 0.3 } else { body }, Vec3::Y);
+    if *n >= first + 12 {
+        let name = format!("npc{}_{}", *k / views.len(), views[view]);
+        info!("факел: снимок {name}");
+        commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
+        *k += 1;
+        *n = first;
     }
 }
 

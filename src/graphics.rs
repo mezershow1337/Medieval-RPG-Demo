@@ -892,7 +892,7 @@ pub fn spawn_flame(commands: &mut Commands, cup: Vec3, out: Vec3, phase: f32) {
     let axis = (Vec3::Y + out * 0.22).normalize();
     // Кулак модели — в чаше; голова (гнездо огня) — выше по древку.
     let head = cup + axis * crate::torch::HEAD_ABOVE_GRIP;
-    let fire = crate::torch::TorchFire::new(crate::torch::FireKind::Wall, (phase * 1000.0) as u32).with_light_offset(out * 0.3).in_holder(axis);
+    let fire = crate::torch::TorchFire::new(crate::torch::FireKind::Wall, (phase * 1000.0) as u32).with_light_offset(out * 0.42 + Vec3::Y * 0.08).in_holder(axis);
     commands.spawn((Transform::from_translation(head), Visibility::default(), fire));
 }
 

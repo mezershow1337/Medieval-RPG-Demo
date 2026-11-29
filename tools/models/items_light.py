@@ -33,7 +33,7 @@ def _rng(key):
 
 def _pine():
     """Сосновое древко: светлая древесина, волокна вдоль, ладонью затёрто у хвата."""
-    K.organic_mat("torch_pine", (112, 80, 50), (60, 41, 24), rough=(0.6, 0.85), grain="Z", grain_scale=5.0, dirt=0.9, wear=0.35, wear_color=(132, 98, 62))
+    K.organic_mat("torch_pine", (112, 80, 50), (60, 41, 24), rough=(0.6, 0.85), bump=0.22, grain="Z", grain_scale=5.0, dirt=0.45, wear=0.35, wear_color=(132, 98, 62))
 
 
 def _head_mat():
@@ -112,21 +112,22 @@ def _cord_mat():
 # =========================================================================== геометрия
 
 
-def _haft():
-    """Древко: колотая и обструганная сосна — сечение не идеально круглое, чуть изогнуто."""
+def _haft(top=HAFT_TOP):
+    """Древко: колотая и обструганная сосна — сечение не идеально круглое, чуть изогнуто.
+    `top` — где древко кончается (у головни оно прогорело и прячется в угле)."""
     rng = _rng("torch_haft")
     rings = []
     n = 26
     for i in range(n + 1):
-        z = HAFT_TOP * i / n
+        z = top * i / n
         r = 0.0158 - 0.0022 * (z / HAFT_TOP) ** 1.4
         if i == 0:
             rings.append((0.0, 0.0001))
             rings.append((0.0008, r * 0.72))
             rings.append((0.003, r * 0.94))
         rings.append((max(z, 0.005), r))
-    rings.append((HAFT_TOP + 0.004, 0.0105))
-    rings.append((HAFT_TOP + 0.006, 0.0001))
+    rings.append((top + 0.004, 0.0105))
+    rings.append((top + 0.006, 0.0001))
     bm = K.lathe(rings, 28)
     ph = [rng.uniform(0, math.tau) for _ in range(4)]
 
@@ -301,11 +302,11 @@ def torch_burnt():
     vec = nb.coord()
     char = nb.mix(nb.noise(70.0, 6, 0.7, vec), K.lin((8, 7, 6)), K.lin((28, 25, 22)))
     ash = nb.ramp(nb.math("ADD", nb.pointiness(), nb.math("MULTIPLY", nb.noise(90.0, 4, 0.6, vec), 0.25)), [(0.6, 0.0), (0.67, 1.0)])
-    nb.val(bsdf.inputs["Base Color"], nb.mix(nb.math("MULTIPLY", ash, 0.45), char, K.lin((118, 114, 108))))
+    nb.val(bsdf.inputs["Base Color"], nb.mix(nb.math("MULTIPLY", ash, 0.3), char, K.lin((92, 88, 84))))
     nb.val(bsdf.inputs["Roughness"], 0.93)
     cracks = nb.voronoi(140.0, vec, feature="DISTANCE_TO_EDGE", out="Distance")
     nb.val(bsdf.inputs["Normal"], nb.bump(nb.math("ADD", nb.ramp(cracks, [(0.0, 0.0), (0.06, 1.0)]), nb.noise(60.0, 6, 0.7, vec)), 0.6, 0.0015))
-    _haft()
+    _haft(top=HEAD_LO + 0.045)
     _drips()
     _stump()
 
