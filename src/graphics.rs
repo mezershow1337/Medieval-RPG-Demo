@@ -651,8 +651,10 @@ fn wet_capacity(mat: Mat) -> f32 {
 /// а с дрожанием кадра TAA это видно как мерцание. Возвращает сдвиг грани по нормали в метрах.
 pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
+        // Полотно навесов и мешков — поверх крашеной ткани (они лежали в одной плоскости).
+        Mat::Canvas => 13,
         Mat::Rug | Mat::Banner => 12,
-        Mat::Felt | Mat::Canvas | Mat::Cloth => 11,
+        Mat::Felt | Mat::Cloth => 11,
         Mat::Water | Mat::Coals => 10,
         Mat::Mosaic | Mat::Signinum => 9,
         Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 8,
@@ -661,9 +663,13 @@ pub fn depth_rank(mat: Mat) -> f32 {
         Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 6,
         Mat::Wood | Mat::Timber => 5,
         Mat::Marble => 4,
-        Mat::OpusMixtum | Mat::Brick | Mat::Tile | Mat::Roof => 3,
+        // Черепица — над кладкой фронтонов (кромка кровли ложилась на фронтон).
+        Mat::Tile | Mat::Roof => 4,
+        Mat::OpusMixtum | Mat::Brick => 3,
         Mat::Limestone | Mat::Stone | Mat::DarkStone => 2,
-        Mat::Rubble => 1,
+        // Солома ступенью выше нуля: подстилка на полу и кожаные вещи на ней иначе совпадали
+        // после сдвига (кожа на 12 мм выше пола + свой сдвиг = солома без сдвига).
+        Mat::Rubble | Mat::Thatch => 1,
         _ => 0,
     };
     // Полтора миллиметра на ступень: незаметно глазу, но глубины уже не совпадают.
@@ -671,20 +677,31 @@ pub fn depth_rank(mat: Mat) -> f32 {
 }
 
 /// Сдвигает вершины меша по их нормалям на `dist` метров.
+/// Варианты текстуры одного материала (соседние дома с разной кладкой, черепицей) тоже
+/// разводятся — на [`VARIANT_STEP`] за номер варианта, меньше шага между материалами: там,
+/// где стены двух домов совпали, одна всегда поверх другой, а не рябью попеременно.
 pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
     use bevy::mesh::VertexAttributeValues as V;
-    if dist == 0.0 {
+    let variants: Option<Vec<f32>> = match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+        Some(V::Float32x2(v)) => Some(v.iter().map(|uv| uv[0]).collect()),
+        _ => None,
+    };
+    if dist == 0.0 && variants.is_none() {
         return;
     }
     let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned() else { return };
     if let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-        for (p, n) in pos.iter_mut().zip(&normals) {
+        for (k, (p, n)) in pos.iter_mut().zip(&normals).enumerate() {
+            let d = dist + variants.as_ref().map_or(0.0, |v| v[k] * VARIANT_STEP);
             for i in 0..3 {
-                p[i] += n[i] * dist;
+                p[i] += n[i] * d;
             }
         }
     }
 }
+
+/// Сдвиг грани по нормали за номер варианта текстуры, м (вариантов до 9: 1,2 мм < 1,5 мм ступени материала).
+pub const VARIANT_STEP: f32 = 0.00013;
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
 /// `None` — остаётся чисто процедурным (мозаика, листва, вода, угли, знамёна, лепестки).

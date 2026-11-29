@@ -360,7 +360,7 @@ mod tests {
     #[ignore]
     fn print_road_islands() {
         let m = road_mask().unwrap();
-        println!("карта {}×{} от {}", m.w, m.h, m.origin);
+        println!("плиток {}×{}, с дорогами {}, от {}", m.tiles.0, m.tiles.1, m.data.len(), m.origin);
         for s in city::outside::road_specs().iter().filter(|s| s.kind == RoadKind::Cart).take(3) {
             for w in s.pts.windows(2) {
                 let (a, c) = (w[0], w[1]);

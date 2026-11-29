@@ -884,10 +884,13 @@ pub fn thermae(b: &mut Builder) {
         kit::wall_z(b, z0 + 0.8, z1 - 0.8, x, 0.7, h, &[Op::Door { s: (z0 + z1) / 2.0, w: 1.3, h: 2.4 }], mat);
     }
     // Своды над каждым залом и черепичные кровли.
-    for w in xs.windows(2) {
+    for (k, w) in xs.windows(2).enumerate() {
         let room = Rect::new(w[0] + 0.35, z0 + 0.8, w[1] - 0.35, z1 - 0.8);
         b.mesh(Mat::Plaster).barrel_vault(Vec2::new(room.x0, room.z0), Vec2::new(room.x1, room.z1), 3.4, true, 0.0);
-        kit::gable_roof(b, Rect::new(w[0], z0, w[1], z1), h + 0.1, 4.5, true, 0.4, mat);
+        // Свес — только по краям ряда: между залами кровли сходятся встык, а не внахлёст
+        // (внахлёст черепица двух скатов в одной плоскости рябила).
+        let ends = (if k == 0 { 0.4 } else { 0.0 }, if k + 2 == xs.len() { 0.4 } else { 0.0 });
+        kit::gable_roof_ends(b, Rect::new(w[0], z0, w[1], z1), h + 0.1, 4.5, true, 0.4, ends, mat);
     }
     // Аподитерий: скамьи вдоль стен, ниши для одежды.
     let apo = Rect::new(xs[0] + 0.8, z0 + 0.8, xs[1] - 0.35, z1 - 0.8);

@@ -11,8 +11,8 @@ use super::*;
 use std::collections::HashMap;
 
 /// Грани ближе этого по нормали считаются лежащими в одной плоскости (м). Сдвиг материалов
-/// по рангу (`graphics::depth_rank`) — 1,5 мм на ступень, он уже разводит разные материалы.
-const SAME_PLANE: f32 = 0.0007;
+/// по рангу (`graphics::depth_rank`) — 1,5 мм на ступень, варианты — по 0,13 мм (`VARIANT_STEP`).
+const SAME_PLANE: f32 = 0.0001;
 /// Меньше этой площади перекрытие не видно (м²).
 const MIN_AREA: f32 = 0.002;
 
@@ -57,6 +57,7 @@ fn level_tris(layout: &Layout) -> Vec<Tri> {
     for ((mat, _), mb) in &decor {
         let push = crate::graphics::depth_rank(*mat);
         for (p, n, uv, variant) in mb.triangles_full() {
+            let push = push + variant as f32 * crate::graphics::VARIANT_STEP;
             let p = [0, 1, 2].map(|k| p[k] + n[k] * push);
             if (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5 < MIN_AREA {
                 continue;
@@ -127,6 +128,7 @@ pub(crate) struct Fight {
 
 pub(crate) fn find_fights(layout: &Layout) -> Vec<Fight> {
     let tris = level_tris(layout);
+    let solid = super::colliders(layout);
     // Группы по нормали грани, внутри — по расстоянию плоскости от начала координат.
     let q = |v: f32| (v * 400.0).round() as i32;
     let mut planes: Vec<(i32, i32, i32, f32, u32)> = tris
@@ -147,14 +149,15 @@ pub(crate) fn find_fights(layout: &Layout) -> Vec<Fight> {
             e += 1;
         }
         if e - s > 1 {
-            check_run(&tris, &planes[s..e], &mut fights);
+            check_run(&tris, &planes[s..e], &solid, &mut fights);
         }
         s = e;
     }
     fights
 }
 
-fn check_run(tris: &[Tri], run: &[(i32, i32, i32, f32, u32)], fights: &mut Vec<Fight>) {
+fn check_run(tris: &[Tri], run: &[(i32, i32, i32, f32, u32)], solid: &crate::collision::LevelColliders, fights: &mut Vec<Fight>) {
+    let plane_d: HashMap<u32, f32> = run.iter().map(|r| (r.4, r.3)).collect();
     let t0 = &tris[run[0].4 as usize];
     let n = (t0.p[1] - t0.p[0]).cross(t0.p[2] - t0.p[0]).normalize();
     let u = n.any_orthonormal_vector();
@@ -188,7 +191,7 @@ fn check_run(tris: &[Tri], run: &[(i32, i32, i32, f32, u32)], fights: &mut Vec<F
     let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut test = |i: u32, j: u32, fights: &mut Vec<Fight>| {
         let (i, j) = (i.min(j), i.max(j));
-        if i == j || !seen.insert((i, j)) {
+        if i == j || !seen.insert((i, j)) || (plane_d[&i] - plane_d[&j]).abs() >= SAME_PLANE {
             return;
         }
         let (a, b) = (&tris[i as usize], &tris[j as usize]);
@@ -199,6 +202,11 @@ fn check_run(tris: &[Tri], run: &[(i32, i32, i32, f32, u32)], fights: &mut Vec<F
         }
         let (ba, bb) = (bary(fa, c), bary(fb, c));
         let at = a.p[0] * ba.x + a.p[1] * ba.y + a.p[2] * ba.z;
+        // Спрятанное не мерцает: грань под землёй или вплотную к другой коробке (внутри кладки).
+        let out = at + n * 0.03;
+        if out.y < terrain::mesh_y(out.x, out.z) - 0.02 || solid.point_solid(out) {
+            return;
+        }
         let na = (a.n[0] * ba.x + a.n[1] * ba.y + a.n[2] * ba.z).normalize_or_zero();
         let nb = (b.n[0] * bb.x + b.n[1] * bb.y + b.n[2] * bb.z).normalize_or_zero();
         let why = if a.mat != b.mat {
@@ -234,7 +242,9 @@ pub(crate) fn find_sunken(layout: &Layout) -> Vec<Fight> {
     let tris = level_tris(layout);
     let mut out = Vec::new();
     for t in &tris {
-        if t.mat == Mat::Terrain || t.mat == Mat::Earth && super::inside_city(t.p[0].x, t.p[0].z) {
+        // Растения и вода в земле — как и должно быть (корни, стебли, берег пруда).
+        let plant = matches!(t.mat, Mat::HerbGreen | Mat::HerbSilver | Mat::PetalYellow | Mat::PetalPurple | Mat::PetalWhite | Mat::PetalRed | Mat::PetalPink | Mat::Leaves | Mat::Conifer | Mat::Grass | Mat::Water);
+        if plant || t.mat == Mat::Terrain || super::inside_city(t.p[0].x, t.p[0].z) {
             continue;
         }
         let nf = (t.p[1] - t.p[0]).cross(t.p[2] - t.p[0]).normalize();
@@ -255,7 +265,7 @@ pub(crate) fn find_sunken(layout: &Layout) -> Vec<Fight> {
                 let (u, v) = (i as f32 / k as f32, j as f32 / k as f32);
                 let p = t.p[0] + (t.p[1] - t.p[0]) * u + (t.p[2] - t.p[0]) * v;
                 all += 1;
-                if gap(p) < 0.004 {
+                if gap(p) < -0.003 {
                     below += 1;
                     at = p;
                 }
@@ -310,7 +320,18 @@ fn zfight_report() {
     let t = std::time::Instant::now();
     let fights = find_fights(&layout);
     println!("{}", report(&fights));
+    // `MRPG_ZF_AT=x,z,r` — каждое место в круге (для разбора).
+    if let Some(v) = std::env::var("MRPG_ZF_AT").ok().map(|s| s.split(',').filter_map(|t| t.parse::<f32>().ok()).collect::<Vec<_>>()) {
+        for f in fights.iter().filter(|f| Vec2::new(f.at.x - v[0], f.at.z - v[1]).length() < v[2]).take(40) {
+            println!("  {:?} × {:?} {} {:.3} м² у {:.2},{:.2},{:.2}", f.a, f.b, f.why, f.area, f.at.x, f.at.y, f.at.z);
+        }
+    }
     let sunk = find_sunken(&layout);
     println!("--- плоское на земле, местами под рельефом ---\n{}", report(&sunk));
+    if let Some(v) = std::env::var("MRPG_ZF_AT").ok().map(|s| s.split(',').filter_map(|t| t.parse::<f32>().ok()).collect::<Vec<_>>()) {
+        for f in sunk.iter().filter(|f| Vec2::new(f.at.x - v[0], f.at.z - v[1]).length() < v[2]).take(20) {
+            println!("  {:?} {} {:.3} м² у {:.2},{:.2},{:.2}", f.a, f.why, f.area, f.at.x, f.at.y, f.at.z);
+        }
+    }
     println!("за {:.1} с", t.elapsed().as_secs_f32());
 }

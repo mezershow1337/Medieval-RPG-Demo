@@ -334,8 +334,10 @@ pub fn mines(b: &mut Builder) {
 
 /// Плоский круг, лежащий по рельефу (каждая вершина — на земле).
 fn ground_disc(b: &mut Builder, mat: Mat, c: Vec3, r: f32, lift: f32) {
-    let n = 20;
-    let rings = ((r / 1.2).ceil() as usize).max(3);
+    // По самому мешу рельефа и мелко (кольца ~0,6 м): крупные кольца по гладкой высоте на
+    // буграх уходили под землю, и сквозь пятно проступала трава.
+    let n = 28;
+    let rings = ((r / 0.6).ceil() as usize).max(3);
     let m = b.mesh(mat);
     // Край рваный: радиус гуляет по углу (шум по окружности, без шва).
     let seed = (c.x * 13.0 + c.z * 7.0) as i32 as u32;
@@ -343,7 +345,7 @@ fn ground_disc(b: &mut Builder, mat: Mat, c: Vec3, r: f32, lift: f32) {
         let wob = 0.82 + 0.36 * terrain::fbm(a.cos() * 1.6 + 5.0, a.sin() * 1.6 + 5.0, seed);
         let rr = rr * wob;
         let (x, z) = (c.x + a.cos() * rr, c.z + a.sin() * rr);
-        Vec3::new(x, ground_y(x, z) + lift, z)
+        Vec3::new(x, terrain::mesh_y(x, z) + lift, z)
     };
     for ring in 0..rings {
         let (r0, r1) = (r * ring as f32 / rings as f32, r * (ring + 1) as f32 / rings as f32);
