@@ -580,8 +580,9 @@ fn spawn_plants(
     };
     let fruit_mats = VineFruitMaterials {
         unripe: fruit_mat(Color::srgb(0.42, 0.56, 0.2), 0.38, 0.4, 0.1),
-        red: fruit_mat(Color::srgb(0.2, 0.12, 0.25), 0.5, 0.45, 0.0),
-        white: fruit_mat(Color::srgb(0.68, 0.66, 0.3), 0.42, 0.4, 0.2),
+        // Чёрный виноград — сине-чёрный под сизым восковым налётом (не лиловый и не глянцевый).
+        red: fruit_mat(Color::srgb(0.1, 0.075, 0.13), 0.68, 0.3, 0.0),
+        white: fruit_mat(Color::srgb(0.6, 0.6, 0.3), 0.55, 0.35, 0.2),
     };
     commands.insert_resource(fruit_mats.clone());
 

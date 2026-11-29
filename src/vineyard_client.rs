@@ -226,8 +226,10 @@ fn update_fruit(
 /// листья не рисуются.
 pub fn leaf_look(yw: f32) -> (Vec3, f32) {
     let yw = yw.rem_euclid(52.0);
-    let gold = Vec3::new(2.0, 1.25, 0.5);
-    let spring = Vec3::new(1.25, 1.18, 0.75);
+    // Множители в линейном цвете поверх зелёного атласа: красный канал зелёного листа
+    // слабый, и чтобы лист стал золотисто-жёлтым, его надо поднять в разы.
+    let gold = Vec3::new(5.0, 1.35, 0.55);
+    let spring = Vec3::new(1.7, 1.25, 0.7);
     if yw < 4.0 {
         (Vec3::ONE, 1.0)
     } else if yw < 9.0 {
@@ -258,8 +260,8 @@ fn update_leaves(season: Res<VineSeason>, leaf: Option<Res<VineLeafMaterial>>, m
     }
     *shown = Some(key);
     let Some(mut m) = foliage.get_mut(&leaf.handle) else { return };
-    let s = leaf.summer.to_srgba();
-    m.base.base_color = Color::srgba((s.red * key.0.x).min(1.0), (s.green * key.0.y).min(1.0), (s.blue * key.0.z).min(1.0), key.1);
+    let s = leaf.summer.to_linear();
+    m.base.base_color = Color::linear_rgba(s.red * key.0.x, s.green * key.0.y, s.blue * key.0.z, key.1);
 }
 
 // ---------------------------------------------------------------------------
@@ -766,8 +768,10 @@ pub struct Ways {
     pub gate: Vec3,
     /// Перекрёсток у южного края давильни.
     pub hub: Vec3,
-    /// Тень навеса давильни: места для обеда.
-    pub shade: Vec<Vec3>,
+    /// Обед — во дворе усадьбы, в кругу у смоковницы: место и куда смотрит.
+    pub shade: Vec<(Vec3, Vec3)>,
+    /// Сразу за воротами двора.
+    pub yard_in: Vec3,
 }
 
 impl Ways {
@@ -776,12 +780,18 @@ impl Ways {
         let r = vineyard::winery_rect();
         let gate = g(w.yard_gate.x, w.yard_gate.z - 0.6);
         let hub = g(r.x0 + 1.5, r.z1 + 1.6);
-        let shade = (0..12).map(|k| {
-            let x = w.shade.x - 2.6 + (k % 6) as f32 * 1.05;
-            let z = w.shade.z + (k / 6) as f32 * 0.85 - 0.3;
-            Vec3::new(x, w.floor, z)
-        }).collect();
-        Ways { w, gate, hub, shade }
+        let yard = crate::level::kleros_yard();
+        let fy = crate::level::kleros_floor();
+        let c = Vec3::new(yard.x0 + 11.5, fy, yard.z0 + 5.6);
+        let shade = (0..14)
+            .map(|k| {
+                let a = k as f32 / 14.0 * TAU + 0.2;
+                let r = 1.9 + 0.15 * (k % 2) as f32;
+                (c + Vec3::new(a.cos() * r, 0.0, a.sin() * r * 0.8), c)
+            })
+            .collect();
+        let yard_in = Vec3::new(w.yard_gate.x, fy, yard.z0 + 1.3);
+        Ways { w, gate, hub, shade, yard_in }
     }
 
     /// От перекрёстка до точки в участке `pi` (по полосе `lane_z` до x).
@@ -1025,8 +1035,9 @@ fn worker_state(ways: &Ways, rows: &[VineRow], crew: Crew, yw: f32, h: f32, t: f
         }
         Crew::Pressman if in_range(yw.rem_euclid(52.0), (HARVEST.0 + 0.6, CELLAR.0 + 1.2)) => {
             let w = &ways.w;
-            let at = Vec3::new(w.screw.x + 0.8, w.floor, w.screw.z + 0.75);
-            Some(Post { at, look: Vec3::new(w.screw.x + 0.7, w.floor, w.screw.z), job: Job::Press, tools: [None, None], way: ways.hub_to_winery(at) })
+            // У западного конца ворота (с востока — край площадки).
+            let at = Vec3::new(w.screw.x - 0.75, w.floor, w.screw.z + 0.72);
+            Some(Post { at, look: Vec3::new(w.screw.x - 0.7, w.floor, w.screw.z), job: Job::Press, tools: [None, None], way: ways.hub_to_winery(at) })
         }
         Crew::Overseer => None,
         _ => return away,
@@ -1034,16 +1045,17 @@ fn worker_state(ways: &Ways, rows: &[VineRow], crew: Crew, yw: f32, h: f32, t: f
     if crew == Crew::Overseer {
         // Приказчик: смотрит за работой; в сбор — от давильни к участкам и обратно.
         if (NOON..BACK).contains(&h) {
-            let s = ways.shade[11];
-            return stand(s, s + Vec3::Z, Job::Eat);
+            let (s, c) = ways.shade[13];
+            return stand(s, c, Job::Eat);
         }
         let route = overseer_route(ways, rows, yw);
         return patrol(ways, &route, h, SPEED * 0.8, 9.0, Job::Watch, seed);
     }
     let Some(post) = post else { return away };
     let to_work = Path::new(&[ways.gate_to_hub(), post.way.clone()].concat());
-    let shade = ways.shade[seed as usize % ways.shade.len()];
-    let to_shade = Path::new(&[post.way.iter().rev().copied().collect::<Vec<_>>(), ways.hub_to_winery(shade)].concat());
+    let (shade, meal_c) = ways.shade[CREW.iter().position(|c| *c == crew).unwrap_or(0) % ways.shade.len()];
+    let to_yard: Vec<Vec3> = ways.gate_to_hub().into_iter().rev().chain([ways.yard_in, shade]).collect();
+    let to_shade = Path::new(&[post.way.iter().rev().copied().collect::<Vec<_>>(), to_yard].concat());
     let home = Path::new(&[post.way.iter().rev().copied().collect::<Vec<_>>(), ways.gate_to_hub().into_iter().rev().collect()].concat());
     // Утром — от ворот к месту, в полдень — в тень, после обеда — обратно, вечером — домой.
     let leg = |from: f32, path: &Path, carry: Option<Tool>| -> Option<State> {
@@ -1060,7 +1072,7 @@ fn worker_state(ways: &Ways, rows: &[VineRow], crew: Crew, yw: f32, h: f32, t: f
     }
     let lunch_end = NOON + walk_hours(to_shade.len());
     if (lunch_end..BACK).contains(&h) || (NOON..lunch_end).contains(&h) {
-        let mut s = stand(shade, shade + Vec3::new(0.0, 0.0, 1.0), Job::Eat);
+        let mut s = stand(shade, meal_c, Job::Eat);
         s.tools = [Some(Tool::Cup), None];
         return s;
     }
@@ -1420,7 +1432,8 @@ fn spawn_workers(mut commands: Commands) {
             // Рабочая одежда: некрашеная шерсть и лён, у давильщиков — в пятнах сусла.
             let v = (i % 4) as f32;
             outfit.tunic_color = match crew {
-                Crew::Treader(_) => Color::srgb(0.5, 0.36, 0.36),
+                // Давильщики — в коротких рубахах, полы в пятнах сусла.
+                Crew::Treader(_) => Color::srgb(0.42, 0.33, 0.3),
                 _ => Color::srgb(0.52 - 0.04 * v, 0.46 - 0.03 * v, 0.36 - 0.02 * v),
             };
             outfit.legs = crate::rig::LegGear::Trousers;
@@ -1607,7 +1620,7 @@ mod tests {
         assert_eq!(leaf_look(1.0).1, 1.0);
         // Октябрь — жёлтые, декабрь — голые, май — снова листья.
         let (oct, a) = leaf_look(8.0);
-        assert!(oct.x > 1.5 && a > 0.9);
+        assert!(oct.x > 3.0 && a > 0.9);
         assert!(leaf_look(15.0).1 < 0.45);
         assert!(leaf_look(37.0).1 > 0.9);
     }
@@ -1682,6 +1695,6 @@ mod spots {
             }
         }
         let w = vineyard::winery();
-        println!("winery {:?} dump {:?} shade {:?} hub {:?} gate {:?}", vineyard::winery_rect(), w.dump, w.shade, ways.hub, ways.gate);
+        println!("winery {:?} dump {:?} meal {:?} hub {:?} gate {:?}", vineyard::winery_rect(), w.dump, ways.shade[0], ways.hub, ways.gate);
     }
 }
