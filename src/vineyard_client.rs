@@ -788,8 +788,9 @@ impl Ways {
         let shade = (0..14)
             .map(|k| {
                 let a = k as f32 / 14.0 * TAU + 0.2;
-                let r = 1.9 + 0.15 * (k % 2) as f32;
-                (c + Vec3::new(a.cos() * r, 0.0, a.sin() * r * 0.8), c)
+                // Не теснее метра на человека: сидят кругом, а не друг в друге.
+                let r = 2.55 + 0.2 * (k % 2) as f32;
+                (c + Vec3::new(a.cos() * r, 0.0, a.sin() * r), c)
             })
             .collect();
         let yard_in = Vec3::new(w.yard_gate.x, fy, yard.z0 + 1.3);
