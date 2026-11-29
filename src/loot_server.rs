@@ -174,6 +174,8 @@ pub struct LootWorld {
     pub shelf_requests: Vec<ShelfRequest>,
     /// Взятые за кадр вещи хозяев домов (рассылает `home_items`).
     pub taken: Vec<crate::home_items::OwnedItemTaken>,
+    /// Где стоят игроки (обновляет torch_server.rs: огонь от чужого факела).
+    pub positions: HashMap<u64, Vec3>,
 }
 
 impl Default for LootWorld {
@@ -193,6 +195,7 @@ impl Default for LootWorld {
             holds: HashMap::new(),
             shelf_requests: Vec::new(),
             taken: Vec::new(),
+            positions: HashMap::new(),
         }
     }
 }
@@ -334,7 +337,7 @@ impl LootWorld {
     }
 
     /// Разослать изменения: свой инвентарь и тело всем, у кого оно открыто.
-    fn sync(&self, server: &mut RenetServer, player: u64, owners: &[Owner], was_empty: &[(LootId, bool)]) {
+    pub(crate) fn sync(&self, server: &mut RenetServer, player: u64, owners: &[Owner], was_empty: &[(LootId, bool)]) {
         for owner in owners {
             match owner {
                 Owner::Me => {
@@ -378,7 +381,7 @@ pub fn ground_message(id: LootId, g: &GroundItem) -> LootServerMessage {
     }
 }
 
-fn notice(server: &mut RenetServer, player: u64, text: &str) {
+pub(crate) fn notice(server: &mut RenetServer, player: u64, text: &str) {
     server.send_message(player, CH_LOOT, encode(&LootServerMessage::Notice(text.to_string())));
 }
 
@@ -652,6 +655,15 @@ fn receive_loot_messages(
                         continue;
                     }
                     let was_empty = empty_flags(&world, &[from, to]);
+                    // Факел в руку — значит зажечь: нужно огниво или огонь рядом.
+                    if target == Target::Equip(EquipSlot::OffHand)
+                        && to == Owner::Me
+                        && let Some(why) = crate::torch_server::cannot_light(&world, pid, from, uid, feet)
+                    {
+                        notice(&mut server, pid, why);
+                        world.sync(&mut server, pid, &[from], &was_empty);
+                        continue;
+                    }
                     // Из сундука уровня к себе — может оказаться кражей.
                     let taking = if to == Owner::Me { container_taking(&world, from, uid) } else { None };
                     let src_inv = world.take_inv(pid, from);

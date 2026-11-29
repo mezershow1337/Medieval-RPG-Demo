@@ -33,7 +33,7 @@ fn grip_from_butt(kind: WeaponKind, len: f32) -> f32 {
 
 /// Поставить модель предмета так, чтобы её точка на оси (`along` м от торца, `None` — середина)
 /// оказалась в `at`, а острие смотрело по `q * +Y`.
-fn place(base: ItemBaseId, along: Option<f32>, at: Vec3, q: Quat) -> Transform {
+pub(crate) fn place(base: ItemBaseId, along: Option<f32>, at: Vec3, q: Quat) -> Transform {
     let [_, hy, hz] = crate::icons::model_half_extents(base);
     let p = Vec3::new(0.0, hy, along.map_or(0.0, |d| hz - d));
     // −Z модели (острие) -> +Y оружия, +Y модели (толщина) -> +Z.

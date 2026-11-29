@@ -1025,6 +1025,21 @@ pub fn view_weapon_pose(action: &Action, weapon: WeaponKind, time: f32) -> (Vec3
     (h, d)
 }
 
+/// Как показывать оружие бойца со щитом: при поднятом щите клинок не выносится поперёк
+/// поверх щита (так парируют без щита), а взведён у правого плеча — готов бить из-за щита.
+/// Только внешний вид: защита щитом считается по щиту (`shield_guard_center`).
+pub fn shown_weapon_pose(action: &Action, weapon: WeaponKind, has_shield: bool, time: f32) -> (Vec3, Vec3) {
+    let one_hand = matches!(weapon, WeaponKind::Spatha | WeaponKind::Axe | WeaponKind::Seax);
+    if has_shield && one_hand && matches!(action, Action::Guard { .. } | Action::GuardStagger { .. }) {
+        let ready = (Vec3::new(0.36, -0.2, -0.36), Vec3::new(-0.05, 0.85, -0.5).normalize());
+        return match *action {
+            Action::Guard { t } => mix(weapon_pose(&Action::Idle, weapon, time), ready, t / GUARD_RAISE_SHIELD),
+            _ => ready,
+        };
+    }
+    weapon_pose(action, weapon, time)
+}
+
 fn mix(a: (Vec3, Vec3), b: (Vec3, Vec3), k: f32) -> (Vec3, Vec3) {
     let k = smooth(k.clamp(0.0, 1.0));
     (a.0.lerp(b.0, k), a.1.lerp(b.1, k).normalize_or(Vec3::Y))

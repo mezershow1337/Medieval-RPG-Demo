@@ -382,6 +382,9 @@ fn give(inv: &mut Inventory, item: crate::items::Item) -> Option<crate::items::I
 // ---------------------------------------------------------------------------
 
 /// Заросли и мастера: в Херсонесе — по местам города, на других уровнях — у места появления.
+/// Ближе этого (по горизонтали) двое стоящих на месте людей не ставятся.
+pub const PERSONAL_SPACE: f32 = 1.2;
+
 fn setup_world(mut world: ResMut<KnowledgeWorld>, level: Res<LevelColliders>, civil: Option<Res<crate::civil_server::CivilWorld>>) {
     let origin = crate::level::spawn_point(0);
     let city = crate::level::herb_patches();
@@ -414,17 +417,25 @@ fn setup_world(mut world: ResMut<KnowledgeWorld>, level: Res<LevelColliders>, ci
     // кого там нет: церковный писец (грамота) и деревенская знахарка. Цены в долях (медная монета — 10).
     // Учителя грамоты (school.rs): школа в дидаскалионе — жители города, нотарий и сочинитель — на местах.
     let masters = [(Teacher::Scribe, 8 * COPPER, COPPER, "church_west", (6.0, 18.5)), (Teacher::Wisewoman, 4 * COPPER, 0, "goth_village", (0.0, 24.0))];
+    // Торговцы уже стоят у точек своих мест (староста Гунтарис — посреди готского селения):
+    // учитель встаёт рядом, а не в торговце и не в его прилавке.
+    let stalls = crate::trade_server::merchant_spots(&level);
+    let mut taken: Vec<Vec3> = stalls.iter().map(|s| s.0).collect();
+    let mut with_stalls = level.clone();
+    with_stalls.set_extra(stalls.iter().flat_map(|(p, yaw, st)| crate::trade::stall_solids(*p, *yaw, st)).collect());
     let mut id = 1;
     for (i, (teacher, price, wage, place, hours)) in masters.into_iter().enumerate() {
         let pos = crate::level::place_pos(place).unwrap_or(origin + Vec3::new(-2.0 + i as f32 * 4.0, 0.0, 5.0));
-        let pos = crate::npc::find_free_spot(&level, pos);
+        let pos = crate::npc::find_free_spot_apart(&with_stalls, pos, &taken, PERSONAL_SPACE);
+        taken.push(pos);
         world.masters.insert(id, Master { teacher, pos, yaw: 0.0, price, wage, resident: None, hours, present: true, place });
         id += 1;
     }
     let people: Vec<crate::school::Townsman> =
         civil.as_ref().map(|c| c.people.iter().map(|p| crate::school::Townsman { role: p.role, pos: p.pos, yaw: p.yaw }).collect()).unwrap_or_default();
     for t in crate::school::tutors(&people) {
-        let pos = if t.resident.is_some() { t.pos } else { crate::npc::find_free_spot(&level, t.pos) };
+        let pos = if t.resident.is_some() { t.pos } else { crate::npc::find_free_spot_apart(&with_stalls, t.pos, &taken, PERSONAL_SPACE) };
+        taken.push(pos);
         // Стоит лицом к середине места (к агоре, ко входу в преторию).
         let yaw = match (t.resident, crate::level::place_pos(t.place)) {
             (None, Some(c)) if (c - pos).length() > 0.5 => crate::daily_life::yaw_to(pos, c),
@@ -1959,6 +1970,33 @@ mod tests {
         assert_eq!(coal_needed(&spec(brewing::Heat::Low, 1.0)), 1);
         assert!(coal_needed(&spec(brewing::Heat::High, 8.0)) > coal_needed(&spec(brewing::Heat::Low, 8.0)));
         assert!(coal_needed(&spec(brewing::Heat::High, 96.0)) <= 30);
+    }
+
+    /// Учителя и торговцы не стоят друг в друге (знахарка была внутри старосты Гунтариса
+    /// посреди готского селения).
+    #[test]
+    fn masters_do_not_stand_inside_merchants() {
+        let level = crate::level::level_colliders();
+        let mut app = App::new();
+        app.insert_resource(level.clone()).insert_resource(KnowledgeWorld::default()).add_systems(Startup, setup_world);
+        app.update();
+        let world = app.world().resource::<KnowledgeWorld>();
+        let mut people: Vec<(String, Vec3)> = crate::trade_server::merchant_spots(&level).iter().enumerate().map(|(i, s)| (crate::trade::merchants()[i].key.to_string(), s.0)).collect();
+        for (id, m) in &world.masters {
+            if m.resident.is_none() {
+                people.push((format!("учитель {id} {:?}", m.teacher), m.pos));
+            }
+        }
+        let mut bad = Vec::new();
+        for i in 0..people.len() {
+            for j in i + 1..people.len() {
+                let (a, b) = (people[i].1, people[j].1);
+                if a.xz().distance(b.xz()) < 1.0 && (a.y - b.y).abs() < 1.5 {
+                    bad.push(format!("{} и {}: {:.2} м", people[i].0, people[j].0, a.xz().distance(b.xz())));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "стоят друг в друге: {bad:?}");
     }
 
     /// Дикие кустики растут за стенами, на суше и там, где можно стоять; их много по округе.

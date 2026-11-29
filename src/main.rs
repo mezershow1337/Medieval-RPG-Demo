@@ -134,6 +134,8 @@ mod daily_life;
 mod daylight;
 mod life_client;
 mod night_lights;
+mod torch;
+mod torch_server;
 
 use protocol::DEFAULT_PORT;
 use std::net::SocketAddr;

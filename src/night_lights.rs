@@ -1,6 +1,6 @@
-//! Живой свет от факелов в руках жителей (ночные стражники и патрули).
-//! Свет — дочерняя сущность предмета в руке: когда житель убирает факел, он исчезает вместе с ним.
-//! Далёкие огни гасит общий `graphics::cull_far_lights` (по компоненту `Flicker`).
+//! Факелы в руках жителей (ночные стражники, обход, прохожие): модель факела и огонь
+//! (`torch::spawn_hand_torch`) — дочерние сущности предмета в руке: когда житель убирает
+//! факел, они исчезают вместе с ним. Далёкий свет гасит `torch::budget_torch_lights`.
 
 use crate::life_client::{LifeSystems, Prop, PropSlot, ShownProp};
 use bevy::prelude::*;
@@ -13,20 +13,14 @@ impl Plugin for NightLightsPlugin {
     }
 }
 
-/// Сила света факела (люмены) и дальность, м.
-const TORCH_LM: f32 = 30_000.0;
-const TORCH_RANGE: f32 = 10.0;
-
-fn torch_lights(mut commands: Commands, slots: Query<(Entity, &ShownProp), (With<PropSlot>, Changed<ShownProp>)>) {
+fn torch_lights(mut commands: Commands, models: Option<Res<crate::icons::ItemModels>>, slots: Query<(Entity, &ShownProp), (With<PropSlot>, Changed<ShownProp>)>) {
+    let Some(models) = models else { return };
     for (e, shown) in &slots {
         if shown.0 != Some(Prop::Torch) {
             continue;
         }
-        // Пламя — на конце древка (ось рукояти +Y, шар огня на 0.36 м).
-        commands.entity(e).with_child((
-            PointLight { color: Color::srgb(1.0, 0.55, 0.25), intensity: TORCH_LM, range: TORCH_RANGE, radius: 0.07, shadow_maps_enabled: false, ..default() },
-            Transform::from_xyz(0.0, 0.42, 0.0),
-            crate::graphics::Flicker { base: TORCH_LM, phase: (e.to_bits() % 997) as f32 * 0.37 },
-        ));
+        // Факел не даёт тени от своего же огня (голова у самого света).
+        commands.entity(e).insert(crate::self_body::Shade::NoShadow);
+        crate::torch::spawn_hand_torch(&mut commands, e, &models, (e.to_bits() % 99_991) as u32);
     }
 }
