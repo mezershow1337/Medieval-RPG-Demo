@@ -343,10 +343,16 @@ pub fn gate(b: &mut Builder, c: Vec3, along_x: bool, width: f32, spring: f32, in
     // Перемычка над створками (концы — в кладке под импостами).
     let (lo, hi) = boxed(c - along * (r - 0.02) - inward * 0.1 + Vec3::Y * lintel, c + along * (r - 0.02) + inward * 0.1 + Vec3::Y * (lintel + 0.26));
     b.solid_v((lo, hi), Mat::GateOak);
+    // Притвор снаружи под перемычкой: сомкнутые створки упираются в него верхом (створки ходят
+    // внутрь, распахнуть он не мешает), и над ними не светится щель.
+    let (lo, hi) = boxed(c - along * e - inward * (GATE_PLANK / 2.0 + 0.04) + Vec3::Y * (lintel - 0.05), c + along * e - inward * (GATE_PLANK / 2.0 + 0.003) + Vec3::Y * lintel);
+    b.mesh(Mat::GateOak).cuboid(lo, hi);
     // Тимпан: доски под сводом (полукруг арки на этой глубине), с обеих сторон.
     let base = lintel + 0.26;
     let steps = 18;
-    let mut pts = vec![c + along * (r - 0.02) + Vec3::Y * base];
+    // Низ тимпана заходит в перемычку: иначе между ними в тени свода светится полоска.
+    let foot = base - 0.06;
+    let mut pts = vec![c + along * (r - 0.02) + Vec3::Y * foot];
     for k in 0..=steps {
         let a = std::f32::consts::PI * k as f32 / steps as f32;
         let (u, y) = ((r - 0.02) * a.cos(), spring + (r - 0.02) * a.sin());
@@ -354,7 +360,7 @@ pub fn gate(b: &mut Builder, c: Vec3, along_x: bool, width: f32, spring: f32, in
             pts.push(c + along * u + Vec3::Y * y);
         }
     }
-    pts.push(c - along * (r - 0.02) + Vec3::Y * base);
+    pts.push(c - along * (r - 0.02) + Vec3::Y * foot);
     for side in [-1.0f32, 1.0] {
         let face: Vec<Vec3> = pts.iter().map(|p| *p + inward * side * 0.05).collect();
         let uvs: Vec<Vec2> = face.iter().map(|p| Vec2::new(p.dot(along), p.y)).collect();

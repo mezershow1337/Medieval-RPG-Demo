@@ -371,7 +371,7 @@ pub fn spawn_door_leaves(commands: &mut Commands, meshes: &mut Assets<Mesh>, woo
     let leaf_mesh = meshes.add(planks.build());
     let metal_mesh = meshes.add(metal.build());
     for (id, d) in doors.iter().enumerate() {
-        for leaf in d.leaves() {
+        for (k, leaf) in d.leaves().enumerate() {
             // Створка лежит от петли к середине проёма: локальный +X — от петли.
             let dir = leaf.closed;
             let base_yaw = (-dir.z).atan2(dir.x);
@@ -388,7 +388,7 @@ pub fn spawn_door_leaves(commands: &mut Commands, meshes: &mut Assets<Mesh>, woo
             if let Some(g) = d.gate {
                 // Изнанка (поперечины, засов) — по локальной оси Z, если она смотрит внутрь крепости.
                 let inside = if (base * Vec3::Z).dot(g.inward) > 0.0 { 1.0 } else { -1.0 };
-                let (oak_mb, iron_mb) = crate::gates::leaf_meshes(leaf.width, d.height - 0.02, inside);
+                let (oak_mb, iron_mb) = crate::gates::leaf_meshes(leaf.width, d.height - 0.02, inside, if k == 0 { 1.0 } else { -1.0 });
                 let (oak_m, iron_m) = (meshes.add(oak_mb.build()), meshes.add(iron_mb.build()));
                 e.with_children(|p| {
                     p.spawn((Mesh3d(oak_m), MeshMaterial3d(oak.clone()), Transform::IDENTITY));
