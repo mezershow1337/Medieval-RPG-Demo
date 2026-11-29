@@ -299,6 +299,42 @@ fn fbm(p: vec2<f32>) -> f32 {
     return v;
 }
 
+// Морское дно: (доля скалы, доля песка), остальное — галька. Та же формула — в seabed.rs
+// (`ground_mix`): по ней там же решают, какие водоросли где растут.
+fn seabed_mix(p: vec2<f32>, depth: f32, slope: f32) -> vec2<f32> {
+    let rn = fbm(p * 0.045 + vec2<f32>(3.1, 7.7)) + (fbm(p * 0.31) - 0.5) * 0.18;
+    let shallow = (1.0 - smoothstep(0.5, 2.5, depth)) * 0.06;
+    let rock = smoothstep(0.55, 0.63, rn + slope * 1.1 + shallow);
+    let sn = fbm(p * 0.028 + vec2<f32>(11.3, 2.9)) + (fbm(p * 0.5) - 0.5) * 0.1;
+    let sand = smoothstep(0.44, 0.52, sn + smoothstep(1.5, 6.0, depth) * 0.16 - slope * 1.5) * (1.0 - rock);
+    return vec2<f32>(rock, sand);
+}
+
+// Солнечные блики на дне (каустика): свет, собранный волнами поверхности в сетку ярких жилок.
+// Рисунок сдвинут по направлению солнца (свет идёт косо) и бежит со временем; глубже и дальше
+// от глаза — слабее. Возвращает добавку к яркости (0 — нет бликов).
+fn caustics(wp: vec3<f32>, sun: vec3<f32>, dist: f32) -> f32 {
+    let depth = SEA_Y - wp.y;
+    if sun.y <= 0.05 || depth <= 0.05 {
+        return 0.0;
+    }
+    let p = (wp.xz - sun.xz / sun.y * depth) * 0.85;
+    let t = globals.time * 0.4 + 23.0;
+    var ip = p;
+    var c = 1.0;
+    for (var i = 0; i < 4; i++) {
+        let tt = t * (1.0 - 3.5 / f32(i + 1));
+        ip = p + vec2<f32>(cos(tt - ip.x) + sin(tt + ip.y), sin(tt - ip.y) + cos(tt + ip.x));
+        c += 1.0 / length(vec2<f32>(p.x / (sin(ip.x + tt) / 0.005), p.y / (cos(ip.y + tt) / 0.005)));
+    }
+    c = 1.17 - pow(c / 4.0, 1.4);
+    let v = pow(abs(c), 8.0);
+    // Вдали жилки мельче пикселя и только рябят: остаётся ровная средняя прибавка.
+    let far = smoothstep(14.0, 34.0, dist);
+    let k = smoothstep(0.05, 0.35, sun.y) * exp(-depth * 0.13) * smoothstep(0.05, 0.6, depth);
+    return mix(min(v, 2.5), 0.22, far) * k;
+}
+
 // Вороной: x — расстояние до ближайшей точки, y — до второй, z — id клетки.
 fn voronoi(p: vec2<f32>) -> vec3<f32> {
     let i = floor(p);
@@ -1136,6 +1172,57 @@ fn fragment(
             let wet_edge = 1.0 - smoothstep(SEA_Y + 0.1, SEA_Y + 0.8, wp.y + (fbm(wp.xz * 0.7) - 0.5) * 0.5);
             ph.albedo = ph.albedo * mix(vec3<f32>(1.0), vec3<f32>(0.5, 0.54, 0.46), wet_edge);
             ph.rough = mix(ph.rough, 0.4, wet_edge * 0.7);
+            // Морское дно: известняковые плиты в бурой плёнке водорослей и щётках мидий, галька
+            // в зелёном налёте, поляны песка с рябью и ракушей, глубже — серый ил.
+            let sea_depth = SEA_Y - wp.y;
+            if sea_depth > 0.1 {
+                let sb = seabed_mix(wp.xz, sea_depth, slope);
+                let under = smoothstep(0.1, 0.9, sea_depth);
+                let dist = length(view.world_position.xyz - wp);
+                // Песок: рябь от зыби (гребни поперёк волны, местами изгибаются), зерно, ракуша.
+                let rdir = normalize(vec2<f32>(0.78, 0.62));
+                let rwarp = (fbm(wp.xz * 0.3 + vec2<f32>(2.2, 0.7)) - 0.5) * 7.0;
+                let rp = dot(wp.xz, rdir) * 8.5 + rwarp + (fbm(wp.xz * 1.6) - 0.5) * 1.8;
+                let raa = 1.0 - smoothstep(0.35, 1.4, fwidth(rp));
+                let crest = pow(0.5 + 0.5 * sin(rp), 2.0);
+                let slope_r = cos(rp) * (0.5 + 0.5 * sin(rp));
+                let sand_n = normalize(vec3<f32>(-rdir.x * slope_r * 0.35 * raa, 1.0, -rdir.y * slope_r * 0.35 * raa));
+                let grain = fbm(wp.xz * 11.0 + vec2<f32>(wp.y, 3.0));
+                let sv = voronoi(wp.xz * 6.5 + vec2<f32>(1.3, 8.8));
+                let shell = (1.0 - smoothstep(0.03, 0.09, sv.x)) * step(0.78, sv.z) * raa;
+                var sand_c = vec3<f32>(0.4, 0.36, 0.27) * (0.84 + 0.3 * grain) * (0.9 + 0.16 * crest * raa);
+                // Ложбинки ряби темнее: в них оседает органика.
+                sand_c = sand_c * mix(1.0, 0.82, (1.0 - crest) * raa * 0.6);
+                sand_c = mix(sand_c, vec3<f32>(0.74, 0.7, 0.62), shell * 0.75);
+                // Галька в зеленоватом налёте.
+                let peb_c = gravel.albedo * vec3<f32>(0.74, 0.78, 0.64);
+                // Скала дна: светлый известняк под бурой плёнкой, в трещинах — щётки мидий.
+                let film = smoothstep(0.35, 0.7, fbm(wp.xz * 0.8 + vec2<f32>(wp.y * 0.5, 9.1)));
+                var rock_b = mix(rock_cc * vec3<f32>(0.82, 0.8, 0.66), rock_cc * vec3<f32>(0.5, 0.45, 0.26) + vec3<f32>(0.02, 0.018, 0.004), 0.45 + 0.4 * film);
+                // Мидии — сплошными щётками рваной формы в трещинах и ложбинах (не россыпью
+                // точек): внутри щётки раковины плотно, между ними — тёмные щели.
+                let crack = 1.0 - smoothstep(0.35, 0.7, fbm(wp.xz * 0.55 + vec2<f32>(6.1, wp.y)));
+                let mat_n = fbm(wp.xz * 1.4 + vec2<f32>(wp.y * 0.7, 2.6)) + (fbm(wp.xz * 5.0) - 0.5) * 0.25;
+                let mv = voronoi(vec2<f32>(wp.x * 36.0 + wp.z * 12.0, wp.z * 19.0 - wp.x * 6.0) + vec2<f32>(4.4, 1.7));
+                let shell_aa = 1.0 - smoothstep(0.4, 1.2, fwidth(wp.x * 36.0));
+                let shell_edge = mix(0.6, smoothstep(0.05, 0.35, mv.y - mv.x), shell_aa);
+                let mussel = smoothstep(0.62, 0.7, mat_n + crack * 0.12) * crack * (1.0 - smoothstep(16.0, 34.0, dist));
+                // Каждая раковина выпуклая: к середине светлее, с сизым отливом; щели между ними чёрные.
+                let bulge = mix(0.8, 0.55 + 0.9 * (1.0 - smoothstep(0.0, 0.45, mv.x)), shell_aa);
+                let shell_c = vec3<f32>(0.022, 0.023, 0.03) * (0.75 + 0.5 * fract(mv.z * 13.7) * shell_aa) * (0.25 + 0.75 * shell_edge) * bulge;
+                rock_b = mix(rock_b, shell_c, mussel * 0.92);
+                let rock_bn = normalize(mix(n, rock.n, 0.75));
+                let sea_c = mix(mix(peb_c, sand_c, sb.y), rock_b, sb.x);
+                var sea_n = normalize(mix(mix(gravel.n, sand_n, sb.y), rock_bn, sb.x));
+                var sea_r = mix(mix(gravel.rough * 0.8, 0.92, sb.y), mix(0.75, 0.35, mussel), sb.x);
+                // Глубже — серый ил поверх всего, кроме крутой скалы.
+                let silt = smoothstep(5.0, 13.0, sea_depth + (fbm(wp.xz * 0.2) - 0.5) * 3.0) * (1.0 - sb.x * 0.7);
+                let silt_c = vec3<f32>(0.25, 0.25, 0.21) * (0.85 + 0.3 * grain);
+                ph.albedo = mix(ph.albedo, mix(sea_c, silt_c, silt * 0.7), under);
+                sea_n = normalize(mix(sea_n, n, silt * 0.6));
+                ph.n = normalize(mix(ph.n, sea_n, under));
+                ph.rough = mix(ph.rough, sea_r, under);
+            }
             color = ph.albedo;
         } else {
             if kind == 15 {
@@ -1295,6 +1382,10 @@ fn fragment(
         N = normalize(mix(N, n, puddle * 0.92 + wet * up * 0.25));
     }
 
+    // Под водой на всё ложатся солнечные блики (дно, сваи, подводные стены).
+    if !water && wp.y < SEA_Y - 0.05 {
+        color *= 1.0 + caustics(wp, pom_sun, length(view.world_position.xyz - wp)) * 1.3;
+    }
     pbr_input.material.base_color = vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
     pbr_input.material.perceptual_roughness = rough;
     pbr_input.N = N;

@@ -52,3 +52,7 @@ https://polyhaven.com/license): можно использовать, менят�
 | limewash_b | [PaintedPlaster017](https://ambientcg.com/view?id=PaintedPlaster017) | вариант побелки: гладкая, в волосяных трещинах |
 | wood_b | [weathered_planks](https://polyhaven.com/a/weathered_planks) (Poly Haven, Dario Barresi, Dimitrios Savva) | вариант досок: узкие, обветренные |
 | wood_c | [old_planks_02](https://polyhaven.com/a/old_planks_02) (Poly Haven, Rob Tuytel) | вариант досок: старые, с сучками |
+
+`vegetation/seaweed_atlas.png` (цистозира, зостера, ульва, филлофора) отрендерен в Blender скриптом
+`tools/vegetation/blender_seaweed.py` и упакован `tools/vegetation/pack_seaweed_atlas.py`; вся
+геометрия и материалы созданы кодом этого проекта. `fish_atlas.png` — см. assets/models/CREDITS.md.

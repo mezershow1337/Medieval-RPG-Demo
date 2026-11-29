@@ -340,7 +340,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     if below {
         // ---- Снизу, из-под воды ----
-        let n_down = -N;
+        // Снизу мелкая рябь вдвое слабее: иначе край окна Снелла рвётся на кляксы.
+        let Nu = normalize(mix(big, N, 0.5));
+        let n_down = -Nu;
         // Луч из воды в воздух: окно Снелла (≈ 97°), за ним — полное внутреннее отражение.
         let tr = refract(-v, n_down, 1.333);
         var col: vec3<f32>;
@@ -349,7 +351,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         if dot(tr, tr) < 1e-4 {
             col = scatter;
         } else {
-            let cos_t = max(dot(-v, n_down), 0.0);
+            // Угол падения луча, идущего вверх, к нормали поверхности (вверх).
+            let cos_t = max(dot(-v, Nu), 0.0);
             let fres = 0.02 + 0.98 * pow(1.0 - cos_t, 5.0);
             var s = water.sky;
             s.zenith.w = t;
@@ -364,8 +367,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.material.reflectance = vec3<f32>(0.0);
         pbr_input.material.emissive = vec4<f32>(0.0);
         var out: FragmentOutput;
-        var lit = apply_pbr_lighting(pbr_input);
-        lit = vec4<f32>(lit.rgb + col, 1.0);
+        // Освещение Bevy снизу не считаем: для изнанки (NdotV < 0) блик солнца раздувался и
+        // рисовал вокруг солнца тёплый круг с резким краем. Цвет толщи и окно — всё, что видно.
+        let lit = vec4<f32>(col, 1.0);
         out.color = main_pass_post_lighting_processing(pbr_input, lit);
         return out;
     }

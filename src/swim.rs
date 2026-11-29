@@ -343,7 +343,9 @@ fn underwater_view(
         let c = Vec3::new(0.05, 0.22, 0.24) * light * dim;
         *fog = DistanceFog {
             color: Color::linear_rgb(c.x, c.y, c.z),
-            directional_light_color: Color::linear_rgba(0.2 * light, 0.35 * light, 0.3 * light, 0.4),
+            // Без рассеяния солнца в дымке: Bevy гасит его по карте теней в точке, и на изнанке
+            // волн выходил круг с резким краем (вокруг направления на солнце).
+            directional_light_color: Color::NONE,
             directional_light_exponent: 8.0,
             falloff: FogFalloff::from_visibility(26.0),
         };
