@@ -674,6 +674,8 @@ struct Builder {
     /// прясла стены свой, поэтому у соседей черепица потёрта в разных местах, а камни в
     /// кладке выпирают по-разному. Какой слой фото за ним стоит — `graphics::variant_layers`.
     variant: u8,
+    /// Строится ли сейчас в своих координатах ([`Builder::placed`], пол на y = 0), а не в мировых.
+    local: bool,
 }
 
 /// Сколько вариантов текстур различает шейдер: три для кровли × три для стен и дерева.
@@ -712,6 +714,7 @@ impl Builder {
             house: None,
             wealth: 1,
             variant: 0,
+            local: false,
         }
     }
 
@@ -780,6 +783,7 @@ impl Builder {
         t.house = self.house;
         t.wealth = self.wealth;
         t.variant = self.variant;
+        t.local = true;
         t.keep_clear = keep_clear;
         f(&mut t);
         let pt = |p: Vec3| quarter(p, turn) + offset;
@@ -1836,5 +1840,65 @@ mod roof_tests {
         let n = layout.roofs.len();
         assert!(n > 5_000, "крыш почти нет: {n}");
         assert!(n < 40_000, "слишком много плит: {n}");
+    }
+}
+
+/// Проверки постройки «на глаз», которые раньше ловил только игрок: жерди, улетающие в небо,
+/// двери ниже человеческого роста.
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// Ни один кусок декора за стенами не висит высоко над землёй без опоры: такое бывало,
+    /// когда жерди навеса ставились от нулевой высоты мира, а земля у моря ниже нуля.
+    /// Высокие постройки (башни, маяк, горы, деревья — не декор) сюда не попадают: за стенами
+    /// нет ничего выше 14 м над землёй под ним.
+    #[test]
+    fn nothing_flies_above_the_ground_outside_the_walls() {
+        keep_meshes();
+        let layout = shared_full();
+        let mut bad: Vec<(Mat, Vec3, f32)> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if matches!(mat, Mat::Terrain | Mat::Water) {
+                continue;
+            }
+            for tri in mb.triangles() {
+                for p in tri {
+                    if city_wall_distance(p.x, p.z) < 40.0 || p.x.abs() > WORLD_HALF || p.z.abs() > WORLD_HALF {
+                        continue;
+                    }
+                    // Над водой — корабли с мачтами и мостки на сваях: там земля — дно.
+                    let ground = ground_y(p.x, p.z);
+                    if ground < WATER_Y + 0.5 {
+                        continue;
+                    }
+                    let up = p.y - ground;
+                    if up > 14.0 && !bad.iter().any(|b| b.1.distance(p) < 5.0) {
+                        bad.push((*mat, p, up));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "висит над землёй: {:?}", &bad[..bad.len().min(20)]);
+    }
+
+    /// Координаты мест для обхода со снимками: `cargo test print_spots -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_spots() {
+        for p in places() {
+            println!("SPOT {} {:.1} {:.1} {:.1}", p.id, p.pos.x, p.pos.y, p.pos.z);
+        }
+        for m in crate::trade::MERCHANTS {
+            println!("MERCHANT {} {}", m.name, m.place);
+        }
+    }
+
+    /// Двери в рост человека: не ниже 1,9 м (кроме лазов и погребов уже 1,0 м).
+    #[test]
+    fn doors_are_human_height() {
+        let layout = shared();
+        let low: Vec<_> = layout.doors.iter().filter(|d| d.width >= 0.8 && d.height < 1.9).map(|d| (d.center, d.height)).collect();
+        assert!(low.is_empty(), "низкие двери: {low:?}");
     }
 }

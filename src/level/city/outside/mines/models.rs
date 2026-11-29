@@ -657,11 +657,10 @@ fn ground_patch(b: &mut Builder, r: Rect, step: f32, col: f32, height: impl Fn(f
             if skip(c) {
                 continue;
             }
-            // Материал — по треугольнику: граница двух земель идёт по диагоналям, не клетками.
+            // Материал — по треугольнику; там, где граница двух земель режет треугольник, он
+            // дробится (до 1/8 шага), и кромка идёт плавной линией, а не зубцами сетки.
             for t in [[0usize, 1, 2], [0, 2, 3]] {
-                let m = b.mesh(mat((q[t[0]] + q[t[1]] + q[t[2]]) / 3.0));
-                let ids: Vec<u32> = t.iter().map(|&i| m.vert(q[i], normal(q[i]), Vec2::new(q[i].x, q[i].z))).collect();
-                m.index_tri(ids[0], ids[1], ids[2]);
+                patch_tri(b, [q[t[0]], q[t[1]], q[t[2]]], 3, &mat, &normal);
             }
         }
     }
@@ -681,6 +680,24 @@ fn ground_patch(b: &mut Builder, r: Rect, step: f32, col: f32, height: impl Fn(f
             b.invisible.push(Aabb::new(Vec3::new(xa, bot - 2.0, za), Vec3::new(xb, (top + hs[4]) * 0.5, zb)));
         }
     }
+}
+
+/// Треугольник своей земли: если вершины и середина одного материала (или дробить уже
+/// некуда) — один треугольник, иначе — четыре по серединам сторон. Новые точки лежат на
+/// сторонах (высота — по прямой), поэтому на стыке с недроблёным соседом нет щелей.
+fn patch_tri(b: &mut Builder, v: [Vec3; 3], depth: u32, mat: &impl Fn(Vec3) -> Mat, normal: &impl Fn(Vec3) -> Vec3) {
+    let c = (v[0] + v[1] + v[2]) / 3.0;
+    let mc = mat(c);
+    if depth > 0 && v.iter().any(|&p| mat(p) != mc) {
+        let (a, bb, cc) = ((v[0] + v[1]) * 0.5, (v[1] + v[2]) * 0.5, (v[2] + v[0]) * 0.5);
+        for t in [[v[0], a, cc], [a, v[1], bb], [cc, bb, v[2]], [a, bb, cc]] {
+            patch_tri(b, t, depth - 1, mat, normal);
+        }
+        return;
+    }
+    let m = b.mesh(mc);
+    let ids: Vec<u32> = v.iter().map(|&p| m.vert(p, normal(p), Vec2::new(p.x, p.z))).collect();
+    m.index_tri(ids[0], ids[1], ids[2]);
 }
 
 // ---------------------------------------------------------------------------
@@ -833,12 +850,12 @@ fn rod_ring(b: &mut Builder, c: Vec3, r: f32, t: f32) {
 }
 
 // ---------------------------------------------------------------------------
-// Землянка рудокопов
+// Избушка рудокопов
 // ---------------------------------------------------------------------------
 
-/// Землянка: сруб из круглого леса (венцы с выпусками на углах), на треть в земле — с трёх
-/// сторон присыпан валом; двускатная кровля по жердям, крытая дёрном; дверь в торце.
-/// Вырез рельефа под землянку (кратный клетке 6 м) — с запасом под вал и прокоп к двери.
+/// Избушка: сруб из круглого леса (венцы с выпусками на углах) в рост человека, на площадке,
+/// врезанной в склон, и на бутовом цоколе; двускатная кровля по жердям под камышом; дверь в торце.
+/// Вырез рельефа под избушку (кратный клетке 6 м) — с запасом под откосы площадки.
 fn area_of(h: Rect) -> Rect {
     let cell = terrain::CELL;
     let snap = |v: f32, up: bool| if up { (v / cell).ceil() * cell } else { (v / cell).floor() * cell };
@@ -848,7 +865,9 @@ fn area_of(h: Rect) -> Rect {
 pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
     let (w, d) = (h.w(), h.d());
     let c = Vec3::new(h.cx(), hy, h.cz());
-    // Земля вокруг своя: пол внутри ниже склона, вал с трёх сторон, к двери (+X) — прокоп.
+    // Земля вокруг своя: сруб стоит на ровной площадке, врезанной в склон. Выше по склону земля
+    // срезана до уровня пола (уступ отходит от стен откосом, брёвна не засыпаны), ниже — сруб
+    // стоит на бутовом цоколе, а земля остаётся своей.
     let height = move |x: f32, z: f32| {
         let inside = x > h.x0 - 0.01 && x < h.x1 + 0.01 && z > h.z0 - 0.01 && z < h.z1 + 0.01;
         if inside {
@@ -858,13 +877,8 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
         let dz = (h.z0 - z).max(z - h.z1).max(0.0);
         let dist = (dx * dx + dz * dz).sqrt();
         let nat = ground_y(x, z);
-        let berm = hy + 0.85 - (dist - 0.3).max(0.0) * 0.55 + (noise3(Vec3::new(x, 0.0, z) * 0.9, 151) - 0.47) * 0.25 * smoothstep(0.3, 1.0, dist);
-        let mut y = nat.max(berm);
-        if x > h.x1 - 0.01 {
-            let lat = (z - h.cz()).abs();
-            let trench = hy + (x - h.x1 - 0.9).max(0.0) * 0.45 + smoothstep(0.5, 1.5, lat) * 2.0;
-            y = y.min(trench).max(hy);
-        }
+        let cut = hy - 0.06 + (dist - 0.7).max(0.0) * 0.9 + (noise3(Vec3::new(x, 0.0, z) * 0.9, 151) - 0.47) * 0.12 * smoothstep(0.7, 1.5, dist);
+        let y = nat.min(cut);
         // К краю выреза — ровно в рельеф, без уступа.
         let a = area_of(h);
         let edge = (x - a.x0).min(a.x1 - x).min(z - a.z0).min(a.z1 - z);
@@ -872,15 +886,28 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
     };
     let area = area_of(h);
     let inside = move |p: Vec3| p.x > h.x0 && p.x < h.x1 && p.z > h.z0 && p.z < h.z1;
-    let mat = move |p: Vec3| if inside(p) || (p.x > h.x1 && p.y < ground_y(p.x, p.z) - 0.08) { Mat::Earth } else { Mat::Terrain };
+    // Срезанный откос — тоже дёрн: граница «земля/трава» по треугольникам сетки шла зубцами.
+    let mat = move |p: Vec3| if inside(p) { Mat::Earth } else { Mat::Terrain };
     ground_patch(b, area, 0.5, 0.75, height, mat, |_| false, inside);
     b.solid([h.x0, hy - 1.0, h.z0], [h.x1, hy, h.z1], Mat::Earth);
+    // Бутовый цоколь под нижним венцом: держит сруб над сырой землёй ниже по склону.
+    let low = [(h.x0, h.cz()), (h.x1, h.cz()), (h.cx(), h.z0), (h.cx(), h.z1), (h.x0, h.z0), (h.x1, h.z1), (h.x0, h.z1), (h.x1, h.z0)].iter().map(|&(x, z)| ground_y(x, z)).fold(hy, f32::min);
+    let pb = 0.18;
+    for (lo, hi) in [
+        (Vec3::new(h.x0 - pb, low - 0.4, h.z0 - pb), Vec3::new(h.x1 + pb, hy + 0.04, h.z0 + 0.3)),
+        (Vec3::new(h.x0 - pb, low - 0.4, h.z1 - 0.3), Vec3::new(h.x1 + pb, hy + 0.04, h.z1 + pb)),
+        (Vec3::new(h.x0 - pb, low - 0.4, h.z0 + 0.3), Vec3::new(h.x0 + 0.3, hy + 0.04, h.z1 - 0.3)),
+        (Vec3::new(h.x1 - 0.3, low - 0.4, h.z0 + 0.3), Vec3::new(h.x1 + pb, hy + 0.04, h.z1 - 0.3)),
+    ] {
+        b.solid(lo.to_array(), hi.to_array(), Mat::Rubble);
+    }
     b.placed(c, move |t| {
         let l = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
         let r = 0.13;
-        let ht = 1.6;
-        let (dz0, dz1) = (-0.48, 0.48);
-        let door_h = 1.5;
+        // Сруб в рост человека: стены 2,3 м, дверь 1,95 м.
+        let ht = 2.3;
+        let (dz0, dz1) = (-0.5, 0.5);
+        let door_h = 1.95;
         let ix = l.x1 - 0.15;
         // Венцы: вдоль X и вдоль Z сдвинуты на полбревна (замок «в обло»).
         let mut k = 0u32;
@@ -906,6 +933,15 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
             y += r * 1.0;
             k += 1;
         }
+        // Конопатка: мох с глиной в пазах между венцами — сквозь стены не светит.
+        let ch = 0.06;
+        for z in [l.z0 + 0.15, l.z1 - 0.15] {
+            t.decor([l.x0 + 0.1, 0.02, z - ch], [l.x1 - 0.1, ht, z + ch], Mat::Earth);
+        }
+        t.decor([l.x0 + 0.15 - ch, 0.02, l.z0 + 0.1], [l.x0 + 0.15 + ch, ht, l.z1 - 0.1], Mat::Earth);
+        t.decor([ix - ch, 0.02, l.z0 + 0.1], [ix + ch, ht, dz0 - 0.1], Mat::Earth);
+        t.decor([ix - ch, 0.02, dz1 + 0.1], [ix + ch, ht, l.z1 - 0.1], Mat::Earth);
+        t.decor([ix - ch, door_h + 0.05, dz0 - 0.1], [ix + ch, ht, dz1 + 0.1], Mat::Earth);
         // Дверная коробка: косяки и притолока.
         for z in [dz0 - 0.06, dz1 + 0.06] {
             log(t, Vec3::new(ix + 0.02, 0.0, z), Vec3::new(ix + 0.02, door_h + 0.08, z), 0.08, 0.075, 6500 + (z > 0.0) as u32);
@@ -920,7 +956,7 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
         kit::hidden(t, Vec3::new(ix - 0.14, 0.0, dz1), Vec3::new(ix + 0.14, ht, l.z1));
         kit::hidden(t, Vec3::new(ix - 0.14, door_h, dz0), Vec3::new(ix + 0.14, ht, dz1));
         // Кровля: конёк вдоль X, стропила-жерди, по ним слой дёрна; фронтоны из венцов.
-        let ridge = ht + 1.25;
+        let ridge = ht + 1.5;
         let (ez, eave) = (d / 2.0 + 0.45, ht - 0.2);
         log(t, Vec3::new(l.x0 - 0.5, ridge, 0.0), Vec3::new(l.x1 + 0.5, ridge + 0.02, 0.0), 0.12, 0.11, 6600);
         let nraf = 7;

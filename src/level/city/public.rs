@@ -1280,7 +1280,7 @@ pub fn citadel(b: &mut Builder) {
         beds_along(b, Rect::new(room.x1 - 2.2, room.z0, room.x1, room.z1), &mut rng);
         for q in 0..4 {
             let z = room.z0 + 0.5 + q as f32 * 0.25;
-            b.mesh(Mat::Wood).beam(Vec3::new(room.x0 + 0.35, 0.0, z), Vec3::new(room.x0 + 0.35, 2.6, z), 0.015, 0.015, Vec3::X);
+            kit::pole(b, Vec3::new(room.x0 + 0.35, 0.0, z), Vec3::new(room.x0 + 0.35, 2.6, z), 0.015);
             b.mesh(Mat::Iron).spire(Vec3::new(room.x0 + 0.35, 2.6, z), 0.04, 0.25, 4);
         }
         let rc = room.center(0.0);
@@ -1316,7 +1316,7 @@ pub fn citadel(b: &mut Builder) {
     b.at(yard.x, yard.z);
     let pell = yard + Vec3::new(5.0, 0.0, 2.0);
     b.solid([pell.x - 0.15, 0.0, pell.z - 0.15], [pell.x + 0.15, 1.9, pell.z + 0.15], Mat::Wood);
-    b.mesh(Mat::Wood).beam(pell + Vec3::new(-0.55, 1.45, 0.0), pell + Vec3::new(0.55, 1.45, 0.0), 0.05, 0.05, Vec3::Y);
+    kit::pole(b, pell + Vec3::new(-0.55, 1.45, 0.0), pell + Vec3::new(0.55, 1.45, 0.0), 0.05);
     kit::cistern_mouth(b, yard + Vec3::new(-12.0, 0.0, -3.0));
     b.torch(yard.x, 3.0, c.z1 - 0.3, Vec3::NEG_Z);
     let m = b.mesh(Mat::Wood);

@@ -25,6 +25,7 @@ pub(crate) mod interior;
 pub(crate) mod kit;
 pub(crate) mod outside;
 pub(crate) mod plan;
+pub(crate) mod presets;
 pub(crate) mod port;
 pub(crate) mod public;
 pub(crate) mod ships;

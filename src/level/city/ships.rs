@@ -370,7 +370,7 @@ pub fn ship(b: &mut Builder, s: &Ship, at: Vec3, yaw: f32) -> Moored {
         wood.quad([bc - d * 0.8 - wd * 0.05, bc + d * 0.8 - wd * 0.05, bc + d * 0.8 + wd * 0.5, bc - d * 0.8 + wd * 0.5], side);
         wood.quad([bc - d * 0.8 - wd * 0.05, bc + d * 0.8 - wd * 0.05, bc + d * 0.8 + wd * 0.5, bc - d * 0.8 + wd * 0.5], -side);
         // Румпель внутрь.
-        b.mesh(Mat::Wood).beam(pivot + Vec3::Y * 0.8 + fwd * 0.28, pivot + Vec3::Y * 0.9 + fwd * 0.3 - side * sd * 1.1, 0.035, 0.035, Vec3::Y);
+        kit::pole(b, pivot + Vec3::Y * 0.8 + fwd * 0.28, pivot + Vec3::Y * 0.9 + fwd * 0.3 - side * sd * 1.1, 0.035);
     }
 
     // ---- Вёсла: вынуты, лежат на уключинах лопастями над водой.
@@ -568,7 +568,7 @@ pub fn skiff(b: &mut Builder, at: Vec3, yaw: f32) {
     for sd in [-1.0f32, 1.0] {
         let a = f.pt(0.3, 0.95, sd) + Vec3::Y * 0.08;
         let c = f.pt(0.78, 0.9, -sd) + Vec3::Y * 0.12;
-        b.mesh(Mat::Wood).beam(a, c, 0.028, 0.028, Vec3::Y);
+        kit::pole(b, a, c, 0.028);
     }
     // Сеть и корзина на дне.
     let p = f.o + fwd * (-1.4) + Vec3::Y * (at.y + 0.06 + 0.12);

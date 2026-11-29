@@ -284,7 +284,7 @@ pub fn wall_hanging(b: &mut Builder, p: Vec3, out: Vec3, w: f32, h: f32, rng: &m
         let q = lo + side * ((k as f32 + 0.5) * w / n as f32);
         fringe.cuboid(q - side * 0.006 - Vec3::Y * 0.07, q + side * 0.006 + out * 0.01);
     }
-    b.mesh(Mat::Wood).beam(p - side * (w / 2.0 + 0.08) + Vec3::Y * (h / 2.0 + 0.02) + out * 0.02, p + side * (w / 2.0 + 0.08) + Vec3::Y * (h / 2.0 + 0.02) + out * 0.02, 0.015, 0.015, out);
+    kit::pole(b, p - side * (w / 2.0 + 0.08) + Vec3::Y * (h / 2.0 + 0.02) + out * 0.02, p + side * (w / 2.0 + 0.08) + Vec3::Y * (h / 2.0 + 0.02) + out * 0.02, 0.015);
 }
 
 /// Цоколь, расписанный красной охрой, с тёмной полосой поверху — вдоль всех стен комнаты,
@@ -383,7 +383,7 @@ pub fn utensil_rail(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
     b.mesh(Mat::Wood).cuboid(p - side * 0.6 - Vec3::Y * 0.03, p + side * 0.6 + out * 0.04 + Vec3::Y * 0.03);
     for k in 0..4 {
         let q = p + side * (-0.45 + k as f32 * 0.3) + out * 0.04;
-        b.mesh(Mat::Wood).beam(q, q + out * 0.08 + Vec3::Y * 0.02, 0.01, 0.01, Vec3::Y);
+        kit::pole(b, q, q + out * 0.08 + Vec3::Y * 0.02, 0.01);
         match (k + rng.int(4)) % 4 {
             // Сковорода с длинной ручкой (висит на ручке).
             0 => {
@@ -413,7 +413,7 @@ pub fn utensil_rail(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
 
 /// Связка вяленой рыбы или колбас на шесте под потолком.
 pub fn hanging_fish(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
-    b.mesh(Mat::Wood).beam(a, c, 0.025, 0.025, Vec3::Y);
+    kit::pole(b, a, c, 0.025);
     for k in 0..n {
         let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
         b.mesh(Mat::Canvas).beam(q, q - Vec3::Y * 0.12, 0.004, 0.004, Vec3::X);
@@ -451,7 +451,7 @@ pub fn mortarium(b: &mut Builder, p: Vec3) {
 pub fn chopping_block(b: &mut Builder, p: Vec3) {
     b.mesh(Mat::Wood).lathe(p, &[(0.0, 0.0), (0.2, 0.0), (0.21, 0.5), (0.0, 0.52)], 10);
     b.mesh(Mat::Iron).beam(p + Vec3::new(-0.05, 0.53, 0.0), p + Vec3::new(0.1, 0.62, 0.0), 0.04, 0.005, Vec3::Z);
-    b.mesh(Mat::Wood).beam(p + Vec3::new(0.1, 0.62, 0.0), p + Vec3::new(0.22, 0.7, 0.0), 0.012, 0.012, Vec3::Z);
+    kit::pole(b, p + Vec3::new(0.1, 0.62, 0.0), p + Vec3::new(0.22, 0.7, 0.0), 0.012);
     kit::hidden(b, p - Vec3::new(0.2, 0.0, 0.2), p + Vec3::new(0.2, 0.52, 0.2));
 }
 
@@ -470,9 +470,9 @@ pub fn amphora_ring(b: &mut Builder, p: Vec3, rng: &mut Rng) {
 pub fn skein_pole(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
     let p = p - out * 0.03;
-    b.mesh(Mat::Wood).beam(p - side * 0.6 + out * 0.12, p + side * 0.6 + out * 0.12, 0.018, 0.018, Vec3::Y);
+    kit::pole(b, p - side * 0.6 + out * 0.12, p + side * 0.6 + out * 0.12, 0.018);
     for s in [-0.6f32, 0.6] {
-        b.mesh(Mat::Wood).beam(p + side * s, p + side * s + out * 0.14, 0.015, 0.015, Vec3::Y);
+        kit::pole(b, p + side * s, p + side * s + out * 0.14, 0.015);
     }
     for k in 0..5 {
         let q = p + side * (-0.48 + k as f32 * 0.24) + out * 0.12;
@@ -547,7 +547,7 @@ pub fn wash_stand(b: &mut Builder, p: Vec3, rich: bool) {
 pub fn broom(b: &mut Builder, p: Vec3, out: Vec3) {
     let top = p - out * 0.02 + Vec3::Y * 1.3;
     let foot = p + out * 0.3;
-    b.mesh(Mat::Wood).beam(foot + Vec3::Y * 0.3, top, 0.014, 0.014, out);
+    kit::pole(b, foot + Vec3::Y * 0.3, top, 0.014);
     b.mesh(Mat::Thatch).beam(foot, foot + (top - foot).normalize() * 0.35, 0.09, 0.03, Vec3::Y);
 }
 
@@ -903,7 +903,7 @@ fn wall_thing(b: &mut Builder, at: Vec3, s: Side, what: Wall, wealth: u8, rng: &
 
 /// Деревянный колышек в стене.
 fn peg(b: &mut Builder, p: Vec3, out: Vec3) {
-    b.mesh(Mat::Wood).beam(p - out * 0.01, p + out * 0.1 + Vec3::Y * 0.02, 0.014, 0.014, Vec3::Y);
+    kit::pole(b, p - out * 0.01, p + out * 0.1 + Vec3::Y * 0.02, 0.014);
 }
 
 /// Плащ или туника на колышке: ткань широкими складками.
@@ -982,7 +982,7 @@ fn wall_tools(b: &mut Builder, p: Vec3, out: Vec3, along: Vec3, rng: &mut Rng) {
     peg(b, p + along * 0.32, out);
     // Серп.
     let s0 = p - along * 0.32 + out * 0.06;
-    b.mesh(Mat::Wood).beam(s0, s0 - Vec3::Y * 0.14, 0.015, 0.015, out);
+    kit::pole(b, s0, s0 - Vec3::Y * 0.14, 0.015);
     let blade: Vec<Vec3> = (0..=8).map(|k| {
         let a = k as f32 / 8.0 * 3.4;
         s0 - Vec3::Y * 0.14 + along * (a.sin() * 0.13) - Vec3::Y * ((1.0 - a.cos()) * 0.1)
@@ -990,7 +990,7 @@ fn wall_tools(b: &mut Builder, p: Vec3, out: Vec3, along: Vec3, rng: &mut Rng) {
     b.mesh(Mat::Iron).beam_path(&blade, 0.012, 0.003, out);
     // Мотыга.
     let h0 = p + out * 0.06;
-    b.mesh(Mat::Wood).beam(h0 + Vec3::Y * 0.05, h0 - Vec3::Y * 0.9, 0.018, 0.018, out);
+    kit::pole(b, h0 + Vec3::Y * 0.05, h0 - Vec3::Y * 0.9, 0.018);
     b.mesh(Mat::Iron).beam(h0 - Vec3::Y * 0.9, h0 - Vec3::Y * 0.9 + out * 0.18 - Vec3::Y * 0.05, 0.05, 0.006, along);
     // Моток верёвки.
     let r0 = p + along * 0.32 + out * 0.07 - Vec3::Y * 0.14;

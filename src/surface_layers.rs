@@ -20,8 +20,8 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "roof", source: "MrpgByzRoof", meters: 1.50, mean: [0.1762, 0.0766, 0.0430] },
     // 4 — грубые старые доски
     Layer { name: "wood", source: "Planks039", meters: 2.40, mean: [0.4729, 0.3091, 0.1390] },
-    // 5 — тёмное дерево без швов
-    Layer { name: "beam", source: "Wood060", meters: 1.60, mean: [0.1417, 0.0614, 0.0318] },
+    // 5 — обветренное окорённое бревно: стойки, жерди, срубы (фотоскан Poly Haven, повёрнут волокнами вдоль u)
+    Layer { name: "beam", source: "wood_trunk_wall", meters: 2.00, mean: [0.0729, 0.0467, 0.0342] },
     // 6 — утоптанная сухая земля
     Layer { name: "earth", source: "Ground109", meters: 3.00, mean: [0.1922, 0.1459, 0.0840] },
     // 7 — трава
@@ -40,8 +40,8 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "brick", source: "Bricks097", meters: 1.60, mean: [0.2359, 0.1551, 0.0970] },
     // 14 — грубая шерстяная ткань
     Layer { name: "wool", source: "Fabric045", meters: 0.60, mean: [0.5422, 0.5370, 0.5253] },
-    // 15 — кованое железо
-    Layer { name: "iron", source: "Metal052C", meters: 1.20, mean: [0.5123, 0.5291, 0.5284] },
+    // 15 — кованое железо в ржавчине и окалине: котлы, оковки, инструмент (фотоскан Poly Haven)
+    Layer { name: "iron", source: "rust_coarse_01", meters: 1.20, mean: [0.1236, 0.0418, 0.0146] },
     // 16 — бронза/медь с патиной
     Layer { name: "bronze", source: "Metal047B", meters: 1.20, mean: [0.1576, 0.0852, 0.0559] },
     // 17 — золото
@@ -54,8 +54,8 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "ceramic", source: "Clay002", meters: 0.90, mean: [0.2990, 0.1198, 0.0648] },
     // 21 — дублёная кожа: мехи, ремни, сёдла, переплёты
     Layer { name: "leather", source: "Leather014", meters: 0.70, mean: [0.0800, 0.0378, 0.0331] },
-    // 22 — небелёный лён: навесы, паруса, мешки, занавеси
-    Layer { name: "linen", source: "Fabric061", meters: 0.50, mean: [0.2511, 0.2289, 0.2062] },
+    // 22 — небелёный лён грубого тканья: навесы, паруса, мешки, тюфяки (фотоскан Poly Haven)
+    Layer { name: "linen", source: "rough_linen", meters: 0.60, mean: [0.2470, 0.3524, 0.5285] },
     // 23 — валяная шерсть: войлок юрт, кошмы, подстилки
     Layer { name: "felt", source: "Fabric034", meters: 0.70, mean: [0.3598, 0.3497, 0.3800] },
     // 24 — тканый шерстяной ковёр

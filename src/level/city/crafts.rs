@@ -336,7 +336,7 @@ pub fn winery(b: &mut Builder) {
     let wt = Vec3::new(p1.x, 0.0, p1.z);
     b.mesh(Mat::Limestone).lathe(wt, &[(0.6, 0.0), (0.6, 0.7), (0.0, 0.7)], 12);
     kit::hidden(b, wt - Vec3::new(0.6, 0.0, 0.6), wt + Vec3::new(0.6, 0.7, 0.6));
-    b.mesh(Mat::Wood).beam(wt + Vec3::Y * 0.7, p1, 0.03, 0.03, Vec3::X);
+    kit::pole(b, wt + Vec3::Y * 0.7, p1, 0.03);
     // Ряды долиев, врытых по плечи.
     for row in 0..2 {
         for k in 0..5 {
@@ -538,7 +538,7 @@ pub fn iron_yard(b: &mut Builder, f: super::houses::Frame) {
         coal_sack(b, Vec3::new(r.x0 + dx, 0.0, r.z0 + dz), hh, open);
     }
     let lp = Vec3::new(b0.x0 - 0.5, 0.0, b0.z1 - 0.2);
-    b.mesh(Mat::Wood).beam(lp, lp + Vec3::new(0.25, 1.4, 0.1), 0.02, 0.02, Vec3::X);
+    kit::pole(b, lp, lp + Vec3::new(0.25, 1.4, 0.1), 0.02);
     b.mesh(Mat::Iron).beam(lp + Vec3::new(-0.02, 0.0, -0.13), lp + Vec3::new(0.02, 0.0, 0.13), 0.12, 0.012, Vec3::Y);
     // Угольная пыль под ногами у навеса и у ворот.
     b.decor([shed.x0 - 1.5, 0.0, shed.z0], [shed.x1, 0.02, shed.z1], Mat::Soot);
