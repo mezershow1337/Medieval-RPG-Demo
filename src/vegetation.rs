@@ -598,10 +598,6 @@ fn spawn_plants(
             commands.spawn((Mesh3d(r.lod1.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 40.0..50.0, end_margin: far..far + 20.0, use_aabb: false }));
             continue;
         }
-        let dbg = std::env::var("MRPG_VINE_DBG").unwrap_or_default();
-        if plant.kind == PlantKind::Vine && dbg == "novine" {
-            continue;
-        }
         let Some(list) = models.get(&plant.kind).filter(|l| !l.is_empty()) else { continue };
         let model = if plant.kind == PlantKind::Vine { plant.variant & 3 } else { plant.variant };
         let m = &list[model as usize % list.len()];
@@ -623,7 +619,7 @@ fn spawn_plants(
         if m.kind == PlantKind::Shrub {
             leaf.insert(NotShadowCaster);
         }
-        if let Some((f0, f1)) = m.fruit.as_ref().filter(|_| dbg != "nofruit") {
+        if let Some((f0, f1)) = &m.fruit {
             let v = plant.variant;
             let tag = VineFruit { white: v & 4 != 0, rank: (v >> 8) as u8, k: (v >> 16) as u8, n: (v >> 24) as u8 };
             let mat = if tag.white { fruit_mats.white.clone() } else { fruit_mats.red.clone() };
@@ -955,10 +951,13 @@ mod tests {
     #[test]
     fn vegetation_assets_exist() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-        for &(_, name, n) in TREES {
+        for &(kind, name, n) in TREES {
             for v in 0..n {
                 assert!(root.join(format!("models/vegetation/{name}_{v}.glb")).exists(), "нет {name}_{v}.glb");
-                assert!(root.join(format!("textures/vegetation/{name}_{v}_imp.png")).exists(), "нет импостора {name}_{v}");
+                // У лозы импостора нет (вдали — облегчённая листва).
+                if kind != PlantKind::Vine {
+                    assert!(root.join(format!("textures/vegetation/{name}_{v}_imp.png")).exists(), "нет импостора {name}_{v}");
+                }
             }
         }
         for r in ROCKS {

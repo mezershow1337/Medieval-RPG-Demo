@@ -295,6 +295,8 @@ enum Tool {
     Cup,
     /// Мочало (лыко): подвязывать побеги.
     Bast,
+    /// Факел сторожа (общая модель и огонь — `torch::spawn_hand_torch`).
+    Torch,
 }
 
 #[derive(Resource)]
@@ -315,8 +317,8 @@ enum SeasonProp {
     Cake,
     /// Корзины с виноградом на поворотной полосе (ряд в работе).
     RowBaskets(usize),
-    /// Вязанки обрезков на поворотной полосе участка.
-    Bundles(usize),
+    /// Вязанки обрезков на поворотной полосе участков.
+    Bundles,
     /// Окучки у лоз ряда.
     Mounds(usize),
     /// Камни для починки ограды.
@@ -472,7 +474,7 @@ fn setup_vine_assets(
             b.translate(Vec3::new(x + 0.6, y, z));
             mb.append(b);
         }
-        commands.spawn((SeasonProp::Bundles(pi), Mesh3d(m(mb.build())), MeshMaterial3d(canes.clone()), Transform::IDENTITY, Visibility::Hidden));
+        commands.spawn((SeasonProp::Bundles, Mesh3d(m(mb.build())), MeshMaterial3d(canes.clone()), Transform::IDENTITY, Visibility::Hidden));
     }
     // Окучки: холмик земли вокруг каждого штамба ряда.
     for r in &rows {
@@ -589,7 +591,7 @@ fn update_props(
                 // У ряда, где идут резчики (и чуть после: носильщики не успевают).
                 harvest && (0..PICKERS).any(|j| band_spot(p, n, PICKERS, j).is_some_and(|(r, _)| r == rank))
             }
-            SeasonProp::Bundles(_) => in_range(yw.rem_euclid(52.0), (PRUNE.0 + 1.0, PRUNE.1 + 1.5)),
+            SeasonProp::Bundles => in_range(yw.rem_euclid(52.0), (PRUNE.0 + 1.0, PRUNE.1 + 1.5)),
             SeasonProp::Mounds(rank) => row_covered(yw, n, rank),
             SeasonProp::Stones => in_range(yw.rem_euclid(52.0), WALLS),
         };
@@ -835,7 +837,6 @@ struct WallSpot {
     pile: Vec3,
     work: Vec3,
     look: Vec3,
-    plot: usize,
 }
 
 fn wall_spots() -> Vec<WallSpot> {
@@ -847,7 +848,7 @@ fn wall_spots() -> Vec<WallSpot> {
             // Северная ограда участка (снаружи — со стороны межи).
             let x = p.x0 + f * p.w();
             let z = p.z0 - 1.0;
-            WallSpot { pile: g(x + 1.6, z - 0.6), work: g(x, z - 0.15), look: g(x, p.z0 + 0.3), plot: pi }
+            WallSpot { pile: g(x + 1.6, z - 0.6), work: g(x, z - 0.15), look: g(x, p.z0 + 0.3) }
         })
         .collect()
 }
@@ -1408,6 +1409,8 @@ struct Worker {
     /// Ягоды в корзине (материал гроздей).
     berries: [Entity; 2],
     torch: bool,
+    /// Куда вешают инструмент в правой, левой руке и у ног (дети слотов; ягоды — рядом).
+    holders: [Entity; 3],
 }
 
 #[derive(Resource)]
@@ -1444,10 +1447,14 @@ fn spawn_workers(mut commands: Commands) {
         let foot = commands.spawn((Transform::default(), Visibility::Hidden)).id();
         let b0 = commands.spawn((Transform::from_xyz(0.0, -0.06, 0.0), Visibility::Hidden, PendingFruitMat, NotShadowCaster)).id();
         let b1 = commands.spawn((Transform::from_xyz(0.0, -0.06, 0.0), Visibility::Hidden, PendingFruitMat, NotShadowCaster)).id();
+        let holders = [0; 3].map(|_| commands.spawn((Transform::default(), Visibility::default())).id());
         let body = commands.spawn((NeedsRig(outfit), Transform::default(), Visibility::default())).id();
+        commands.entity(right).add_child(holders[0]);
+        commands.entity(left).add_child(holders[1]);
+        commands.entity(foot).add_child(holders[2]);
         commands
             .spawn((
-                Worker { idx: i, right, left, foot, props: [None; 3], shown: [None; 3], berries: [b0, b1], torch: false },
+                Worker { idx: i, right, left, foot, props: [None; 3], shown: [None; 3], berries: [b0, b1], torch: false, holders },
                 Transform::default(),
                 Visibility::Hidden,
             ))
@@ -1507,12 +1514,13 @@ fn drive_workers(
         // Корзина у ног резчика и того, кто набирает.
         let foot = matches!(s.job, Job::Cut | Job::Load) && !s.walking;
         let foot_tool = foot.then_some(Tool::Empty);
-        let hands = [s.tools[0], if foot { None } else { s.tools[1] }];
+        let torch = s.job == Job::Guard;
+        let hands = [if torch { Some(Tool::Torch) } else { s.tools[0] }, if foot { None } else { s.tools[1] }];
         w.props = [hands[0], hands[1], foot_tool];
-        w.torch = s.job == Job::Guard;
+        w.torch = torch;
         for (k, (slot, at, axis)) in [(w.right, solved.right_grip, input.right_axis), (w.left, solved.left_grip, input.left_axis)].into_iter().enumerate() {
             let Ok((mut st, mut sv)) = slots.get_mut(slot) else { continue };
-            let show = hands[k].is_some() || (k == 0 && w.torch);
+            let show = hands[k].is_some();
             sv.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
             if show {
                 st.translation = at;
@@ -1536,19 +1544,28 @@ fn drive_workers(
     }
 }
 
-fn update_worker_props(mut commands: Commands, assets: Option<Res<VineAssets>>, mut workers: Query<&mut Worker>) {
+fn update_worker_props(mut commands: Commands, assets: Option<Res<VineAssets>>, models: Option<Res<crate::icons::ItemModels>>, mut workers: Query<&mut Worker>) {
     let Some(assets) = assets else { return };
     for mut w in &mut workers {
         for k in 0..3 {
             if w.shown[k] == w.props[k] {
                 continue;
             }
-            let slot = [w.right, w.left, w.foot][k];
+            let slot = w.holders[k];
             let want = w.props[k];
+            if want == Some(Tool::Torch) {
+                // Факел — тот же, что у стражи и игрока: модель предмета и живой огонь со светом.
+                let Some(models) = models.as_ref() else { continue };
+                w.shown[k] = want;
+                let mut e = commands.entity(slot);
+                e.despawn_related::<Children>();
+                // Факел не даёт тени от своего же огня.
+                e.insert(crate::self_body::Shade::NoShadow);
+                crate::torch::spawn_hand_torch(&mut commands, slot, models, 4400 + w.idx as u32);
+                continue;
+            }
             w.shown[k] = want;
-            let keep = w.berries;
             let mut e = commands.entity(slot);
-            // Ягоды — отдельные дети слота: их не трогаем.
             e.despawn_related::<Children>();
             if let Some(parts) = want.and_then(|p| assets.tools.get(&p)) {
                 let parts = parts.clone();
@@ -1558,7 +1575,6 @@ fn update_worker_props(mut commands: Commands, assets: Option<Res<VineAssets>>, 
                     }
                 });
             }
-            let _ = keep;
         }
     }
 }
