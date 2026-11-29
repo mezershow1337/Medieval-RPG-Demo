@@ -410,9 +410,8 @@ fn fp_pose_for_shots(
         }
         let (pose, pitch) = entry.split_once('@').unwrap_or((entry, ""));
         spec = pose.to_string();
-        if let Ok(pitch) = pitch.parse::<f32>() {
-            p.pitch = pitch;
-        }
+        // Без `@` — взгляд прямо, а не наклон, оставшийся от прошлой позы.
+        p.pitch = pitch.parse::<f32>().unwrap_or(0.0);
         if (n as usize) < list.len() && *frames >= warm && (*frames - warm) % hold == hold - 1 {
             let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
             let path = format!("{dir}/fp_{i:02}.png");
