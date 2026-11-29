@@ -345,26 +345,33 @@ pub fn gate(b: &mut Builder, c: Vec3, along_x: bool, width: f32, spring: f32, in
     b.solid_v((lo, hi), Mat::GateOak);
     // Притвор снаружи под перемычкой: сомкнутые створки упираются в него верхом (створки ходят
     // внутрь, распахнуть он не мешает), и над ними не светится щель.
-    let (lo, hi) = boxed(c - along * e - inward * (GATE_PLANK / 2.0 + 0.04) + Vec3::Y * (lintel - 0.05), c + along * e - inward * (GATE_PLANK / 2.0 + 0.003) + Vec3::Y * lintel);
+    let (lo, hi) = boxed(c - along * e - inward * (GATE_PLANK / 2.0 + 0.09) + Vec3::Y * (lintel - 0.12), c + along * e - inward * (GATE_PLANK / 2.0 + 0.003) + Vec3::Y * lintel);
     b.mesh(Mat::GateOak).cuboid(lo, hi);
-    // Тимпан: доски под сводом (полукруг арки на этой глубине), с обеих сторон.
+    // Тимпан: глухой щит под сводом (полукруг арки на этой глубине) в два слоя досок,
+    // толщиной с перемычку. Тонкая доска пропускала в тень свода полоску солнца: смещение
+    // теней по нормали больше её толщины. Низ заходит в перемычку.
     let base = lintel + 0.26;
-    let steps = 18;
-    // Низ тимпана заходит в перемычку: иначе между ними в тени свода светится полоска.
     let foot = base - 0.06;
-    let mut pts = vec![c + along * (r - 0.02) + Vec3::Y * foot];
+    let steps = 18;
+    let mut pts = vec![c + along * (r - 0.01) + Vec3::Y * foot];
     for k in 0..=steps {
         let a = std::f32::consts::PI * k as f32 / steps as f32;
-        let (u, y) = ((r - 0.02) * a.cos(), spring + (r - 0.02) * a.sin());
+        let (u, y) = ((r - 0.01) * a.cos(), spring + (r - 0.01) * a.sin());
         if y > base {
             pts.push(c + along * u + Vec3::Y * y);
         }
     }
-    pts.push(c - along * (r - 0.02) + Vec3::Y * foot);
+    pts.push(c - along * (r - 0.01) + Vec3::Y * foot);
+    let m = b.mesh(Mat::GateOak);
     for side in [-1.0f32, 1.0] {
-        let face: Vec<Vec3> = pts.iter().map(|p| *p + inward * side * 0.05).collect();
+        let face: Vec<Vec3> = pts.iter().map(|p| *p + inward * side * 0.1).collect();
         let uvs: Vec<Vec2> = face.iter().map(|p| Vec2::new(p.dot(along), p.y)).collect();
-        b.mesh(Mat::GateOak).polygon(&face, &uvs, inward * side);
+        m.polygon(&face, &uvs, inward * side);
+    }
+    // Торец по дуге (прижат к своду).
+    for w in pts.windows(2) {
+        let n = ((w[0] + w[1]) / 2.0 - (c + Vec3::Y * spring)).normalize_or_zero();
+        m.quad([w[0] - inward * 0.1, w[1] - inward * 0.1, w[1] + inward * 0.1, w[0] + inward * 0.1], n);
     }
     kit::hidden(b, (c - along * r - inward * 0.05).min(c + along * r + inward * 0.05).with_y(base), (c - along * r - inward * 0.05).max(c + along * r + inward * 0.05).with_y(spring + r));
     b.door(DoorSpec { center: c, along_x, width: 2.0 * e, height: lintel, wall_t: WALL_T, double: true, open: true, gate: Some(GateSpec { inward, curfew }), flip: false });
