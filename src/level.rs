@@ -16,7 +16,7 @@ mod geom;
 pub mod places;
 mod spawns;
 pub mod mountains;
-pub use terrain::WORLD_HALF;
+pub use terrain::{CITY_RING, WORLD_HALF};
 mod terrain;
 
 pub use places::*;
