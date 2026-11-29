@@ -131,9 +131,10 @@ pub fn hall(b: &mut Builder) {
         b.invisible.push(Aabb::new(q - Vec3::new(0.55, 0.0, 0.55), q + Vec3::new(0.55, APSE_H, 0.55)));
     }
 
-    // --- Полы: мозаика в зале, мраморная кайма; трибунал — мрамор.
-    b.decor([inner.x0, 0.0, inner.z0], [inner.x1, 0.03, inner.z1], Mat::Mosaic);
-    let m = b.mesh(Mat::Marble);
+    // --- Полы: мраморные плиты (opus sectile залов претории), кайма тёмного камня;
+    // трибунал — мрамор.
+    b.decor([inner.x0, 0.0, inner.z0], [inner.x1, 0.03, inner.z1], Mat::Marble);
+    let m = b.mesh(Mat::DarkStone);
     for (lo, hi) in [
         ([inner.x0, 0.0, inner.z0], [inner.x1, 0.035, inner.z0 + 0.5]),
         ([inner.x0, 0.0, inner.z1 - 0.5], [inner.x1, 0.035, inner.z1]),

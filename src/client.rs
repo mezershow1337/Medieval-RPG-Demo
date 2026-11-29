@@ -863,7 +863,7 @@ fn gear_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<Wa
 /// `MRPG_PEOPLE_SHOWCASE=x,y,z` (или пусто — у агоры): для снимков ряд горожан разного облика
 /// (бороды, усы, бритые, кожа, сложение), лицом к +Z. `MRPG_PEOPLE_WALK=1` — шагают на месте,
 /// `MRPG_PEOPLE_FOCUS=x` — камера крупно у фигуры x, `MRPG_PEOPLE_SEED` — другой набор людей,
-/// `MRPG_PEOPLE_FACES=1` — все варианты лица подряд.
+/// `MRPG_PEOPLE_FACES=1` — все варианты лица подряд, `MRPG_PEOPLE_KOMES=1` — комит со свитой.
 #[derive(Component)]
 struct ShowcasePerson(usize);
 
@@ -877,13 +877,19 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
     let o = if v.len() == 3 { Vec3::new(v[0], v[1], v[2]) } else { crate::level::place_pos("agora").unwrap_or_default() + Vec3::new(4.0, 0.0, 4.0) };
     let seed: u64 = std::env::var("MRPG_PEOPLE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     use crate::level::Role;
-    let roles = [Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant];
-    const GAP: f32 = 0.85;
+    // `MRPG_PEOPLE_KOMES=1` — комит Херсона со свитой (щитоносец, секретарь) для снимков одежды.
+    let roles: &[Role] = if std::env::var_os("MRPG_PEOPLE_KOMES").is_some() {
+        &[Role::Guardsman, Role::Komes, Role::Secretary]
+    } else {
+        &[Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant]
+    };
+    // Комита со свитой ставим реже: их снимают и сбоку.
+    let gap: f32 = if roles.len() == 3 { 2.4 } else { 0.85 };
     if std::env::var("MRPG_CAM").is_err() {
         let mid = (roles.len() - 1) as f32 * 0.5;
         *cam = match std::env::var("MRPG_PEOPLE_FOCUS").ok().and_then(|s| s.parse::<f32>().ok()) {
-            Some(f) => Transform::from_translation(o + Vec3::new(f * GAP, 1.6, 1.25)).looking_at(o + Vec3::new(f * GAP, 1.5, 0.0), Vec3::Y),
-            None => Transform::from_translation(o + Vec3::new(mid * GAP, 1.3, 4.4)).looking_at(o + Vec3::new(mid * GAP, 0.95, 0.0), Vec3::Y),
+            Some(f) => Transform::from_translation(o + Vec3::new(f * gap, 1.6, 1.25)).looking_at(o + Vec3::new(f * gap, 1.5, 0.0), Vec3::Y),
+            None => Transform::from_translation(o + Vec3::new(mid * gap, 1.3, 4.4)).looking_at(o + Vec3::new(mid * gap, 0.95, 0.0), Vec3::Y),
         };
     }
     // `MRPG_PEOPLE_FACES=1` — вместо горожан бритые одинаковые люди со всеми вариантами лица подряд.
@@ -918,7 +924,7 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
             crate::residents::outfit(roles[i], 100 + i as u64 * 7 + seed * 131)
         };
         commands
-            .spawn((Transform::from_translation(o + Vec3::X * (i as f32 * GAP)).with_rotation(Quat::from_rotation_y(std::f32::consts::PI)), Visibility::default()))
+            .spawn((Transform::from_translation(o + Vec3::X * (i as f32 * gap)).with_rotation(Quat::from_rotation_y(std::f32::consts::PI)), Visibility::default()))
             .with_children(|c| {
                 c.spawn((BodyRig, ShowcasePerson(i), NeedsRig(outfit), Transform::default(), Visibility::default()));
             });
@@ -1205,6 +1211,7 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
         // Кулак обхватывает рукоять/древко по оси оружия, щит — за горизонтальную ручку.
         right_axis: Some(sword_tf.rotation * Vec3::Y),
         left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
+        sit: 0.0,
     };
     let mut solved = rig::solve_pose(&input);
     // Если руки не дотягиваются до рукояти, меч придвигается к ним (только внешний вид,

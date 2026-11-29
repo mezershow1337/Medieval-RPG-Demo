@@ -861,14 +861,21 @@ def build():
         return c[1] > 1.5 or (c[1] > 1.43 and abs(c[0]) < r and c[2] > -0.11 and c[2] < 0.06)
     upper = lambda c: 0.86 < c[1] < neck
     # Туники (три кроя различаются тканью и отделкой).
-    for style in ("byz", "goth", "kaftan"):
+    import chlamys  # noqa: E402
+
+    for style in ("byz", "goth", "kaftan", "court"):
         sleeves_to = wrist_y + 0.01
         top = tights(lambda c: c[1] > 0.84 and not collar(c, 0.068) and (c[1] > sleeves_to or abs(c[0]) < 0.15), lambda r: 0.009 + 0.012 * smooth(1.1, 0.88, r[:, 1]), 3)
         sk = skirt(0.5 if style != "goth" else 0.53, 0.012)
-        sh = tunic_shader(style)
-        m_top = bld.material(f"tunic_{style}", bld.bake(top, TEX_HI, sh), normal_strength=1.5, double=True, metallic=0.0)
-        m_sk = bld.material(f"tunic_{style}.skirt", bld.bake(sk, TEX_HI, sh), normal_strength=1.5, double=True, metallic=0.0)
+        # Придворная туника — новая, сразу в 1024 (правило владельца: новые текстуры 1024).
+        size = TEX if style == "court" else TEX_HI
+        sh = chlamys.court_tunic_shader(wool, srgb, size) if style == "court" else tunic_shader(style)
+        m_top = bld.material(f"tunic_{style}", bld.bake(top, size, sh), normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
+        m_sk = bld.material(f"tunic_{style}.skirt", bld.bake(sk, size, sh), normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
         bld.emit(f"tunic.{style}", [(top, m_top), (sk, m_sk)])
+
+    # Хламида комита поверх туники.
+    chlamys.build(bld, TEX, wool, srgb, BODY_MORPHS)
 
     trousers = tights(lambda c: 0.06 < c[1] < 1.0 and abs(c[0]) < 0.17, 0.004, 1)
     bld.emit("trousers", [(trousers, bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), double=True, metallic=0.0))])

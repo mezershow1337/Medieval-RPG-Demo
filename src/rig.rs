@@ -845,6 +845,8 @@ pub struct PoseInput {
     /// Если не задано, кисть продолжает предплечье.
     pub right_axis: Option<Vec3>,
     pub left_axis: Option<Vec3>,
+    /// Сидит в кресле: таз на столько метров позади стоп (над сиденьем), стопы вместе впереди.
+    pub sit: f32,
 }
 
 /// Результат: поза и куда кулаки дотянулись на самом деле.
@@ -1013,7 +1015,7 @@ pub fn solve_pose(inp: &PoseInput) -> Solved {
     let sway_walk = (cyc - TAU * stance_mid).cos();
     let shift = (t * 0.31).sin() * 0.7 + (t * 0.53 + 1.3).sin() * 0.3;
     let pelvis_x = 0.028 * walk * (1.0 - 0.5 * run) * sway_walk + 0.022 * idle * shift * (1.0 - crouch);
-    let pelvis = Vec3::new(pelvis_x, PELVIS_HEIGHT - 0.5 * crouch - bob - 0.008 * idle * shift.abs(), REST[0].z + 0.08 * crouch);
+    let pelvis = Vec3::new(pelvis_x, PELVIS_HEIGHT - 0.5 * crouch - bob - 0.008 * idle * shift.abs(), REST[0].z + 0.08 * crouch + inp.sit);
     let hip_roll = 0.045 * walk * sway_walk + 0.04 * idle * shift * (1.0 - crouch);
     let hip_yaw = (0.1 - 0.03 * run) * walk * cyc.cos();
     local[0] = Quat::from_rotation_y(-inp.twist * 0.3 + hip_yaw) * Quat::from_rotation_z(hip_roll);
@@ -1083,7 +1085,7 @@ pub fn solve_pose(inp: &PoseInput) -> Solved {
         // Стоя ноги чуть разные: одна немного впереди, носки врозь.
         let stand_z = if side == 0 { -0.035 } else { 0.03 };
         // При приседе одна нога выставлена вперёд, другая отставлена.
-        let crouch_offset = crouch * if side == 0 { -0.18 } else { 0.2 };
+        let crouch_offset = if inp.sit > 0.0 { -0.03 } else { crouch * if side == 0 { -0.18 } else { 0.2 } };
         let z = step.z * walk + stand_z * idle + crouch_offset;
         let ankle = Vec3::new((0.11 + 0.01 * idle) * sign, ANKLE_HEIGHT + step.lift * walk, z);
         let pole = world[0] * Vec3::new(0.15 * sign, 0.0, -1.0);

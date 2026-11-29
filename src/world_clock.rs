@@ -32,6 +32,13 @@ impl Default for WorldClock {
     }
 }
 
+/// Сколько игровых секунд в настоящей: `MRPG_HOUR_STILL=1` останавливает часы на `MRPG_HOUR`
+/// (снимки в облаке идут минутами, а люди за это время ушли бы по своим делам).
+fn pace() -> f64 {
+    static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *STILL.get_or_init(|| std::env::var_os("MRPG_HOUR_STILL").is_some()) { 0.0 } else { TIME_SCALE }
+}
+
 fn start_hour() -> f32 {
     // Больше 24 — следующие сутки (`MRPG_HOUR=40` — 16:00 второго дня).
     std::env::var("MRPG_HOUR").ok().and_then(|h| h.parse::<f32>().ok()).map_or(7.5, |h| h.max(0.0))
@@ -301,7 +308,7 @@ impl Plugin for ClockServerPlugin {
 }
 
 fn tick_server_clock(time: Res<Time>, mut clock: ResMut<WorldClock>, mut server: Option<ResMut<bevy_renet::RenetServer>>, mut next: Local<f32>) {
-    clock.game += time.delta_secs_f64() * TIME_SCALE;
+    clock.game += time.delta_secs_f64() * pace();
     clock.synced = true;
     let now = time.elapsed_secs();
     if now >= *next {
@@ -332,7 +339,7 @@ impl Plugin for ClockClientPlugin {
 pub struct ClockSync(pub f64);
 
 fn tick_client_clock(time: Res<Time>, mut clock: ResMut<WorldClock>, mut sync: MessageReader<ClockSync>) {
-    clock.game += time.delta_secs_f64() * TIME_SCALE;
+    clock.game += time.delta_secs_f64() * pace();
     for s in sync.read() {
         let diff = s.0 - clock.game;
         // Большое расхождение (вход в игру, пропуск времени) — сразу; малое — мягко, чтобы
