@@ -166,7 +166,7 @@ pub fn winery() -> Winery {
 // ---------------- постройка ----------------
 
 /// Виноградник: ограды, плантажные стенки, вскопанная земля, лозы на кольях.
-pub fn vineyard(b: &mut Builder) {
+pub(in crate::level) fn vineyard(b: &mut Builder) {
     let mut rng = Rng::new(2051);
     let rows = rows();
     for (pi, p) in plots().iter().enumerate() {
@@ -206,14 +206,14 @@ pub fn vineyard(b: &mut Builder) {
 /// Лоза на колу: кол из жерди и куст-модель (`PlantKind::Vine`, `height` — масштаб модели).
 /// `rank`/`k`/`n` — очередь сбора (ряд, лоза в ряду, лоз в ряду); 255 — не на клере.
 #[allow(clippy::too_many_arguments)]
-pub fn vine(b: &mut Builder, at: Vec2, scale: f32, yaw: f32, model: u32, white: bool, rank: u32, k: u32, n: u32) {
+pub(in crate::level) fn vine(b: &mut Builder, at: Vec2, scale: f32, yaw: f32, model: u32, white: bool, rank: u32, k: u32, n: u32) {
     let base = Vec3::new(at.x, terrain::mesh_y(at.x, at.y), at.y);
     vine_at(b, base, scale, yaw, model, white, rank, k, n);
 }
 
 /// То же с готовой точкой основания (во дворах — на полу).
 #[allow(clippy::too_many_arguments)]
-pub fn vine_at(b: &mut Builder, base: Vec3, scale: f32, yaw: f32, model: u32, white: bool, rank: u32, k: u32, n: u32) {
+pub(in crate::level) fn vine_at(b: &mut Builder, base: Vec3, scale: f32, yaw: f32, model: u32, white: bool, rank: u32, k: u32, n: u32) {
     let top = VINE_TIE * scale + 0.1;
     let lean = Vec3::new(((base.x * 7.1).sin()) * 0.03, 0.0, ((base.z * 5.3).cos()) * 0.03);
     kit::log(b, base - Vec3::Y * 0.3, base + Vec3::Y * top + lean, 0.03, 0.024, (base.x * 13.0 + base.z * 7.0) as i32 as u32);
@@ -370,7 +370,7 @@ fn stone_bank(b: &mut Builder, a: Vec2, c: Vec2, base_half: f32, top_half: f32, 
 }
 
 /// Давильня перед усадьбой.
-pub fn winery_build(b: &mut Builder) {
+pub(in crate::level) fn winery_build(b: &mut Builder) {
     let r = winery_rect();
     let y = terrace(b, r.inset(-0.6), Mat::Rubble);
     b.placed(Vec3::new(r.x0, y, r.z0), |t| {

@@ -239,6 +239,15 @@ pub struct VineFruit {
     pub n: u8,
 }
 
+/// Листва лоз (один материал на все лозы): `vineyard_client` желтит её осенью и убирает на
+/// зиму (прозрачность ниже порога маски — листья не рисуются и не дают тени).
+#[derive(Resource, Clone)]
+pub struct VineLeafMaterial {
+    pub handle: Handle<FoliageMaterial>,
+    /// Летний оттенок (как в `look`).
+    pub summer: Color,
+}
+
 /// Материалы гроздей: зелёные (до августа), спелые чёрные и белые.
 #[derive(Resource, Clone)]
 pub struct VineFruitMaterials {
@@ -457,6 +466,9 @@ fn spawn_plants(
         let leaf = foliage.add(leaf);
         wind.0.push((bark.clone(), WindKind::Bark));
         wind.0.push((leaf.clone(), WindKind::Leaves));
+        if kind == PlantKind::Vine {
+            commands.insert_resource(VineLeafMaterial { handle: leaf.clone(), summer: tint });
+        }
         bark_mats.insert(kind, bark);
         leaf_mats.insert(kind, leaf);
     }

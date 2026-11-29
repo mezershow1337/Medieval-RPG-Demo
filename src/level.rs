@@ -22,6 +22,9 @@ mod terrain;
 pub use places::*;
 /// Полуширина главной улицы Херсона.
 pub const MAIN_STREET_HALF: f32 = city::MAIN_HALF;
+/// Виноградник клера и давильня (точки для `vineyard_client`).
+pub(crate) use city::outside::vineyard;
+pub(crate) use city::outside::{kleros_floor, kleros_yard};
 pub use spawns::{SpawnChoice, pick_spawn, spawn_spot, spawn_spots};
 pub use terrain::{PORT_SHIFT, SHORE_Y, WATER_Y, city_distance as city_wall_distance, fbm, ground_y, height_at, inside_city, mesh_y};
 
