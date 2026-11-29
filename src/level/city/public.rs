@@ -1247,18 +1247,32 @@ pub fn citadel(b: &mut Builder) {
         let mut rr = interior::Room::new(b, room.inset(0.05));
         let all = [Side::N, Side::S, Side::W, Side::E];
         match (side, k % 2) {
-            (Side::N, 0) => extras(b, *room, L::Wealthy, &["Шкаф с бумагами"], &[(Role::Officer, c + Vec3::Z * 1.0, c)], &mut rng),
+            // Спальня комита: ложе с покрывалом, ларец, светильник; сам он живёт здесь.
+            (Side::N, 0) => {
+                if let Some((f, _)) = rr.take(2.0, 1.0, &[Side::W, Side::E], &mut rng) {
+                    interior::bed(b, f, &mut rng);
+                }
+                b.loot(L::Wealthy);
+                if let Some((f, _)) = rr.take(1.0, 0.6, &all, &mut rng) {
+                    interior::chest(b, f, "Ларец комита");
+                }
+                extras(b, *room, L::Wealthy, &["Шкаф с бумагами"], &[(Role::Komes, c + Vec3::Z * 1.0, c)], &mut rng);
+            }
             (Side::N, _) => {
                 if let Some((f, _)) = rr.take(1.2, 0.7, &all, &mut rng) {
                     interior::desk_codex(b, f);
                 }
                 extras(b, *room, L::Library, &["Ларь с донесениями"], &[(Role::Servant, c, c + Vec3::X)], &mut rng);
             }
+            // Покои телохранителей комита: у каждого своё ложе, стойка с копьями.
             (Side::S, _) => {
                 if let Some((f, s)) = rr.take(1.6, 0.4, &all, &mut rng) {
                     interior::weapon_rack(b, f, s);
                 }
-                extras(b, *room, L::Barracks, &["Сундук"], &[(Role::Soldier, c, c + Vec3::Z)], &mut rng);
+                if let Some((f, _)) = rr.take(2.0, 0.9, &all, &mut rng) {
+                    interior::bed(b, f, &mut rng);
+                }
+                extras(b, *room, L::Barracks, &["Сундук"], &[(Role::Guardsman, c, c + Vec3::Z)], &mut rng);
             }
             _ => extras(b, *room, L::Kitchen, &["Корзина с припасами"], &[(Role::Cook, c, c + Vec3::X)], &mut rng),
         }
@@ -1296,20 +1310,11 @@ pub fn citadel(b: &mut Builder) {
     // Высокий край — у стены цитадели; торцы — до черепицы.
     kit::lean_fill(b, ba, Side::E, 5.0, 3.85, 0.0, 0.0, &[(ba.z0, ba.z0 + 0.6, 3.8), (ba.z1 - 0.6, ba.z1, 3.8)], Mat::Rubble);
 
-    // Горреум — зернохранилище.
-    let ho = Rect::new(c.x0 + 45.0, c.z0 + 1.5, c.x0 + 62.0, c.z0 + 12.5);
-    b.at(ho.cx(), ho.cz());
-    kit::wall_x(b, ho.x0, ho.x1, ho.z0 + 0.4, 0.8, 5.0, &[], Mat::Limestone);
-    kit::wall_x(b, ho.x0, ho.x1, ho.z1 - 0.4, 0.8, 5.0, &[Op::Door { s: ho.cx(), w: 2.2, h: 3.0 }], Mat::Limestone);
-    kit::wall_z(b, ho.z0 + 0.8, ho.z1 - 0.8, ho.x0 + 0.4, 0.8, 5.0, &[], Mat::Limestone);
-    kit::wall_z(b, ho.z0 + 0.8, ho.z1 - 0.8, ho.x1 - 0.4, 0.8, 5.0, &[], Mat::Limestone);
-    kit::gable_roof(b, ho, 5.0, 2.2, true, 0.5, Mat::Limestone);
-    for k in 0..5 {
-        let p = Vec3::new(ho.x0 + 2.0 + k as f32 * 2.7, 0.0, ho.z0 + 2.0);
-        b.solid([p.x - 0.5, 0.0, p.z - 0.4], [p.x + 0.5, 0.8, p.z + 0.4], Mat::Canvas);
-        kit::pithos(b, p + Vec3::Z * 2.4, 1.5, 0.0);
-    }
-    extras(b, ho.inset(0.85), L::Storehouse, &["Ларь с зерном", "Корзина"], &[(Role::Servant, ho.center(0.0) + Vec3::Z * 2.0, ho.center(0.0))], &mut rng);
+    // Зал приёмов комита — на месте прежнего горреума, лицом к воротам цитадели (припасы на
+    // осаду хранят в донжоне).
+    b.vary(own + 7);
+    super::aula::hall(b);
+    b.vary(own + 5);
 
     // Плац: чучело для упражнений, цистерна, поленница, коновязь.
     let yard = garrison_point();

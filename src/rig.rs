@@ -84,6 +84,10 @@ pub enum Tunic {
     Gothic,
     /// Кафтан кочевника с запахом и меховой оторочкой.
     Kaftan,
+    /// Придворное платье сановника: белая туника с золотыми клавами и сегментами и белая
+    /// хламида с пурпурным таблионом на золотой арбалетовидной фибуле (как у сановников
+    /// на мозаиках Сан-Витале).
+    Court,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,12 +308,18 @@ impl Outfit {
             Tunic::Byzantine => "tunic.byz",
             Tunic::Gothic => "tunic.goth",
             Tunic::Kaftan => "tunic.kaftan",
+            Tunic::Court => "tunic.court",
         });
+        // Хламиду носят поверх доспеха (если он есть) — она последняя из «одежды на торсе».
+        let cloak = self.tunic == Tunic::Court;
         match self.armor {
             BodyArmor::None => {}
             BodyArmor::Gambeson => l.push("gambeson"),
             BodyArmor::Mail => l.push("mail"),
             BodyArmor::Lamellar => l.push("lamellar"),
+        }
+        if cloak {
+            l.push("chlamys");
         }
         l.push("trousers");
         if self.legs == LegGear::Wrapped {

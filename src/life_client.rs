@@ -223,7 +223,12 @@ fn look_for(me: usize, role: Role, s: &NpcState, t: f32, phase: f32, night: bool
                 i.right_axis = Some(Vec3::new(-0.4, 0.3, 0.9).normalize());
             }
             props[0] = Some(prop);
-        } else if s.patrol && role == Role::Soldier {
+        } else if role == Role::Komes {
+            // Комит ступает степенно, левой придерживает край хламиды у пояса.
+            i.left_grip = grip(-0.12, 1.02, -0.17);
+            i.left_axis = Some(Vec3::X);
+            i.twist = 0.0;
+        } else if (s.patrol && role == Role::Soldier) || role == Role::Guardsman {
             i.right_grip = grip(0.26, 1.0, -0.12);
             i.right_axis = Some(Vec3::Y);
             props[0] = Some(Prop::Spear);
@@ -409,9 +414,29 @@ fn look_for(me: usize, role: Role, s: &NpcState, t: f32, phase: f32, night: bool
             i.left_axis = Some(axis);
             props[0] = Some(Prop::Broom);
         }
+        Act::Rule => {
+            // В кресле судьи: спина прямо, левая рука на колене, правой — жест речи (как на
+            // монетах и диптихах: ладонь вперёд), потом снова на подлокотник.
+            i.crouch = 0.82;
+            i.lean = 0.04;
+            i.twist = 0.08 * (tt * 0.17).sin();
+            i.pitch = -0.08 + 0.06 * (tt * 0.21).sin();
+            let g = ((tt * 0.23).sin() * 1.7 - 0.5).clamp(0.0, 1.0);
+            i.right_grip = Some(Vec3::new(0.24, 0.72, -0.3).lerp(Vec3::new(0.3, 1.22, -0.42), g));
+            i.left_grip = grip(-0.17, 0.66, -0.38);
+        }
+        Act::Review => {
+            // Смотр: стоит перед строем, левой держит хламиду, правой указывает.
+            i.pitch = 0.04;
+            let g = ((tt * 0.31).sin() * 1.5 - 0.3).clamp(0.0, 1.0);
+            i.twist = 0.18 * (tt * 0.13).sin();
+            i.right_grip = if g > 0.05 { Some(Vec3::new(0.24, 1.0, -0.22).lerp(Vec3::new(0.34, 1.46, -0.44), g)) } else { None };
+            i.left_grip = grip(-0.12, 1.02, -0.17);
+            i.left_axis = Some(Vec3::X);
+        }
         Act::Guard => {
             i.pitch = 0.1 * (tt * 0.11).sin();
-            if role == Role::Soldier {
+            if matches!(role, Role::Soldier | Role::Guardsman) {
                 i.right_grip = grip(0.26, 1.02, -0.1);
                 i.right_axis = Some(Vec3::Y);
                 props[0] = Some(Prop::Spear);
@@ -1110,6 +1135,8 @@ mod tests {
             Act::Hoe,
             Act::Bathe,
             Act::Cower,
+            Act::Rule,
+            Act::Review,
         ];
         for act in acts {
             for t in [0.0, 0.7, 3.1] {

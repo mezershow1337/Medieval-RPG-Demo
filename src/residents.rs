@@ -53,11 +53,14 @@ pub fn title(role: Role) -> &'static str {
         Role::Scholar => "Грамматик",
         Role::Student => "Ученик",
         Role::Soldier => "Стратиот",
-        Role::Officer => "Комит",
+        Role::Officer => "Трибун",
         Role::Bather => "Банщик",
         Role::Sailor => "Моряк",
         Role::Noble => "Знатный ссыльный",
         Role::Farmer => "Земледелец",
+        Role::Komes => "Комит Херсона",
+        Role::Guardsman => "Щитоносец комита",
+        Role::Secretary => "Секретарь комита",
     }
 }
 
@@ -109,6 +112,22 @@ fn lines(role: Role) -> &'static [&'static str] {
             "Местное вино пить можно, если разбавить морем.",
         ],
         Role::Farmer => &["Виноград в этом году хороший, лишь бы степняки не пожгли.", "За стенами страшно, а кормиться надо."],
+        Role::Komes => &[
+            "Приём — с утра до полудня, в зале. Там и говори.",
+            "Херсон стоит на краю ойкумены. Пока стоят стены — стоит и закон.",
+        ],
+        Role::Guardsman => &[
+            "Руки держи на виду. Перед тобой начальник Херсона.",
+            "Комит принимает с утра до полудня. Жди своей очереди.",
+            "Ближе не подходи без дозволения.",
+            "Дозволение говорить даёт комит, не я.",
+        ],
+        Role::Secretary => &[
+            "Прошение — по форме: имя, отчество, дело. Без печати не приму.",
+            "Комит принимает с утра до полудня, а пишу я до вечера.",
+            "Чернила кончаются, а жалоб всё больше. Таможня, земля, долги…",
+            "Приговор записан — значит, исполнен. Так у нас заведено.",
+        ],
     }
 }
 
@@ -152,9 +171,45 @@ pub fn outfit(role: Role, seed: u64) -> Outfit {
         Role::Noble => Outfit { beard: if h(6) < 0.6 { Beard::None } else { Beard::Short }, tunic_color: dyed, feet: FootGear::Boots, legs: LegGear::Trousers, ..plain },
         Role::Soldier => Outfit { head: HeadGear::Spangenhelm, legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.6, 0.55, 0.45), ..plain },
         Role::Officer => Outfit { legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.55, 0.12, 0.1), ..plain },
+        Role::Komes => komes_outfit(),
+        // Щитоносцы: гребенчатый шлем, кольчуга, туника, крашенная мареной, сапоги.
+        Role::Guardsman => Outfit {
+            head: HeadGear::Ridge,
+            armor: crate::rig::BodyArmor::Mail,
+            legs: LegGear::Trousers,
+            feet: FootGear::Boots,
+            tunic_color: Color::srgb(0.62, 0.17, 0.13),
+            trousers: Color::srgb(0.34, 0.3, 0.26),
+            beard: if h(6) < 0.5 { Beard::Short } else { Beard::Stubble },
+            ..plain
+        },
+        // Секретарь — грамотный чиновник: светлая туника с синими клавами, бородка.
+        Role::Secretary => Outfit { tunic_color: Color::srgb(0.86, 0.84, 0.8), beard: Beard::Short, hair: Hair::Short, ..plain },
         Role::Sailor => Outfit { head: HeadGear::FeltCap, legs: LegGear::Trousers, ..plain },
         Role::Farmer => Outfit { head: HeadGear::FeltCap, ..plain },
         _ => plain,
+    }
+}
+
+/// Облик комита (один на город, поэтому не случайный): человек в летах, коротко стриженный,
+/// с холёной бородкой по моде двора Анастасия; белая туника с золотыми сегментами, белая
+/// хламида с пурпурным таблионом на золотой фибуле, светлые чулки и красные кампагии.
+pub fn komes_outfit() -> Outfit {
+    let base = Outfit::for_actor(crate::protocol::ActorKind::Player, 0x6B0E).with_look(Look::random(0x6B0E_5135, Folk::Romaioi));
+    Outfit {
+        head: HeadGear::Bare,
+        tunic: Tunic::Court,
+        armor: crate::rig::BodyArmor::None,
+        legs: LegGear::Trousers,
+        feet: FootGear::Shoes,
+        hair: Hair::Short,
+        beard: Beard::Short,
+        tunic_color: Color::WHITE,
+        trousers: Color::srgb(0.9, 0.87, 0.8),
+        hair_color: Color::srgb(0.42, 0.4, 0.38),
+        skin: Color::srgb(0.92, 0.88, 0.85),
+        shape: Shape { aged: 0.55, heavy: 0.25, thin: 0.0, brow: 0.25, square: 0.3, ..base.shape },
+        ..base
     }
 }
 
@@ -218,11 +273,20 @@ fn talk(
     mut said: Local<u32>,
     lore: Option<Res<crate::lore_client::LoreView>>,
     mut school: Option<ResMut<crate::school_client::SchoolUi>>,
+    mut law: Option<ResMut<crate::civil_client::LawUi>>,
 ) {
-    if loot.ui_open || !keys.just_pressed(KeyCode::KeyE) || school.as_ref().is_some_and(|s| s.open()) {
+    if loot.ui_open || !keys.just_pressed(KeyCode::KeyE) || school.as_ref().is_some_and(|s| s.open()) || law.as_ref().is_some_and(|l| l.open()) {
         return;
     }
     let Some((i, role)) = aim.0 else { return };
+    // Комит: окно приёма (если он вообще может говорить — не спит и не на молитве).
+    if role == Role::Komes
+        && let Some(law) = law.as_mut()
+        && crate::komes::can_talk(acts.0.get(i).copied().unwrap_or(crate::daily_life::Act::Idle))
+    {
+        law.open_audience(i);
+        return;
+    }
     // Учитель школы: окно с предметами (там же он скажет, если сейчас не учит).
     if let (Some(id), Some(school)) = (lore.as_ref().and_then(|l| l.master_of_resident(i)), school.as_mut()) {
         school.show(id);
