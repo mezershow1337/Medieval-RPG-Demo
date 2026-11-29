@@ -307,7 +307,9 @@ fn watch_connection(
         let failed = transport.as_ref().and_then(|t| t.disconnect_reason()).map(|r| format!("{r:?}"));
         let failed = failed.or_else(|| net.error.clone()).or_else(|| client.as_ref().filter(|c| c.is_disconnected()).map(|_| "соединение закрыто".to_string()));
         let timeout = time.elapsed_secs() - menu.connect_started > 45.0;
-        if failed.is_some() || timeout {
+        // Снимки с камеры ожидания (`MRPG_CAM`, `join` на пустой адрес) не бросают: без сервера
+        // долгий обход иначе обрывается через 45 с.
+        if (failed.is_some() || timeout) && std::env::var_os("MRPG_CAM").is_none() {
             let why = failed.unwrap_or_else(|| "сервер не отвечает 45 секунд".into());
             let addr = net.server_addr.map(|a| a.to_string()).unwrap_or_default();
             menu.error = Some(format!(

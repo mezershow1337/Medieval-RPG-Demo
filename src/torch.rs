@@ -79,6 +79,7 @@ impl Plugin for TorchPlugin {
                     update_embers,
                     fire_mood,
                     torch_sounds,
+                    debug_view_torch.run_if(crate::settings::env_flag("MRPG_TORCH_DEBUG")),
                     torch_npc_shots.run_if(crate::settings::env_flag("MRPG_TORCH_NPC_SHOTS")),
                     torch_shots.run_if(crate::settings::env_flag("MRPG_TORCH_SHOTS")).before(animate_view_torch).after(crate::player::PlayerMoveSet),
                 ),
@@ -689,7 +690,7 @@ const SHOULDER_L: Vec3 = Vec3::new(-0.3, -0.46, 0.06);
 /// Поза факела в кадре: (кулак, ось древка) в пространстве камеры.
 fn view_pose(s: &ViewTorchState, t: f32) -> (Vec3, Vec3) {
     // В руке: у левого края кадра, голова чуть вперёд и внутрь.
-    let rest_grip = Vec3::new(-0.3, -0.43, -0.43);
+    let rest_grip = Vec3::new(-0.3, -0.37, -0.46);
     let rest_axis = Vec3::new(0.17, 1.0, -0.3).normalize();
     // Над головой (V): выше, ближе к центру, древко почти отвесно.
     // Кулак вынесен вперёд (предплечье вперёд-вверх, кисть отогнута), иначе древко шло бы
@@ -773,18 +774,22 @@ fn animate_view_torch(
     };
     state.pull += (pull - state.pull) * (1.0 - (-9.0 * dt).exp());
     state.ward += (ward - state.ward) * (1.0 - (-8.0 * dt).exp());
+    // Пружины считаем мелкими шагами: на долгом кадре (подвисание) явная схема разлетается.
+    let substeps = (dt.min(0.25) * 240.0).ceil().clamp(1.0, 60.0) as usize;
+    let h = dt.min(0.25) / substeps as f32;
     // Отставание: пружина на изменение взгляда.
     let look = Vec2::new(p.yaw, p.pitch);
     if let Some(last) = state.last_look {
         let mut d = look - last;
         d.x = (d.x + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
         let kick = d.clamp_length_max(0.25);
-        let lag = state.lag;
-        let lag_vel = state.lag_vel;
         // Критически задемпфированная пружина к нулю, толчок — от поворота.
-        let accel = -lag * 120.0 - lag_vel * 20.0;
-        state.lag_vel = lag_vel + accel * dt + kick * 9.0;
-        state.lag = (lag + state.lag_vel * dt).clamp_length_max(0.35);
+        state.lag_vel += kick * 9.0;
+        for _ in 0..substeps {
+            let accel = -state.lag * 120.0 - state.lag_vel * 20.0;
+            state.lag_vel += accel * h;
+            state.lag = (state.lag + state.lag_vel * h).clamp_length_max(0.35);
+        }
     }
     state.last_look = Some(look);
     // Шаг.
@@ -794,10 +799,14 @@ fn animate_view_torch(
     state.bob += flat / crate::rig::step_cycle(flat.max(0.5)) * std::f32::consts::PI * dt;
     // Прыжок и приземление качают факел вверх-вниз.
     let jolt = (-p.velocity.y * 0.004).clamp(-0.03, 0.03);
-    let b = state.bounce;
-    let bv = state.bounce_vel;
-    state.bounce_vel = bv + (-b * 90.0 - bv * 14.0) * dt;
-    state.bounce = (b + state.bounce_vel * dt + jolt * dt * 4.0).clamp(-0.06, 0.06);
+    for _ in 0..substeps {
+        state.bounce_vel += (-state.bounce * 90.0 - state.bounce_vel * 14.0) * h;
+        state.bounce = (state.bounce + state.bounce_vel * h + jolt * h * 4.0).clamp(-0.06, 0.06);
+    }
+    // На всякий случай: сломанное число не должно уносить факел из кадра навсегда.
+    if !(state.lag.is_finite() && state.lag_vel.is_finite() && state.bounce.is_finite() && state.bounce_vel.is_finite()) {
+        (state.lag, state.lag_vel, state.bounce, state.bounce_vel) = (Vec2::ZERO, Vec2::ZERO, 0.0, 0.0);
+    }
     let (grip, axis) = view_pose(&state, t);
     let shown = state.shown;
     if let Ok((mut tf, mut vis)) = torch.single_mut() {
@@ -817,6 +826,32 @@ fn animate_view_torch(
         fire.fuel = (left / 40.0).clamp(0.15, 1.0);
     }
     grip_out.0 = (shown > 0.05).then_some((grip, axis));
+}
+
+#[allow(clippy::type_complexity)]
+fn debug_view_torch(
+    time: Res<Time>,
+    mut next: Local<f32>,
+    torch: Query<(Entity, &Visibility, &InheritedVisibility, &GlobalTransform, Option<&ChildOf>), With<ViewTorch>>,
+    cams: Query<(Entity, &GlobalTransform, &Camera), With<PlayerCamera>>,
+    lights: Query<(&TorchLight, &Visibility, &InheritedVisibility, &PointLight)>,
+    state: Res<ViewTorchState>,
+) {
+    if time.elapsed_secs() < *next {
+        return;
+    }
+    *next = time.elapsed_secs() + 3.0;
+    for (e, v, iv, g, p) in &torch {
+        info!("факел-отладка: {e} {v:?} {iv:?} at {} parent {:?} shown {}", g.translation(), p.map(|p| p.parent()), state.shown);
+    }
+    for (e, g, c) in &cams {
+        info!("факел-отладка: камера {e} at {} active {}", g.translation(), c.is_active);
+    }
+    for (l, v, iv, pl) in &lights {
+        if l.own {
+            info!("факел-отладка: свой свет {v:?} {iv:?} {} лм", pl.intensity);
+        }
+    }
 }
 
 /// Снимки своего факела за одну загрузку: `MRPG_TORCH_SHOTS="имя:поза:поворот°:наклон°;…"`
@@ -883,50 +918,114 @@ fn torch_npc_shots(
     mut commands: Commands,
     mut cams: Query<&mut Transform, With<crate::client::WaitingCamera>>,
     fires: Query<(Entity, &TorchFire, &GlobalTransform)>,
-    mut st: Local<(u32, usize, Vec<Entity>, Vec3)>,
+    mut st: Local<(u32, usize, Vec<Entity>, Vec3, Vec<Vec3>)>,
+    level: Option<Res<crate::collision::LevelColliders>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let want: usize = std::env::var("MRPG_TORCH_NPC_SHOTS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
     let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
     let Ok(mut cam) = cams.single_mut() else { return };
-    let (n, k, picks, origin) = &mut *st;
+    let (n, k, picks, origin, last) = &mut *st;
     *n += 1;
     if *n < first {
         *origin = cam.translation;
         return;
     }
     if picks.is_empty() {
-        let mut v: Vec<(Entity, f32)> = fires.iter().filter(|(_, f, _)| f.kind == FireKind::Hand).map(|(e, _, g)| (e, g.translation().distance(*origin))).collect();
+        // `MRPG_TORCH_KIND=wall` — настенные факелы вместо жителей.
+        let kind = if std::env::var("MRPG_TORCH_KIND").as_deref() == Ok("wall") { FireKind::Wall } else { FireKind::Hand };
+        let mut v: Vec<(Entity, f32)> = fires.iter().filter(|(_, f, _)| f.kind == kind).map(|(e, _, g)| (e, g.translation().distance(*origin))).collect();
         v.sort_by(|a, b| a.1.total_cmp(&b.1));
-        info!("факелы жителей: {} в мире, ближайшие {:?}", v.len(), v.iter().take(want).map(|x| x.1).collect::<Vec<_>>());
+        // Разные места: не ближе 8 м к уже выбранному.
+        let mut spread: Vec<(Entity, f32)> = Vec::new();
+        for (e, d) in v {
+            let p = fires.get(e).map(|x| x.2.translation()).unwrap_or_default();
+            if spread.iter().all(|(o, _)| fires.get(*o).map(|x| x.2.translation().distance(p)).unwrap_or(99.0) > 8.0) {
+                spread.push((e, d));
+            }
+        }
+        let v = spread;
+        if !v.is_empty() || *n % 40 == 0 {
+            info!("факелы: {} в мире, ближайшие {:?}", v.len(), v.iter().take(want).map(|x| x.1).collect::<Vec<_>>());
+        }
         if v.is_empty() {
+            // Никого в поле зрения: поворачиваемся и ждём (жители видны только в конусе взгляда).
+            if *n < first + 600 {
+                cam.rotate_y(0.25);
+                return;
+            }
             exit.write(AppExit::Success);
             return;
         }
         picks.extend(v.iter().take(want).map(|x| x.0));
+        last.extend(picks.iter().map(|e| fires.get(*e).map(|x| x.2.translation()).unwrap_or(*origin)));
         *n = first;
     }
     let views = ["front", "side", "below"];
     let Some(&who) = picks.get(*k / views.len()) else {
-        exit.write(AppExit::Success);
+        // Последний кадр должен успеть записаться.
+        if *n > first + 20 {
+            exit.write(AppExit::Success);
+        }
         return;
     };
-    let Ok((_, _, g)) = fires.get(who) else {
-        *k += views.len();
-        return;
+    // Житель ушёл из вида или убрал факел — берём ближайший факел там же (часто тот же житель).
+    let (who, fire, g) = match fires.get(who) {
+        Ok(x) => x,
+        Err(_) => {
+            let at = last[*k / views.len()];
+            let near = fires.iter().filter(|(_, f, g)| f.kind == FireKind::Hand && g.translation().distance(at) < 8.0).min_by(|a, b| a.2.translation().distance(at).total_cmp(&b.2.translation().distance(at)));
+            match near {
+                Some(x) => {
+                    picks[*k / views.len()] = x.0;
+                    x
+                }
+                None => {
+                    // Житель мог пересоздаться (вышел из вида и вернулся) — подождём.
+                    if *n > first + 60 {
+                        info!("факел: житель {} пропал", *k / views.len());
+                        *k += views.len() - *k % views.len();
+                        *n = first;
+                    }
+                    return;
+                }
+            }
+        }
     };
+    last[*k / views.len()] = g.translation();
     let head = g.translation();
-    let body = head - Vec3::Y * 0.75;
     let view = *k % views.len();
-    let a = (who.index_u32() as f32) * 1.3 + view as f32 * 2.1;
-    let dist = if view == 2 { 2.4 } else { 3.3 };
-    let flat = Vec3::new(a.cos(), 0.0, a.sin()) * dist;
-    let mut eye = body + flat;
-    let ground = crate::level::ground_y(eye.x, eye.z).max(body.y - 1.6);
-    eye.y = if view == 2 { ground + 0.3 } else { ground + 1.65 };
+    // Настенный: смотрим со стороны улицы (вдоль выноса скобы), на сам факел.
+    let wall = fire.holder_axis.map(|ax| Vec2::new(ax.x, ax.z)).filter(|o| o.length() > 0.01);
+    let body = if wall.is_some() { head - Vec3::Y * 0.25 } else { head - Vec3::Y * 0.75 };
+    let a = match wall {
+        Some(o) => o.y.atan2(o.x) + [-0.75, 0.6, 0.15][view],
+        None => (who.index_u32() as f32) * 1.3 + view as f32 * 2.1,
+    };
+    let dist = match (wall.is_some(), view == 2) {
+        (true, true) => 1.6,
+        (true, false) => 2.6,
+        (false, true) => 2.4,
+        (false, false) => 3.3,
+    };
+    // Ищем точку, откуда житель виден (не из стены): поворачиваем и приближаемся.
+    let place = |a: f32, d: f32| {
+        let mut eye = body + Vec3::new(a.cos(), 0.0, a.sin()) * d;
+        let ground = crate::level::ground_y(eye.x, eye.z).max(body.y - 1.6);
+        eye.y = if view == 2 { ground + 0.3 } else { ground + 1.65 };
+        eye
+    };
+    let clear = |eye: Vec3| level.as_ref().is_none_or(|l| crate::combat::line_of_sight(l, head - Vec3::Y * 0.2, eye) && crate::combat::line_of_sight(l, eye, eye + Vec3::Y * 0.3));
+    let eye = [1.0, 0.75, 0.5]
+        .iter()
+        .flat_map(|k| (0..16).map(move |i| (a + [0.0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.6, -1.6, 2.0, -2.0, 2.4, -2.4, 2.8, -2.8, 3.14][i], dist * k)))
+        .map(|(a, d)| place(a, d))
+        .find(|e| clear(*e))
+        .unwrap_or_else(|| place(a, dist));
     *cam = Transform::from_translation(eye).looking_at(if view == 2 { head - Vec3::Y * 0.3 } else { body }, Vec3::Y);
-    if *n >= first + 12 {
+    // Первый снимок после большого переноса камеры выходит чёрным — ждём его дольше.
+    if *n >= first + if *k == 0 { 40 } else { 12 } {
         let name = format!("npc{}_{}", *k / views.len(), views[view]);
         info!("факел: снимок {name}");
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));

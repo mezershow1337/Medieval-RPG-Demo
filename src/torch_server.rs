@@ -100,8 +100,9 @@ fn burn_torches(
             }
         }
     }
-    // Для снимков: `MRPG_TORCH_DEMO` — каждому игроку сразу факел в левую руку.
-    if std::env::var_os("MRPG_TORCH_DEMO").is_some() {
+    // Для снимков: `MRPG_TORCH_DEMO` — каждому игроку сразу факел в левую руку, и он не прогорает.
+    let demo = std::env::var_os("MRPG_TORCH_DEMO").is_some();
+    if demo {
         let pids: Vec<u64> = world.inventories.keys().copied().collect();
         for pid in pids {
             let Some(inv) = world.inventories.get_mut(&pid) else { continue };
@@ -119,7 +120,10 @@ fn burn_torches(
     for (pid, inv) in world.inventories.iter() {
         let Some(t) = inv.equipped(EquipSlot::OffHand).filter(|i| is_torch(i)) else { continue };
         let b = burn.0.entry(t.uid).or_insert(0.0);
-        *b += dt;
+        // Для снимков факел не прогорает.
+        if !demo {
+            *b += dt;
+        }
         if *b >= BURN_SECS {
             burnt_out.push((*pid, t.uid));
         }
