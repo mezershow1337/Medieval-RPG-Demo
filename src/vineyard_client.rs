@@ -32,7 +32,7 @@ impl Plugin for VineyardClientPlugin {
         app.insert_resource(VineSeason::default())
             .add_systems(Startup, setup_vine_assets)
             .add_systems(Startup, spawn_workers.after(setup_vine_assets))
-            .add_systems(Update, (advance_season, update_fruit, update_leaves, update_props, drive_workers, update_worker_props).chain());
+            .add_systems(Update, (resolve_vine_tools, advance_season, update_fruit, update_leaves, update_props, drive_workers, update_worker_props).chain());
     }
 }
 
@@ -299,9 +299,61 @@ enum Tool {
     Torch,
 }
 
+/// Модели инструмента, корзин, вязанок и камней (Blender: tools/vegetation/blender_vine_tools.py).
+pub const TOOLS_PATH: &str = "models/vineyard/vine_tools.glb";
+
+/// Материалы мешей `vine_tools.glb` (имя меша — `<вещь>.<материал>`): фото-текстура слоя
+/// поверхностей (развёртка в Blender — в метрах её тайла), линейный множитель цвета (фото
+/// приводится к цвету вещи; цвет вершин модели — затенение и пятна), шероховатость, металл.
+const TOOL_MATS: &[(&str, Option<&str>, [f32; 3], f32, f32)] = &[
+    // Рукояти: светлое, залощенное руками дерево (фото — тёмный брус).
+    ("wood", Some("surface/beam"), [1.5, 1.38, 1.2], 0.72, 0.0),
+    ("iron", Some("surface/iron"), [0.42, 0.4, 0.38], 0.5, 0.85),
+    ("wicker", Some("surface/wicker"), [1.2, 1.08, 0.86], 0.85, 0.0),
+    ("bark", Some("vegetation/bark"), [0.82, 0.7, 0.6], 0.85, 0.0),
+    // Глина с красным ангобом: фото керамики в полосах похоже на дерево — гладкий цвет, пятна — в цвете вершин.
+    ("clay", None, [0.36, 0.12, 0.055], 0.62, 0.0),
+    ("stone", Some("surface/rock"), [1.08, 1.02, 0.92], 0.9, 0.0),
+    // Лыко: волокнистое, соломенно-светлое (оттенок — в цвете вершин).
+    ("bast", Some("surface/beam"), [1.9, 1.75, 1.35], 0.8, 0.0),
+    ("wine", None, [0.06, 0.008, 0.016], 0.12, 0.0),
+];
+
+/// Вещь из `vine_tools.glb` для инструмента в руке.
+fn tool_model(t: Tool) -> (&'static str, Transform) {
+    match t {
+        Tool::Basket | Tool::Empty => ("basket", Transform::IDENTITY),
+        Tool::Knife => ("knife", Transform::IDENTITY),
+        Tool::Hoe => ("hoe", Transform::IDENTITY),
+        Tool::Spade => ("spade", Transform::IDENTITY),
+        // Камень несут перед собой двумя руками: середина камня — ниже и впереди хвата.
+        Tool::Stone => ("stone0", Transform::from_xyz(0.0, -0.1, -0.05)),
+        Tool::Bundle => ("bundle", Transform::IDENTITY),
+        Tool::Adze => ("adze", Transform::IDENTITY),
+        Tool::Pole => ("pole", Transform::IDENTITY),
+        Tool::Cup => ("cup", Transform::IDENTITY),
+        Tool::Bast => ("bast", Transform::IDENTITY),
+        // Факел — общая модель предмета (`torch::spawn_hand_torch`).
+        Tool::Torch => ("", Transform::IDENTITY),
+    }
+}
+
+/// Корзина: от хвата (верх дужки) до дна.
+const BASKET_DROP: f32 = 0.5;
+/// Корзина: от хвата до края (ягоды насыпаны чуть ниже края, горкой над ним).
+const BASKET_RIM: f32 = 0.16;
+
+#[derive(Resource)]
+struct VineToolModel {
+    gltf: Handle<bevy::gltf::Gltf>,
+    mats: HashMap<&'static str, Handle<StandardMaterial>>,
+    done: bool,
+}
+
 #[derive(Resource)]
 struct VineAssets {
-    tools: HashMap<Tool, Vec<(Handle<Mesh>, Handle<SurfaceMaterial>, Transform)>>,
+    /// Части инструмента (меш, материал, сдвиг); пусто, пока `vine_tools.glb` грузится.
+    tools: HashMap<Tool, Vec<(Handle<Mesh>, Handle<StandardMaterial>, Transform)>>,
     /// Ягоды на корзине — материалом гроздей.
     berries: Handle<Mesh>,
 }
@@ -346,6 +398,8 @@ fn setup_vine_assets(
     mut meshes: ResMut<Assets<Mesh>>,
     mut surfaces: ResMut<Assets<SurfaceMaterial>>,
     mut standard: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    server: Res<AssetServer>,
 ) {
     let mut surf = |m: Mat, tint: Option<(Color, f32)>| {
         let mut s = surface_material(m);
@@ -355,74 +409,31 @@ fn setup_vine_assets(
         }
         surfaces.add(s)
     };
-    let wood = surf(Mat::Wood, Some((Color::srgb(0.46, 0.34, 0.22), 0.7)));
-    let iron = surf(Mat::Iron, None);
-    let wicker = surf(Mat::Wicker, None);
-    let stone = surf(Mat::Rubble, None);
     let earth = surf(Mat::Earth, Some((Color::srgb(0.33, 0.25, 0.17), 0.9)));
-    let canes = surf(Mat::Wood, Some((Color::srgb(0.36, 0.24, 0.15), 0.95)));
-    let clay = surf(Mat::Plaster, Some((Color::srgb(0.6, 0.36, 0.22), 1.0)));
-    let bast = surf(Mat::Wood, Some((Color::srgb(0.62, 0.52, 0.32), 0.8)));
     let mut m = |mesh: Mesh| meshes.add(mesh);
-    let at = |y: f32| Transform::from_xyz(0.0, y, 0.0);
-    let basket_mesh = |mb: &mut MeshBuilder, base: Vec3| mb.lathe(base, &[(0.0, 0.0), (0.17, 0.0), (0.23, 0.3), (0.245, 0.34), (0.215, 0.34), (0.165, 0.05), (0.0, 0.05)], 14);
-    let mut tools: HashMap<Tool, Vec<(Handle<Mesh>, Handle<SurfaceMaterial>, Transform)>> = HashMap::new();
-    // Ось рукояти — +Y, хват — начало координат.
-    let mut basket = MeshBuilder::default();
-    basket_mesh(&mut basket, Vec3::new(0.0, -0.34, 0.0));
-    // Ручка-дужка.
-    basket.ridge_pipe(Vec3::new(-0.2, -0.02, 0.0), Vec3::new(0.2, -0.02, 0.0), 0.012, 6);
-    let basket = m(basket.build());
-    tools.insert(Tool::Empty, vec![(basket.clone(), wicker.clone(), Transform::IDENTITY)]);
-    tools.insert(Tool::Basket, vec![(basket, wicker.clone(), Transform::IDENTITY)]);
-    // Нож-серпик: короткая рукоять и загнутое лезвие.
-    let mut knife = MeshBuilder::default();
-    let blade: Vec<Vec3> = (0..7).map(|k| {
-        let a = k as f32 / 6.0 * 2.2;
-        Vec3::new(0.0, -0.06 + 0.07 * a.sin(), -0.07 + 0.07 * a.cos()) + Vec3::Y * -0.0
-    }).collect();
-    knife.beam_path(&blade, 0.004, 0.012, Vec3::X);
-    tools.insert(Tool::Knife, vec![(m(Cylinder::new(0.016, 0.13).into()), wood.clone(), at(0.0)), (m(knife.build()), iron.clone(), at(-0.1))]);
-    // Дикелла: рукоять и два зуба поперёк.
-    let mut hoe = MeshBuilder::default();
-    for dx in [-0.035f32, 0.035] {
-        hoe.beam(Vec3::new(dx, -0.95, 0.0), Vec3::new(dx, -0.98, -0.22), 0.012, 0.008, Vec3::Y);
+    // Инструмент, корзины, вязанки и камни — модели из Blender (tools/vegetation/blender_vine_tools.py):
+    // меши разбираем, когда .glb загрузится (`resolve_vine_tools`).
+    let tex = |images: &mut Assets<Image>, name: &str, srgb: bool| crate::vegetation::load_image(images, &format!("textures/{name}"), srgb, false);
+    let mut tool_mats = HashMap::new();
+    // (материал, фото, оттенок, шероховатость, металл)
+    for (key, photo, tint, rough, metal) in TOOL_MATS {
+        let (albedo, normal) = match photo {
+            Some(ph) => (Some(tex(&mut images, &format!("{ph}_albedo.jpg"), true)), Some(tex(&mut images, &format!("{ph}_nrm.jpg"), false))),
+            None => (None, None),
+        };
+        let mat = standard.add(StandardMaterial {
+            base_color: Color::linear_rgb(tint[0], tint[1], tint[2]),
+            base_color_texture: albedo,
+            normal_map_texture: normal,
+            perceptual_roughness: *rough,
+            metallic: *metal,
+            reflectance: if *key == "wine" { 0.5 } else { 0.35 },
+            ..default()
+        });
+        tool_mats.insert(*key, mat);
     }
-    hoe.cuboid(Vec3::new(-0.06, -0.99, -0.03), Vec3::new(0.06, -0.93, 0.03));
-    tools.insert(Tool::Hoe, vec![(m(Cylinder::new(0.017, 1.0).into()), wood.clone(), at(-0.45)), (m(hoe.build()), iron.clone(), Transform::IDENTITY)]);
-    tools.insert(
-        Tool::Spade,
-        vec![
-            (m(Cylinder::new(0.018, 1.0).into()), wood.clone(), at(-0.3)),
-            (m(Cuboid::new(0.2, 0.3, 0.025).into()), wood.clone(), at(-0.92)),
-            (m(Cuboid::new(0.21, 0.06, 0.03).into()), iron.clone(), at(-1.08)),
-        ],
-    );
-    let mut st = MeshBuilder::default();
-    st.obox(Vec3::new(0.0, -0.1, -0.05), Vec3::new(0.17, 0.1, 0.12), 0.3);
-    tools.insert(Tool::Stone, vec![(m(st.build()), stone.clone(), Transform::IDENTITY)]);
-    // Вязанка обрезков: пучок прутьев, перехваченный лыком.
-    let bundle = |seed: u32| {
-        let mut mb = MeshBuilder::default();
-        let mut rng = crate::items::Rng::new(seed as u64);
-        for _ in 0..18 {
-            let o = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, 0.0) * 0.16;
-            let len = 0.9 + 0.35 * rng.f32();
-            let bend = Vec3::new(rng.f32() - 0.5, rng.f32() - 0.5, 0.0) * 0.12;
-            mb.beam_path(&[o + Vec3::new(0.0, 0.0, -len * 0.5), o + bend + Vec3::Z * 0.0, o + bend * 1.6 + Vec3::new(0.0, 0.0, len * 0.5)], 0.007, 0.007, Vec3::Y);
-        }
-        mb
-    };
-    let mut b0 = bundle(7);
-    b0.turn(0);
-    tools.insert(Tool::Bundle, vec![(m(b0.build()), canes.clone(), Transform::from_xyz(0.0, 0.0, -0.1).with_rotation(Quat::from_rotation_x(PI / 2.0)))]);
-    tools.insert(
-        Tool::Adze,
-        vec![(m(Cylinder::new(0.016, 0.45).into()), wood.clone(), at(-0.12)), (m(Cuboid::new(0.07, 0.03, 0.13).into()), iron.clone(), Transform::from_xyz(0.0, -0.33, -0.05))],
-    );
-    tools.insert(Tool::Pole, vec![(m(Cylinder::new(0.02, 2.0).into()), wood.clone(), at(-0.7))]);
-    tools.insert(Tool::Cup, vec![(m(Cylinder::new(0.045, 0.08).into()), clay.clone(), at(0.03))]);
-    tools.insert(Tool::Bast, vec![(m(Cylinder::new(0.03, 0.05).into()), bast.clone(), at(0.0))]);
+    commands.insert_resource(VineToolModel { gltf: server.load(TOOLS_PATH), mats: tool_mats, done: false });
+    let tools = HashMap::new();
 
     // Ягоды — горка на корзине; та же форма — груды в тарапане (меш с ветром: шейдер листвы).
     let berries = m(with_wind(berry_heap(0.2, 0.09, 140, 11)));
@@ -443,38 +454,12 @@ fn setup_vine_assets(
     let mut cake = MeshBuilder::default();
     cake.lathe(Vec3::ZERO, &[(0.0, 0.0), (0.72, 0.0), (0.74, 0.08), (0.7, 0.3), (0.6, 0.34), (0.0, 0.34)], 18);
     commands.spawn((SeasonProp::Cake, Mesh3d(m(cake.build())), MeshMaterial3d(pomace), Transform::from_translation(w.press_bed), Visibility::Hidden));
-    // Корзины с виноградом на поворотной полосе у рядов в работе.
+    // Горки винограда в корзинах у рядов в работе (сами корзины — из модели, `resolve_vine_tools`).
     for r in &rows {
-        let h = r.head();
-        let base = Vec3::new(h.x + 0.35, 0.0, h.y);
-        let mut mb = MeshBuilder::default();
-        for k in 0..3 {
-            let p = base + Vec3::new(0.0, 0.0, (k as f32 - 1.0) * 0.55);
-            let p = Vec3::new(p.x, crate::level::mesh_y(p.x, p.z), p.z);
-            basket_mesh(&mut mb, p);
-        }
-        commands.spawn((SeasonProp::RowBaskets(r.rank), Mesh3d(m(mb.build())), MeshMaterial3d(wicker.clone()), Transform::IDENTITY, Visibility::Hidden));
-        // Горки винограда в корзинах.
-        for k in 0..3 {
-            let p = base + Vec3::new(0.0, 0.0, (k as f32 - 1.0) * 0.55);
-            let y = crate::level::mesh_y(p.x, p.z) + 0.3;
+        for p in row_basket_spots(r) {
+            let y = p.y + BASKET_DROP - BASKET_RIM - 0.04;
             commands.spawn((SeasonProp::RowBaskets(r.rank), PendingFruitMat, Mesh3d(assets.berries.clone()), Transform::from_xyz(p.x, y, p.z), Visibility::Hidden, NotShadowCaster));
         }
-    }
-    // Вязанки обрезков у поворотной полосы каждого участка.
-    for (pi, p) in vineyard::plots().iter().enumerate() {
-        let x = vineyard::headland_x(pi);
-        let mut mb = MeshBuilder::default();
-        for k in 0..7 {
-            let z = p.z0 + 3.0 + k as f32 * 3.4;
-            let mut b = bundle(100 + k + pi as u32 * 10);
-            let y = crate::level::mesh_y(x, z) + 0.09;
-            // Вязанка лежит поперёк полосы.
-            b.turn(1);
-            b.translate(Vec3::new(x + 0.6, y, z));
-            mb.append(b);
-        }
-        commands.spawn((SeasonProp::Bundles, Mesh3d(m(mb.build())), MeshMaterial3d(canes.clone()), Transform::IDENTITY, Visibility::Hidden));
     }
     // Окучки: холмик земли вокруг каждого штамба ряда.
     for r in &rows {
@@ -486,20 +471,100 @@ fn setup_vine_assets(
         }
         commands.spawn((SeasonProp::Mounds(r.rank), Mesh3d(m(mb.build())), MeshMaterial3d(earth.clone()), Transform::IDENTITY, Visibility::Hidden));
     }
-    // Камни у оград, которые чинят зимой.
-    let mut mb = MeshBuilder::default();
-    let mut rng = crate::items::Rng::new(91);
-    for spot in wall_spots() {
-        for _ in 0..9 {
-            let p = spot.pile + Vec3::new(rng.f32() - 0.5, 0.0, rng.f32() - 0.5) * 0.9;
-            let y = crate::level::mesh_y(p.x, p.z);
-            let s = 0.1 + 0.08 * rng.f32();
-            mb.obox(Vec3::new(p.x, y + s * 0.6, p.z), Vec3::new(s, s * 0.7, s * 0.85), rng.f32() * TAU);
-        }
-    }
-    commands.spawn((SeasonProp::Stones, Mesh3d(m(mb.build())), MeshMaterial3d(stone), Transform::IDENTITY, Visibility::Hidden));
     commands.insert_resource(assets);
     commands.insert_resource(VineRows(rows));
+}
+
+/// Когда `vine_tools.glb` загрузился: части инструмента по вещам и вещи на земле — корзины
+/// у рядов в сбор, вязанки обрезков, камни для оград.
+fn resolve_vine_tools(
+    mut commands: Commands,
+    mut model: ResMut<VineToolModel>,
+    gltfs: Res<Assets<bevy::gltf::Gltf>>,
+    gltf_meshes: Res<Assets<bevy::gltf::GltfMesh>>,
+    mut assets: ResMut<VineAssets>,
+    rows: Res<VineRows>,
+) {
+    if model.done {
+        return;
+    }
+    let Some(gltf) = gltfs.get(&model.gltf) else { return };
+    model.done = true;
+    // Части вещи: меши `<вещь>.<материал>`.
+    let parts = |thing: &str| -> Vec<(Handle<Mesh>, Handle<StandardMaterial>)> {
+        let mut out: Vec<_> = gltf
+            .named_meshes
+            .iter()
+            .filter_map(|(name, h)| {
+                let (t, mat) = name.split_once('.')?;
+                if t != thing {
+                    return None;
+                }
+                let mesh = gltf_meshes.get(h)?.primitives.first()?.mesh.clone();
+                Some((name.to_string(), mesh, model.mats.get(mat)?.clone()))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter().map(|(_, m, mat)| (m, mat)).collect()
+    };
+    for t in [Tool::Basket, Tool::Empty, Tool::Knife, Tool::Hoe, Tool::Spade, Tool::Stone, Tool::Bundle, Tool::Adze, Tool::Pole, Tool::Cup, Tool::Bast] {
+        let (thing, tf) = tool_model(t);
+        let p = parts(thing);
+        if p.is_empty() {
+            warn!("Виноградник: в {TOOLS_PATH} нет «{thing}»");
+        }
+        assets.tools.insert(t, p.into_iter().map(|(m, mat)| (m, mat, tf)).collect());
+    }
+    let mut spawn = |prop: SeasonProp, thing: &[(Handle<Mesh>, Handle<StandardMaterial>)], tf: Transform| {
+        commands.spawn((prop, tf, Visibility::Hidden)).with_children(|c| {
+            for (m, mat) in thing {
+                c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone())));
+            }
+        });
+    };
+    let mut rng = crate::items::Rng::new(91);
+    // Корзины с виноградом на поворотной полосе у рядов в работе (горки ягод — в `setup_vine_assets`).
+    let basket = parts("basket");
+    for r in &rows.0 {
+        for p in row_basket_spots(r) {
+            let tf = Transform::from_translation(p + Vec3::Y * BASKET_DROP).with_rotation(Quat::from_rotation_y(rng.f32() * TAU));
+            spawn(SeasonProp::RowBaskets(r.rank), &basket, tf);
+        }
+    }
+    // Вязанки обрезков у поворотной полосы каждого участка: лежат поперёк полосы.
+    let bundle = parts("bundle");
+    for (pi, p) in vineyard::plots().iter().enumerate() {
+        let x = vineyard::headland_x(pi) + 0.6;
+        for k in 0..7 {
+            let z = p.z0 + 3.0 + k as f32 * 3.4;
+            let y = crate::level::mesh_y(x, z);
+            // Ось вязанки (+Y модели) — вдоль X; середина модели — на z = −0,1.
+            let rot = Quat::from_rotation_y((rng.f32() - 0.5) * 0.5) * Quat::from_rotation_z(-PI / 2.0) * Quat::from_rotation_y(rng.f32() * TAU);
+            let tf = Transform::from_translation(Vec3::new(x, y + 0.052, z) - rot * Vec3::new(0.0, 0.0, -0.1)).with_rotation(rot);
+            spawn(SeasonProp::Bundles, &bundle, tf);
+        }
+    }
+    // Камни у оград, которые чинят зимой.
+    let stones: Vec<_> = (0..4).map(|k| parts(&format!("stone{k}"))).collect();
+    for spot in wall_spots() {
+        for i in 0..9 {
+            let p = spot.pile + Vec3::new(rng.f32() - 0.5, 0.0, rng.f32() - 0.5) * 0.9;
+            let y = crate::level::mesh_y(p.x, p.z);
+            // Модель камня — полуоси около 0,15 × 0,09 × 0,11 м.
+            let s = (0.1 + 0.08 * rng.f32()) / 0.15;
+            let tf = Transform::from_xyz(p.x, y + 0.075 * s, p.z).with_rotation(Quat::from_rotation_y(rng.f32() * TAU)).with_scale(Vec3::splat(s));
+            spawn(SeasonProp::Stones, &stones[i % 4], tf);
+        }
+    }
+}
+
+/// Где стоят корзины у ряда в сбор (точки на земле).
+fn row_basket_spots(r: &VineRow) -> [Vec3; 3] {
+    let h = r.head();
+    [-1.0f32, 0.0, 1.0].map(|k| {
+        let (x, z) = (h.x + 0.35, h.y + k * 0.55);
+        Vec3::new(x, crate::level::mesh_y(x, z), z)
+    })
 }
 
 /// Меш для материала листвы: второй UV (ветер) — нули (виноград в корзинах не качается).
@@ -1446,8 +1511,8 @@ fn spawn_workers(mut commands: Commands) {
         let right = commands.spawn((Transform::default(), Visibility::Hidden)).id();
         let left = commands.spawn((Transform::default(), Visibility::Hidden)).id();
         let foot = commands.spawn((Transform::default(), Visibility::Hidden)).id();
-        let b0 = commands.spawn((Transform::from_xyz(0.0, -0.06, 0.0), Visibility::Hidden, PendingFruitMat, NotShadowCaster)).id();
-        let b1 = commands.spawn((Transform::from_xyz(0.0, -0.06, 0.0), Visibility::Hidden, PendingFruitMat, NotShadowCaster)).id();
+        let b0 = commands.spawn((Transform::from_xyz(0.0, 0.04 - BASKET_RIM, 0.0), Visibility::Hidden, PendingFruitMat, NotShadowCaster)).id();
+        let b1 = commands.spawn((Transform::from_xyz(0.0, 0.04 - BASKET_RIM, 0.0), Visibility::Hidden, PendingFruitMat, NotShadowCaster)).id();
         let holders = [0; 3].map(|_| commands.spawn((Transform::default(), Visibility::default())).id());
         let body = commands.spawn((NeedsRig(outfit), Transform::default(), Visibility::default())).id();
         commands.entity(right).add_child(holders[0]);
@@ -1531,7 +1596,7 @@ fn drive_workers(
         if let Ok((mut st, mut sv)) = slots.get_mut(w.foot) {
             sv.set_if_neq(if foot { Visibility::Inherited } else { Visibility::Hidden });
             // Справа впереди, на земле.
-            st.translation = Vec3::new(0.38, 0.34, -0.3);
+            st.translation = Vec3::new(0.38, BASKET_DROP, -0.3);
             st.rotation = Quat::IDENTITY;
         }
         let full = s.tools[0] == Some(Tool::Basket);
@@ -1547,6 +1612,9 @@ fn drive_workers(
 
 fn update_worker_props(mut commands: Commands, assets: Option<Res<VineAssets>>, models: Option<Res<crate::icons::ItemModels>>, mut workers: Query<&mut Worker>) {
     let Some(assets) = assets else { return };
+    if assets.tools.is_empty() {
+        return;
+    }
     for mut w in &mut workers {
         for k in 0..3 {
             if w.shown[k] == w.props[k] {
@@ -1658,6 +1726,33 @@ mod tests {
         // В полдень едят в тени.
         let eating = CREW.iter().enumerate().filter(|(i, c)| worker_state(&ways, &rows, **c, 3.0, 12.9, 100.0, *i as u32).job == Job::Eat).count();
         assert!(eating >= 10, "обедают {eating}");
+    }
+
+    #[test]
+    fn tool_model_has_every_tool() {
+        // Модель из Blender: у каждой вещи — меши `<вещь>.<материал>` с материалом из TOOL_MATS,
+        // развёрткой и касательными (для карт нормалей).
+        let glb = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/", "models/vineyard/vine_tools.glb")).expect("нет vine_tools.glb");
+        let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + len]).unwrap();
+        let meshes = json["meshes"].as_array().unwrap();
+        let names: Vec<&str> = meshes.iter().map(|m| m["name"].as_str().unwrap()).collect();
+        for t in [Tool::Basket, Tool::Knife, Tool::Hoe, Tool::Spade, Tool::Stone, Tool::Bundle, Tool::Adze, Tool::Pole, Tool::Cup, Tool::Bast] {
+            let (thing, _) = tool_model(t);
+            assert!(names.iter().any(|n| n.split_once('.').is_some_and(|(a, _)| a == thing)), "нет «{thing}» в {names:?}");
+        }
+        for k in 0..4 {
+            assert!(names.contains(&format!("stone{k}.stone").as_str()), "нет stone{k}");
+        }
+        for m in meshes {
+            let name = m["name"].as_str().unwrap();
+            let mat = name.split_once('.').map(|(_, b)| b).unwrap_or("");
+            assert!(TOOL_MATS.iter().any(|(k, ..)| *k == mat), "у {name} нет материала");
+            let attrs = &m["primitives"][0]["attributes"];
+            for a in ["POSITION", "NORMAL", "TEXCOORD_0", "TANGENT", "COLOR_0"] {
+                assert!(attrs.get(a).is_some(), "у {name} нет {a}");
+            }
+        }
     }
 
     #[test]

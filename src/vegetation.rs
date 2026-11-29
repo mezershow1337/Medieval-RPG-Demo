@@ -120,7 +120,7 @@ pub struct PendingPlants(pub Vec<Plant>);
 
 /// Читает картинку из assets/ сразу (без загрузчика), с мип-уровнями; у листвы — с сохранением
 /// доли непрозрачных пикселей на мипах, чтобы крона вдали не редела.
-fn load_image(images: &mut Assets<Image>, rel: &str, srgb: bool, foliage: bool) -> Handle<Image> {
+pub(crate) fn load_image(images: &mut Assets<Image>, rel: &str, srgb: bool, foliage: bool) -> Handle<Image> {
     let path = bevy::asset::io::file::FileAssetReader::get_base_path().join("assets").join(rel);
     let ext = if rel.ends_with(".png") { "png" } else { "jpg" };
     let img = std::fs::read(&path)
