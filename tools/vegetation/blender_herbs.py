@@ -264,21 +264,21 @@ def build_cells():
         L = 0.94
         wf = lambda t: 0.2 * math.sin(math.pi * min(t * 1.04, 1.0)) ** 0.7 * (1.0 - 0.3 * t)
         l, r = leaf_outline(L, wf, 176, serr=22, depth=0.045, sharp=0.6)
-        fl.strip(l, r, 0.0, leaf_col((118, 132, 108), (156, 166, 140), 1.05, 1.08))
-        veins(fl, L, wf, 0.002, (148, 158, 132), pairs=9, ang=1.0, mid_w=0.014)
+        fl.strip(l, r, 0.0, leaf_col((98, 112, 90), (128, 140, 116), 1.05, 1.08))
+        veins(fl, L, wf, 0.002, (124, 134, 112), pairs=9, ang=1.0, mid_w=0.014)
         rnd = random.Random(1)
         # Морщинки — светлые и тёмные крапины по всей пластинке.
         for _ in range(260):
             t = rnd.random() * 0.95
             w = wf(t) * 0.85
             x = rnd.uniform(-w, w)
-            c = (170, 178, 158) if rnd.random() < 0.5 else (96, 110, 90)
+            c = (140, 148, 130) if rnd.random() < 0.5 else (82, 94, 76)
             fl.disc((x, -0.47 + t * L), rnd.uniform(0.004, 0.009), 0.003, c, 6)
 
     def wormwood(fl):
         # Полынь горькая: дважды-перисторассечённый лист, доли узкие, тупые, серебристые.
         rnd = random.Random(2)
-        fl.line(axis_points(0.9, 14), 0.03, 0.012, 0.0, (150, 160, 150), (168, 176, 166))
+        fl.line(axis_points(0.9, 14), 0.03, 0.012, 0.0, (124, 134, 122), (140, 148, 136))
         for k in range(5):
             t = 0.22 + k * 0.16
             for sgn in (-1, 1):
@@ -286,7 +286,7 @@ def build_cells():
                 y0 = -0.47 + t * 0.9
                 l1 = 0.42 * (1.0 - 0.55 * t)
                 pts = [(math.sin(ang) * l1 * s, y0 + math.cos(ang) * l1 * s) for s in (q / 6 for q in range(7))]
-                fl.line(pts, 0.035, 0.026, 0.001, (162, 172, 160), (176, 184, 172))
+                fl.line(pts, 0.035, 0.026, 0.001, (132, 142, 128), (146, 154, 140))
                 # Вторичные доли.
                 for q in range(1, 4):
                     s = q / 4
@@ -295,9 +295,9 @@ def build_cells():
                         a2 = ang + sg2 * 0.8
                         l2 = l1 * 0.32
                         p2 = [(bx + math.sin(a2) * l2 * u, by + math.cos(a2) * l2 * u) for u in (0, 0.5, 1.0)]
-                        fl.line(p2, 0.028, 0.022, 0.0015, (160, 170, 158), (178, 186, 176))
+                        fl.line(p2, 0.028, 0.022, 0.0015, (130, 140, 126), (148, 156, 144))
                 tip = pts[-1]
-                fl.disc(tip, 0.016, 0.002, (176, 184, 174), 8)
+                fl.disc(tip, 0.016, 0.002, (146, 154, 142), 8)
 
     def yarrow(fl):
         # Тысячелистник: узкий лист, рассечённый на множество крошечных долек («перо»).
@@ -762,6 +762,10 @@ def build_atlas(out_dir):
                 ob.scale = (0.5, 0.5, 1.0)
                 ob.location = ((j % 2 - 0.5) * 0.5, (0.5 - j // 2) * 0.5, 0.0)
         arr = downsample(render_to_array(sc, tmp), SS)
+        if key <= 12:
+            # Листья приглушаем под степную траву игры: на солнце сочная зелень горела салатом.
+            lum = (arr[:, :, :3] * (0.3, 0.59, 0.11)).sum(axis=2, keepdims=True)
+            arr[:, :, :3] = (arr[:, :, :3] * 0.72 + lum * 0.28) * 0.88
         col, row = key % 4, key // 4
         # Пиксели Blender идут снизу вверх, ряд 0 атласа — сверху.
         y0 = ATLAS - (row + 1) * CELL
