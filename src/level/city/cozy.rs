@@ -345,6 +345,13 @@ pub fn shelf_unit(b: &mut Builder, room: &mut Room, sides: &[Side], len: f32, up
     let Some((f, side)) = room.take(len, 0.28, sides, rng) else { return false };
     let n = inward(side);
     let along = axis(side);
+    // Полка вешается на кронштейнах: придвигаем её вплотную к настоящей грани стены
+    // (край комнаты бывает в 20–30 см от неё), а без стены (перила, проём) не вешаем.
+    let half = if side.along_x() { f.d() } else { f.w() } / 2.0;
+    let edge = f.center(0.0) - n * half;
+    let Some(wall) = room.wall_at(edge, side) else { return false };
+    let shift = wall - edge;
+    let f = Rect::new(f.x0 + shift.x, f.z0 + shift.z, f.x1 + shift.x, f.z1 + shift.z);
     let mut boards = Vec::new();
     for (y, wares) in [(1.0f32, lower), (1.5, upper)] {
         if wares.is_empty() && y < 1.2 {
@@ -387,13 +394,13 @@ pub fn utensil_rail(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
         match (k + rng.int(4)) % 4 {
             // Сковорода с длинной ручкой (висит на ручке).
             0 => {
-                b.mesh(Mat::Iron).beam(q + out * 0.05, q + out * 0.05 - Vec3::Y * 0.25, 0.012, 0.006, out);
+                b.mesh(Mat::Iron).beam(q + out * 0.05, q + out * 0.06 - Vec3::Y * 0.29, 0.012, 0.006, out);
                 let c = q + out * 0.06 - Vec3::Y * 0.4;
                 b.mesh(Mat::Iron).cuboid(c - side * 0.13 - Vec3::Y * 0.13, c + side * 0.13 + Vec3::Y * 0.13 + out * 0.03);
             }
             // Черпак.
             1 => {
-                b.mesh(Mat::Bronze).beam(q + out * 0.05, q + out * 0.05 - Vec3::Y * 0.3, 0.008, 0.005, out);
+                b.mesh(Mat::Bronze).beam(q + out * 0.05, q + out * 0.08 - Vec3::Y * 0.35, 0.008, 0.005, out);
                 b.mesh(Mat::Bronze).lathe(q + out * 0.08 - Vec3::Y * 0.4, &[(0.0, 0.0), (0.05, 0.02), (0.06, 0.07), (0.0, 0.06)], 8);
             }
             // Сито (обечайка с сеткой).
@@ -401,11 +408,19 @@ pub fn utensil_rail(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
                 let c = q + out * 0.05 - Vec3::Y * 0.2;
                 b.mesh(Mat::Wood).cuboid(c - side * 0.14 - Vec3::Y * 0.14, c + side * 0.14 + Vec3::Y * 0.14 + out * 0.05);
                 b.mesh(Mat::Canvas).cuboid(c - side * 0.12 - Vec3::Y * 0.12 + out * 0.05, c + side * 0.12 + Vec3::Y * 0.12 + out * 0.052);
+                // Петля из бечёвки на колышек.
+                b.mesh(Mat::Canvas).beam(q + out * 0.07 + Vec3::Y * 0.01, c + Vec3::Y * 0.13 + out * 0.025, 0.004, 0.004, side);
             }
             // Медный котелок на дужке.
             _ => {
-                b.mesh(Mat::Iron).beam(q + out * 0.06, q + out * 0.12 - Vec3::Y * 0.12, 0.004, 0.004, side);
-                b.mesh(Mat::Bronze).lathe(q + out * 0.14 - Vec3::Y * 0.32, &[(0.0, 0.0), (0.08, 0.01), (0.11, 0.1), (0.1, 0.18), (0.09, 0.18)], 10);
+                let hook = q + out * 0.12 - Vec3::Y * 0.12;
+                let pot = q + out * 0.14 - Vec3::Y * 0.32;
+                b.mesh(Mat::Iron).beam(q + out * 0.06, hook, 0.004, 0.004, side);
+                // Дужка — от крюка к обоим краям венчика.
+                for s in [-1.0f32, 1.0] {
+                    b.mesh(Mat::Iron).beam(hook, pot + Vec3::Y * 0.17 + side * (0.095 * s), 0.004, 0.004, out);
+                }
+                b.mesh(Mat::Bronze).lathe(pot, &[(0.0, 0.0), (0.08, 0.01), (0.11, 0.1), (0.1, 0.18), (0.09, 0.18)], 10);
             }
         }
     }
@@ -457,13 +472,18 @@ pub fn chopping_block(b: &mut Builder, p: Vec3) {
 
 /// Амфоры на деревянной подставке-кольце, слегка наклонно у стены.
 pub fn amphora_ring(b: &mut Builder, p: Vec3, rng: &mut Rng) {
-    b.mesh(Mat::Wood).lathe(p + Vec3::Y * 0.3, &[(0.17, 0.0), (0.2, 0.0), (0.2, 0.05), (0.17, 0.05)], 10);
+    let kind = rng.int(3) as u32;
+    // Кольцо охватывает тулово: внутренний радиус — чуть меньше тулова на высоте кольца
+    // (раньше кольцо было шире, и амфора проваливалась сквозь него, вися в воздухе).
+    let r_in = kit::amphora_radius(kind, 0.85, 0.18) - 0.008;
+    let r_out = r_in + 0.035;
+    b.mesh(Mat::Wood).lathe(p + Vec3::Y * 0.3, &[(r_in, 0.0), (r_out, 0.0), (r_out, 0.05), (r_in, 0.05)], 12);
     let m = b.mesh(Mat::Wood);
     for k in 0..3 {
         let a = k as f32 * std::f32::consts::TAU / 3.0;
-        m.beam(p + Vec3::new(a.cos() * 0.22, 0.0, a.sin() * 0.22), p + Vec3::new(a.cos() * 0.18, 0.33, a.sin() * 0.18), 0.015, 0.015, Vec3::Y);
+        m.beam(p + Vec3::new(a.cos() * (r_out + 0.03), 0.0, a.sin() * (r_out + 0.03)), p + Vec3::new(a.cos() * (r_out - 0.01), 0.33, a.sin() * (r_out - 0.01)), 0.015, 0.015, Vec3::Y);
     }
-    kit::amphora(b, p + Vec3::Y * 0.12, 0.85, rng.int(3) as u32);
+    kit::amphora(b, p + Vec3::Y * 0.12, 0.85, kind);
 }
 
 /// Мотки пряжи на шесте у стены и прялка-веретено, прислонённая рядом.
@@ -875,6 +895,7 @@ fn wall_thing(b: &mut Builder, at: Vec3, s: Side, what: Wall, wealth: u8, rng: &
         Wall::Herbs => {
             let a = at + out * 0.12 - along * 0.45 + Vec3::Y * 2.0;
             super::interior::hanging_bunches(b, a, a + along * 0.9, 4 + rng.int(3));
+            super::interior::rod_to_wall(b, a, a + along * 0.9, at, out);
         }
         Wall::Niche => niche_lamp(b, at + Vec3::Y * 1.35, out, along, wealth, rng),
         Wall::Tools => wall_tools(b, at + Vec3::Y * 1.6, out, along, rng),
@@ -897,6 +918,7 @@ fn wall_thing(b: &mut Builder, at: Vec3, s: Side, what: Wall, wealth: u8, rng: &
         Wall::Fish => {
             let a = at + out * 0.15 - along * 0.4 + Vec3::Y * 2.05;
             hanging_fish(b, a, a + along * 0.8, 3 + rng.int(3));
+            super::interior::rod_to_wall(b, a, a + along * 0.8, at, out);
         }
     }
 }

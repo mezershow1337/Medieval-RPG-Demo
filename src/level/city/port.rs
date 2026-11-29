@@ -410,6 +410,14 @@ fn customs(b: &mut Builder) {
     }
     b.mesh(Mat::Bronze).beam(s + Vec3::new(-0.8, 2.2, 0.0), s + Vec3::new(1.0, 2.25, 0.0), 0.025, 0.025, Vec3::Y);
     b.mesh(Mat::Bronze).lathe(s + Vec3::new(0.9, 1.6, 0.0), &[(0.0, 0.0), (0.12, 0.05), (0.1, 0.25), (0.0, 0.3)], 8);
+    // Безмен висит на крюке под вершиной треноги; гиря и чаша — на цепочках.
+    let iron = b.mesh(Mat::Iron);
+    iron.beam(s + Vec3::Y * 2.62, s + Vec3::new(0.0, 2.2, 0.0), 0.008, 0.008, Vec3::X);
+    iron.beam(s + Vec3::new(0.9, 2.26, 0.0), s + Vec3::new(0.9, 1.88, 0.0), 0.005, 0.005, Vec3::Z);
+    for dz in [-0.12f32, 0.12] {
+        iron.beam(s + Vec3::new(-0.75, 2.21, 0.0), s + Vec3::new(-0.75, 1.72, dz), 0.004, 0.004, Vec3::X);
+    }
+    b.mesh(Mat::Bronze).lathe(s + Vec3::new(-0.75, 1.68, 0.0), &[(0.0, 0.0), (0.12, 0.02), (0.16, 0.06), (0.15, 0.06), (0.0, 0.03)], 10);
     kit::hidden(b, s - Vec3::new(0.3, 0.0, 0.3), s + Vec3::new(0.3, 2.5, 0.3));
     for k in 0..5 {
         let p = Vec3::new(peri.court.x0 + 1.0, 0.0, peri.court.z0 + 1.0 + k as f32 * 1.0);

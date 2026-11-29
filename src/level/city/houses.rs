@@ -1155,7 +1155,7 @@ fn square(b: &mut Builder, r: Rect, seed: u32) {
         kit::hidden(b, well + Vec3::new(1.03, 0.0, -1.17), well + Vec3::new(1.17, 2.5, -1.03));
         kit::hidden(b, well + Vec3::new(-1.17, 0.0, 1.03), well + Vec3::new(-1.03, 2.5, 1.17));
         kit::hidden(b, well + Vec3::new(1.03, 0.0, 1.03), well + Vec3::new(1.17, 2.5, 1.17));
-        kit::hip_roof(b, Rect::new(well.x - 1.5, well.z - 1.5, well.x + 1.5, well.z + 1.5), 2.5, 0.8);
+        kit::hip_roof(b, Rect::new(well.x - 1.5, well.z - 1.5, well.x + 1.5, well.z + 1.5), 2.5, 0.8, 0.0);
     }
     // Дерево в углу, скамьи по краям.
     let corner = Vec3::new(if rng.chance(0.5) { r.x0 + 2.6 } else { r.x1 - 2.6 }, 0.0, if rng.chance(0.5) { r.z0 + 2.6 } else { r.z1 - 2.6 });
@@ -1322,16 +1322,20 @@ fn finish(b: &mut Builder, f: &Frame, windows: &[(f32, f32, f32, f32)], fin: &Fi
             }
             2 => {
                 // Жердь из окна, на ней сохнет бельё: рубахи, полотно, покрывало.
-                let a = f.p(u, top - 0.25, 0.25);
-                let c = f.p(u, top - 0.2, -1.5);
+                // Комлем жердь лежит на подоконнике в толще стены, наружу поднимается
+                // (раньше висела в середине проёма, ни на что не опираясь).
+                let (y_in, y_out) = (sill + 0.02, (top - 0.08).max(sill + 0.5));
+                let pole_y = |d: f32| y_in + (y_out - y_in) * (0.25 - d) / 1.75;
+                let a = f.p(u, y_in, 0.25);
+                let c = f.p(u, y_out, -1.5);
                 b.mesh(Mat::Wood).beam(a, c, 0.018, 0.018, Vec3::Y);
                 let mut v = 0.25;
                 while v < 1.35 {
                     let len = rng.range(0.28, 0.45);
                     let drop = rng.range(0.45, 0.85);
                     let cloth = [Mat::Canvas, Mat::Canvas, Mat::Canvas, Mat::Canvas, Mat::Felt, Mat::Cloth][rng.int(6)];
-                    let top0 = f.p(u, top - 0.21, -v);
-                    let top1 = f.p(u, top - 0.21, -v - len);
+                    let top0 = f.p(u, pole_y(-v) + 0.01, -v);
+                    let top1 = f.p(u, pole_y(-v - len) + 0.01, -v - len);
                     let sag = along * rng.range(-0.012, 0.012);
                     let q = [top0, top1, top1 - Vec3::Y * drop + sag, top0 - Vec3::Y * (drop * rng.range(0.85, 1.0)) + sag];
                     let m = b.mesh(cloth);
@@ -1643,6 +1647,8 @@ fn shop_fittings(b: &mut Builder, f: &Frame, u0: f32, u1: f32, kind: Shop, front
             kit::shelf(b, back, 3, rng, Mat::Ceramic);
             kit::jug(b, p + Vec3::new(-0.3, 0.0, 0.0), 0.16, Mat::Bronze);
             b.mesh(Mat::Limestone).lathe(p + Vec3::new(0.3, 0.0, 0.0), &[(0.0, 0.0), (0.16, 0.0), (0.18, 0.15), (0.12, 0.15), (0.08, 0.06), (0.0, 0.06)], 10);
+            // Пучки висят на жерди от стены до стены (без неё бечёвки уходили в пустоту под кровлей).
+            b.mesh(Mat::Wood).beam(Vec3::new(r.x0 - 0.15, H1 - 0.05, r.cz()), Vec3::new(r.x1 + 0.15, H1 - 0.05, r.cz()), 0.025, 0.025, Vec3::Y);
             for k in 0..6 {
                 let t = (k as f32 + 0.5) / 6.0;
                 let q = Vec3::new(r.x0 + r.w() * t, H1 - 0.6, r.cz());
@@ -2161,19 +2167,26 @@ fn vine_hedge(b: &mut Builder, a: Vec3, c: Vec3, h: f32, rng: &mut Rng) {
     m.beam(a + Vec3::Y * h, c + Vec3::Y * h, 0.012, 0.012, Vec3::Y);
     // Кусты лозы вдоль шпалеры — разной силы, где-то лоза выпала.
     let mut t = rng.range(0.3, 0.8);
+    let mut bushes = Vec::new();
     while t < len - 0.2 {
         if !rng.chance(0.1) {
             let p = a + dir * t + side * rng.range(-0.1, 0.1);
             kit::shrub(b, p, h * rng.range(0.95, 1.15));
+            bushes.push(t);
         }
         t += rng.range(2.0, 2.6);
     }
-    // Грозди под листвой.
-    let n = (len / 1.6) as usize;
-    for _ in 0..n {
-        if rng.chance(0.5) {
-            let p = a + dir * rng.range(0.3, len - 0.3) + side * (if rng.chance(0.5) { 0.22 } else { -0.22 }) + Vec3::Y * (h * 0.55);
-            b.mesh(Mat::PetalPurple).lathe(p - Vec3::Y * 0.16, &[(0.0, 0.0), (0.05, 0.05), (0.07, 0.13), (0.0, 0.17)], 6);
+    // Грозди — у кустов, под листвой, на плодоножке от проволоки (раньше висели в воздухе
+    // между кустами).
+    for &bt in &bushes {
+        for _ in 0..2 {
+            if rng.chance(0.5) {
+                let t = (bt + rng.range(-0.45, 0.45)).clamp(0.2, len - 0.2);
+                let wire = a + dir * t + Vec3::Y * h;
+                let p = a + dir * t + side * (if rng.chance(0.5) { 0.12 } else { -0.12 }) + Vec3::Y * (h - rng.range(0.22, 0.35));
+                b.mesh(Mat::HerbGreen).beam(p - Vec3::Y * 0.02, wire, 0.006, 0.006, dir);
+                b.mesh(Mat::PetalPurple).lathe(p - Vec3::Y * 0.16, &[(0.0, 0.0), (0.05, 0.05), (0.07, 0.13), (0.0, 0.17)], 6);
+            }
         }
     }
 }

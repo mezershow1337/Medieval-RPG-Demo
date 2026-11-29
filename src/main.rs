@@ -235,6 +235,8 @@ fn main() {
     match args.first().map(String::as_str) {
         // Карта мира сверху в файл PPM (для подбора точек съёмки): `medieval_rpg map файл.ppm`.
         Some("map") => dump_map(args.get(1).map(String::as_str).unwrap_or("map.ppm")),
+        // Проверка геометрии уровня: висящие детали, щели, земля сквозь настил, мерцание.
+        Some("audit") => level::audit::run(args.get(1).map(String::as_str).unwrap_or("audit")),
         Some("server") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
             let socket = server::bind_socket(port).expect("порт занят");

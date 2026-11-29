@@ -630,40 +630,67 @@ fn wet_capacity(mat: Mat) -> f32 {
 /// разные материалы лежат в одной плоскости: без сдвига глубины они «дерутся» за пиксель,
 /// а с дрожанием кадра TAA это видно как мерцание. Возвращает сдвиг грани по нормали в метрах.
 pub fn depth_rank(mat: Mat) -> f32 {
+    // Дробные ступени — у материалов, которые ложатся друг на друга в одной плоскости
+    // (тюфяк и покрывало, побелка соседних домов, циновка на земляном полу): иначе мерцали.
     let rank = match mat {
-        Mat::Rug | Mat::Banner => 12,
-        Mat::Felt | Mat::Canvas | Mat::Cloth => 11,
-        Mat::Water | Mat::Coals => 10,
-        Mat::Mosaic | Mat::Signinum => 9,
-        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 8,
-        Mat::Ochre => 7,
-        Mat::Paving | Mat::Floor | Mat::Cobble => 7,
-        Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 6,
-        Mat::Wood | Mat::Timber => 5,
-        Mat::Marble => 4,
-        Mat::OpusMixtum | Mat::Brick | Mat::Tile | Mat::Roof => 3,
-        Mat::Limestone | Mat::Stone | Mat::DarkStone => 2,
-        Mat::Rubble => 1,
-        _ => 0,
+        Mat::Rug | Mat::Banner => 12.0,
+        Mat::Cloth => 11.66,
+        Mat::Felt => 11.33,
+        Mat::Canvas => 11.0,
+        Mat::Water | Mat::Coals => 10.0,
+        Mat::Mosaic | Mat::Signinum => 9.0,
+        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 8.0,
+        Mat::Ochre => 7.0,
+        Mat::Paving | Mat::Floor | Mat::Cobble => 7.0,
+        Mat::PlasterRose => 6.75,
+        Mat::PlasterOchre => 6.5,
+        Mat::Limewash => 6.25,
+        Mat::Plaster | Mat::Trim => 6.0,
+        Mat::Timber => 5.5,
+        Mat::Wood => 5.0,
+        Mat::Marble => 4.0,
+        Mat::OpusMixtum | Mat::Brick => 3.0,
+        Mat::Tile | Mat::Roof => 3.5,
+        Mat::Limestone | Mat::Stone | Mat::DarkStone => 2.0,
+        Mat::Rubble | Mat::Thatch => 1.0,
+        // Лепестки соседних цветов ложатся друг на друга.
+        Mat::PetalYellow => 0.8,
+        Mat::PetalPurple => 0.6,
+        Mat::PetalWhite => 0.4,
+        Mat::PetalRed => 0.2,
+        _ => 0.0,
     };
     // Полтора миллиметра на ступень: незаметно глазу, но глубины уже не совпадают.
-    rank as f32 * 0.0015
+    rank * 0.0015
 }
 
 /// Сдвигает вершины меша по их нормалям на `dist` метров.
 pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
     use bevy::mesh::VertexAttributeValues as V;
-    if dist == 0.0 {
+    // Вариант текстуры (второй набор UV) — ещё по доле ступени: у соседних домов общая стена
+    // и угловые камни из одного материала, но разных вариантов кладки, лежат в одной плоскости.
+    let variants: Option<Vec<f32>> = match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+        Some(V::Float32x2(uv)) => Some(uv.iter().map(|v| variant_push(v[0].round() as u8)).collect()),
+        _ => None,
+    };
+    if dist == 0.0 && variants.is_none() {
         return;
     }
     let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned() else { return };
     if let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-        for (p, n) in pos.iter_mut().zip(&normals) {
+        for (k, (p, n)) in pos.iter_mut().zip(&normals).enumerate() {
+            let d = dist + variants.as_ref().map_or(0.0, |v| v[k]);
             for i in 0..3 {
-                p[i] += n[i] * dist;
+                p[i] += n[i] * d;
             }
         }
     }
+}
+
+/// Доля сдвига по нормали за вариант текстуры: 0,04 мм на вариант (до 0,36 мм у девятого —
+/// меньше ступени между материалами, 0,375 мм), а глубина в 32 битах различает это до ~300 м.
+pub fn variant_push(variant: u8) -> f32 {
+    variant as f32 * 0.00004
 }
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).

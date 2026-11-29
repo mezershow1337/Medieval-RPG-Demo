@@ -182,7 +182,11 @@ fn socle(b: &mut Builder, f: WallFrame, s0: f32, s1: f32, y0: f32, d0: f32, d1: 
         return;
     }
     let (a, c) = f.bounds((s0, s1), (y0 - 0.15, y0 + 0.42), (d0 - 0.05, d1 + 0.05));
+    // Как у угловых камней: у соседних домов цоколи общей стены совпадают гранями.
+    let keep = b.variant;
+    b.variant = 0;
     b.mesh(Mat::Limestone).cuboid(a, c);
+    b.variant = keep;
 }
 
 /// Один проём: кладка над и под ним, обрамление, решётка, дверь.
@@ -280,6 +284,10 @@ pub fn wall_z(b: &mut Builder, z0: f32, z1: f32, x: f32, t: f32, h: f32, ops: &[
 
 /// Угловые камни (крупные тёсаные блоки) на углу дома.
 pub fn quoins(b: &mut Builder, x: f32, z: f32, h: f32, t: f32) {
+    // Один вариант текстуры у всех: у соседних домов угловые камни на общем углу ложатся друг
+    // на друга, и при разных вариантах совпадающие грани мерцали.
+    let keep = b.variant;
+    b.variant = 0;
     let m = b.mesh(Mat::Limestone);
     let mut y = 0.0;
     let mut k = 0;
@@ -290,6 +298,7 @@ pub fn quoins(b: &mut Builder, x: f32, z: f32, h: f32, t: f32) {
         y += hh;
         k += 1;
     }
+    b.variant = keep;
 }
 
 /// Двускатная черепичная крыша над прямоугольником (по наружным граням стен) со свесом.
@@ -537,19 +546,30 @@ pub fn lean_gable(b: &mut Builder, mat: Mat, a: Vec3, c: Vec3, rise_at_a: f32, f
 }
 
 /// Пирамидальная черепичная крыша (башни).
-pub fn hip_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32) {
+pub fn hip_roof(b: &mut Builder, walls: Rect, eave: f32, rise: f32, over: f32) {
+    // Свес опускает карниз: скат ложится на наружную кромку стены, а не висит над ней щелью.
+    let r = walls.inset(-over);
+    let half = (walls.w().min(walls.d()) / 2.0).max(0.1);
+    let eave = eave - rise / half * over;
+    let rise = rise + rise / half * over;
     let c = r.center(eave);
     let pts = [Vec3::new(r.x0, eave, r.z0), Vec3::new(r.x1, eave, r.z0), Vec3::new(r.x1, eave, r.z1), Vec3::new(r.x0, eave, r.z1)];
     let apex = c + Vec3::Y * rise;
-    b.roof(Mat::Tile, |m| {
+    let faces = |m: &mut MeshBuilder, lift: f32| {
         for i in 0..4 {
-            let (a, bb) = (pts[i], pts[(i + 1) % 4]);
+            let (a, bb) = (pts[i] - Vec3::Y * lift, pts[(i + 1) % 4] - Vec3::Y * lift);
+            let top = apex - Vec3::Y * lift;
             let out = ((a + bb) / 2.0 - c).normalize() + Vec3::Y * 0.5;
             let w = a.distance(bb);
-            let sl = ((a + bb) / 2.0).distance(apex);
-            m.quad_uv([a, bb, apex, apex], [Vec2::new(0.0, sl), Vec2::new(w, sl), Vec2::new(w / 2.0, 0.0), Vec2::new(w / 2.0, 0.0)], out);
+            let sl = ((a + bb) / 2.0).distance(top);
+            m.quad_uv([a, bb, top, top], [Vec2::new(0.0, sl), Vec2::new(w, sl), Vec2::new(w / 2.0, 0.0), Vec2::new(w / 2.0, 0.0)], out);
         }
-    });
+    };
+    b.roof(Mat::Tile, |m| faces(m, 0.0));
+    // Снизу — дощатый настил (иначе из-под свеса крыша видна насквозь).
+    let mut under = MeshBuilder::default();
+    faces(&mut under, ROOF_T);
+    b.mesh(Mat::Wood).append(under.flipped());
 }
 
 /// Лестница вдоль X или Z из ступеней 0.4 × 0.6 м, от `start` в сторону `dir`, до высоты `h`.
@@ -568,14 +588,19 @@ pub fn stairs(b: &mut Builder, start: Vec3, dir: Vec3, width: f32, h: f32, mat: 
 
 // ---------------- утварь ----------------
 
-/// Амфора: тело вращения с ручками. `tilt` — наклон (лежит в штабеле ≈ π/2).
-pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
-    // Профили по типам: 0 — LR2 (шаровидная, рифлёная), 1 — херсонесская узкогорлая, 2 — LR1 (цилиндрическая).
-    let prof: &[(f32, f32)] = match kind % 3 {
+/// Профили амфор по типам: 0 — LR2 (шаровидная, рифлёная), 1 — херсонесская узкогорлая,
+/// 2 — LR1 (цилиндрическая).
+fn amphora_profile(kind: u32) -> &'static [(f32, f32)] {
+    match kind % 3 {
         0 => &[(0.0, 0.0), (0.04, 0.01), (0.1, 0.06), (0.17, 0.16), (0.2, 0.3), (0.19, 0.42), (0.13, 0.52), (0.06, 0.57), (0.05, 0.66), (0.06, 0.68), (0.0, 0.69)],
         1 => &[(0.0, 0.0), (0.025, 0.0), (0.06, 0.08), (0.12, 0.22), (0.15, 0.38), (0.14, 0.5), (0.09, 0.6), (0.045, 0.66), (0.035, 0.8), (0.05, 0.82), (0.0, 0.83)],
         _ => &[(0.0, 0.0), (0.05, 0.0), (0.1, 0.05), (0.14, 0.15), (0.15, 0.4), (0.13, 0.55), (0.07, 0.62), (0.05, 0.7), (0.06, 0.72), (0.0, 0.73)],
-    };
+    }
+}
+
+/// Амфора: тело вращения с ручками. `tilt` — наклон (лежит в штабеле ≈ π/2).
+pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
+    let prof = amphora_profile(kind);
     let scaled: Vec<(f32, f32)> = prof.iter().map(|&(r, y)| (r * scale, y * scale)).collect();
     let m = b.mesh(Mat::Ceramic);
     m.lathe(p, &scaled, 16);
@@ -589,18 +614,34 @@ pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
     }
 }
 
-/// Лежащая амфора (в штабеле): упрощённое тело вдоль X или Z.
-pub fn amphora_lying(b: &mut Builder, p: Vec3, along_x: bool, scale: f32) {
-    let m = b.mesh(Mat::Ceramic);
-    let len = 0.7 * scale;
-    let dir = if along_x { Vec3::X } else { Vec3::Z };
-    let r = 0.17 * scale;
-    let segs: Vec<Vec3> = (0..=6).map(|k| p + dir * (k as f32 / 6.0 - 0.5) * len).collect();
-    for (k, w) in segs.windows(2).enumerate() {
-        let t = (k as f32 + 0.5) / 6.0;
-        let rr = r * (1.0 - (2.0 * t - 0.8).powi(2) * 0.55).max(0.25);
-        m.beam(w[0], w[1], rr, rr, Vec3::Y);
+/// Радиус тулова амфоры `kind` масштаба `scale` на высоте `y` над её дном.
+pub fn amphora_radius(kind: u32, scale: f32, y: f32) -> f32 {
+    let prof = amphora_profile(kind);
+    let y = y / scale;
+    for w in prof.windows(2) {
+        if y >= w[0].1 && y <= w[1].1 && w[1].1 > w[0].1 {
+            let t = (y - w[0].1) / (w[1].1 - w[0].1);
+            return (w[0].0 + (w[1].0 - w[0].0) * t) * scale;
+        }
     }
+    0.0
+}
+
+/// Лежащая амфора (в штабеле): тело вращения на боку вдоль X или Z, горлом в +X/+Z.
+/// `p` — середина тела, нижний бок — на 0,17·scale ниже.
+pub fn amphora_lying(b: &mut Builder, p: Vec3, along_x: bool, scale: f32) {
+    let len = 0.7 * scale;
+    let r = 0.17 * scale;
+    // Узкогорлая херсонесская: пяточка, тулово, плечо, горло с венчиком.
+    let prof: Vec<(f32, f32)> = [(0.0, 0.0), (0.06, 0.02), (0.6, 0.18), (0.95, 0.38), (1.0, 0.55), (0.82, 0.74), (0.34, 0.86), (0.26, 0.97), (0.32, 1.0), (0.0, 1.0)]
+        .iter()
+        .map(|&(k, t)| (k * r, t * len))
+        .collect();
+    let mut body = MeshBuilder::default();
+    let base = p - Vec3::Y * (len / 2.0);
+    body.lathe(base, &prof, 12);
+    let rot = if along_x { Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2) } else { Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) };
+    b.mesh(Mat::Ceramic).append(body.rotated(p, rot));
 }
 
 /// Пифос — большой зерновой или винный сосуд. `buried` — врыт в землю на столько метров.
@@ -929,6 +970,12 @@ pub fn loom(b: &mut Builder, p: Vec3, along_x: bool) {
         let q = lo - side * 0.6 + side * (k as f32 * 0.17) - Vec3::Y * 0.2;
         w.lathe(q, &[(0.0, 0.0), (0.05, 0.02), (0.04, 0.1), (0.0, 0.12)], 6);
     }
+    // Пучки нитей основы, к которым привязаны грузила (сантиметр-два внутрь полотна и грузила).
+    let threads = b.mesh(Mat::Canvas);
+    for k in 0..8 {
+        let q = lo - side * 0.6 + side * (k as f32 * 0.17);
+        threads.beam(q + Vec3::Y * 0.02, q - Vec3::Y * 0.095, 0.006, 0.006, side);
+    }
     b.invisible.push(Aabb::new(p - side * 0.85 - Vec3::new(side.z, 0.0, side.x) * 0.1, p + side * 0.85 + Vec3::new(side.z, 1.9, side.x) * 0.4));
 }
 
@@ -1106,10 +1153,23 @@ pub fn vine_row(b: &mut Builder, a: Vec3, c: Vec3, h: f32) {
         m.beam(p, p + Vec3::Y * h, 0.03, 0.03, Vec3::X);
     }
     m.beam(a + Vec3::Y * h, c + Vec3::Y * h, 0.01, 0.01, Vec3::Y);
+    // Узловатые штамбы у столбов поднимаются к проволоке, листва — шапками на ней
+    // (раньше шапки висели под проволокой в воздухе).
+    let side = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero();
+    for k in 0..n {
+        let p = a + dir * (k as f32 + 0.25);
+        let pts: Vec<Vec3> = (0..=5)
+            .map(|i| {
+                let t = i as f32 / 5.0;
+                p + side * ((t * 7.0 + k as f32).sin() * 0.05) + dir * ((t * 5.0).cos() * 0.04) + Vec3::Y * (t * (h - 0.05) - 0.03)
+            })
+            .collect();
+        b.mesh(Mat::Timber).beam_path(&pts, 0.028, 0.028, dir.normalize_or_zero());
+    }
     let leaves = b.mesh(Mat::Leaves);
     for k in 0..n {
-        let p = a + dir * (k as f32 + 0.5) + Vec3::Y * (h * 0.7);
-        leaves.lathe(p, &[(0.0, -0.35), (0.45, -0.1), (0.4, 0.25), (0.0, 0.35)], 6);
+        let p = a + dir * (k as f32 + 0.5) + Vec3::Y * (h - 0.15);
+        leaves.lathe(p, &[(0.0, -0.45), (0.45, -0.15), (0.42, 0.18), (0.0, 0.3)], 6);
     }
 }
 

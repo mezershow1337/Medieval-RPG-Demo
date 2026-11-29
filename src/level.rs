@@ -10,6 +10,7 @@
 // Построение геометрии естественно принимает много чисел (границы, высоты, толщины).
 #![allow(clippy::too_many_arguments)]
 
+pub mod audit;
 mod castle;
 mod city;
 mod geom;

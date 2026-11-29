@@ -67,6 +67,11 @@ impl MeshBuilder {
         self.idx.chunks_exact(3).map(|t| [0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize])))
     }
 
+    /// Треугольники с вариантом текстуры (для проверки уровня: совпадающие грани разных вариантов мерцают).
+    pub fn triangles_with_variant(&self) -> impl Iterator<Item = ([Vec3; 3], u8)> + '_ {
+        self.idx.chunks_exact(3).map(|t| ([0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize])), self.variant_at(t[0])))
+    }
+
     /// Четырёхугольник. Порядок вершин переворачивается так, чтобы лицевая сторона смотрела по `facing`.
     pub fn quad_uv(&mut self, v: [Vec3; 4], uv: [Vec2; 4], facing: Vec3) {
         let mut n = (v[1] - v[0]).cross(v[2] - v[0]);
@@ -371,6 +376,17 @@ impl MeshBuilder {
     pub fn shifted(mut self, d: Vec3) -> MeshBuilder {
         for p in &mut self.pos {
             *p = (Vec3::from(*p) + d).into();
+        }
+        self
+    }
+
+    /// Повёрнутая вокруг точки `pivot` копия (нормали тоже поворачиваются).
+    pub fn rotated(mut self, pivot: Vec3, rot: Quat) -> MeshBuilder {
+        for p in &mut self.pos {
+            *p = (pivot + rot * (Vec3::from(*p) - pivot)).into();
+        }
+        for n in &mut self.nrm {
+            *n = (rot * Vec3::from(*n)).into();
         }
         self
     }

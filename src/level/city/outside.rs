@@ -234,12 +234,15 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
         for i in 0..=n {
             let t = i as f32 / n as f32;
             for sgn in [-1.0f32, 1.0] {
+                // Середина лежит на жгуте конька (его верх — `top + 0.16`), концы вдавлены
+                // в камыш на скате (раньше жерди висели на 4–20 см над кровлей).
+                let (y0, y1) = (top + 0.14, top - slope.y * 0.75 - 0.02);
                 let (a, c) = if ridge_x {
                     let x = ro.x0 + 0.15 + (len - 0.3) * t;
-                    (Vec3::new(x, top + 0.2, r.cz()), Vec3::new(x, top + 0.2 - slope.y * 0.75, r.cz() + sgn * slope.x * 0.75))
+                    (Vec3::new(x, y0, r.cz()), Vec3::new(x, y1, r.cz() + sgn * slope.x * 0.75))
                 } else {
                     let z = ro.z0 + 0.15 + (len - 0.3) * t;
-                    (Vec3::new(r.cx(), top + 0.2, z), Vec3::new(r.cx() + sgn * slope.x * 0.75, top + 0.2 - slope.y * 0.75, z))
+                    (Vec3::new(r.cx(), y0, z), Vec3::new(r.cx() + sgn * slope.x * 0.75, y1, z))
                 };
                 m.beam(a, c, 0.025, 0.025, Vec3::Y);
             }
@@ -441,7 +444,7 @@ fn kleros(b: &mut Builder) {
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x0 + 0.4, 0.8, 8.0, &[], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x1 - 0.4, 0.8, 8.0, &[Op::Window { s: 3.6, w: 0.5, sill: 5.0, top: 5.9 }], Mat::Limestone);
         kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, 8.0, 0.8);
-        kit::hip_roof(t, tw.inset(-0.3), 8.0, 1.6);
+        kit::hip_roof(t, tw, 8.0, 1.6, 0.3);
         for k in 0..3 {
             kit::pithos(t, Vec3::new(2.0 + k as f32 * 1.4, 0.0, 2.3), 1.4, 0.3);
         }
@@ -954,7 +957,7 @@ fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
     match herb {
         "salvia" => {
             mound(b, p, 0.35 * s, 0.45 * s, Mat::HerbSilver);
-            stems(b, p + Vec3::Y * 0.3 * s, 5, 0.4 * s, 0.15, Mat::PetalPurple, 0.04, rng);
+            stems(b, p, 5, 0.4 * s + 0.3 * s, 0.15, Mat::PetalPurple, 0.04, rng);
         }
         "thymus" => {
             mound(b, p, 0.28 * s, 0.12 * s, Mat::HerbGreen);
@@ -1001,11 +1004,11 @@ fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
         "papaver" => stems(b, p, 3, 0.5 * s, 0.08, Mat::PetalRed, 0.06, rng),
         "mentha" => {
             mound(b, p, 0.3 * s, 0.35 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.2, 4, 0.25 * s, 0.15, Mat::PetalPurple, 0.03, rng);
+            stems(b, p, 4, 0.25 * s + 0.2, 0.15, Mat::PetalPurple, 0.03, rng);
         }
         "rubia" => {
             mound(b, p, 0.5 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.15, 5, 0.15 * s, 0.35, Mat::PetalYellow, 0.02, rng);
+            stems(b, p, 5, 0.15 * s + 0.15, 0.35, Mat::PetalYellow, 0.02, rng);
         }
         "isatis" => {
             rosette(b, p, 0.2 * s, rng);
@@ -1020,7 +1023,7 @@ fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
         }
         "symphytum" => {
             mound(b, p, 0.45 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.3, 4, 0.4 * s, 0.2, Mat::PetalPurple, 0.04, rng);
+            stems(b, p, 4, 0.4 * s + 0.3, 0.2, Mat::PetalPurple, 0.04, rng);
         }
         "inula" => {
             mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbGreen);
