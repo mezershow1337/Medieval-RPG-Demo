@@ -1153,23 +1153,14 @@ pub fn vine_row(b: &mut Builder, a: Vec3, c: Vec3, h: f32) {
         m.beam(p, p + Vec3::Y * h, 0.03, 0.03, Vec3::X);
     }
     m.beam(a + Vec3::Y * h, c + Vec3::Y * h, 0.01, 0.01, Vec3::Y);
-    // Узловатые штамбы у столбов поднимаются к проволоке, листва — шапками на ней
-    // (раньше шапки висели под проволокой в воздухе).
-    let side = Vec3::new(-dir.z, 0.0, dir.x).normalize_or_zero();
-    for k in 0..n {
-        let p = a + dir * (k as f32 + 0.25);
-        let pts: Vec<Vec3> = (0..=5)
-            .map(|i| {
-                let t = i as f32 / 5.0;
-                p + side * ((t * 7.0 + k as f32).sin() * 0.05) + dir * ((t * 5.0).cos() * 0.04) + Vec3::Y * (t * (h - 0.05) - 0.03)
-            })
-            .collect();
-        b.mesh(Mat::Timber).beam_path(&pts, 0.028, 0.028, dir.normalize_or_zero());
-    }
-    let leaves = b.mesh(Mat::Leaves);
-    for k in 0..n {
-        let p = a + dir * (k as f32 + 0.5) + Vec3::Y * (h - 0.15);
-        leaves.lathe(p, &[(0.0, -0.45), (0.45, -0.15), (0.42, 0.18), (0.0, 0.3)], 6);
+    // Лоза — кусты-модели с листвой (как на шпалерах усадьбы), по одному между столбами:
+    // раньше здесь были гладкие зелёные «шапки», висевшие под проволокой.
+    // Шаг — как у шпалер усадьбы (2–2,6 м): кусты смыкаются кронами, а растений не слишком много.
+    let along = (c - a).normalize_or_zero();
+    let mut t = 0.7;
+    while t < len - 0.3 {
+        shrub(b, a + along * t, h * 1.15);
+        t += 2.3;
     }
 }
 

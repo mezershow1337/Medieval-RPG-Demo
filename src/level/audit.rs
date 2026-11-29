@@ -280,6 +280,15 @@ fn touch(a: &Part, b: &Part) -> bool {
                 if ys.iter().any(|u| seg_tri(p, q, u)) {
                     return true;
                 }
+                // Касание серединой ребра (полоз под люлькой, брус на брусе крест-накрест):
+                // вершины по обе стороны от чужой грани, а ребро лежит на ней.
+                let n = ((p.distance(q) / 0.05).ceil() as usize).clamp(2, 16);
+                for k in 1..n {
+                    let m = p.lerp(q, k as f32 / n as f32);
+                    if inside(&m) && ys.iter().any(|u| point_tri(m, u) < TOUCH) {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -322,7 +331,7 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
         }
         parts.push(Part { mat: b.mat, variant: b.variant, tris: cuboid_tris(b.aabb.min, b.aabb.max), min: b.aabb.min, max: b.aabb.max });
     }
-    eprintln!("аудит: {} деталей декора, {} коробок, {} треугольников земли", decor_parts, parts.len() - decor_parts, ground_tris.len());
+    eprintln!("аудит: {} деталей декора, {} коробок, {} треугольников земли, {} растений", decor_parts, parts.len() - decor_parts, ground_tris.len(), layout.plants.len());
     let ground = Ground::new(ground_tris.iter().copied());
     // Отладка: `MRPG_AUDIT_AT="x,y,z"` — что лежит рядом с точкой.
     if let Ok(v) = std::env::var("MRPG_AUDIT_AT") {
@@ -585,6 +594,13 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
                 continue;
             }
             let nrm = nrm.normalize();
+            // Днища, стоящие на земле, снизу не видны никому.
+            if nrm.y < -0.99 {
+                let c = (t[0] + t[1] + t[2]) / 3.0;
+                if c.y <= ground.y(c.x, c.z).unwrap_or_else(|| super::ground_y(c.x, c.z)) + 0.02 {
+                    continue;
+                }
+            }
             let d = nrm.dot(t[0]);
             let q = |x: f32| (x * 50.0).round() as i32;
             planes.entry((rank(p), q(nrm.x), q(nrm.y), q(nrm.z), (d / 0.004).round() as i32)).or_default().push((i, k));
@@ -621,7 +637,8 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
                     let (a, b) = (&parts[i].tris[k], &parts[j].tris[l]);
                     let n1 = (a[1] - a[0]).cross(a[2] - a[0]).normalize();
                     let n2 = (b[1] - b[0]).cross(b[2] - b[0]).normalize();
-                    if n1.dot(n2) < 0.999 || (n1.dot(a[0]) - n1.dot(b[0])).abs() > 0.002 {
+                    // Глубины в 32 битах различают полмиллиметра на любом расстоянии в пределах карты.
+                    if n1.dot(n2) < 0.999 || (n1.dot(a[0]) - n1.dot(b[0])).abs() > 0.0005 {
                         continue;
                     }
                     let ov = coplanar_overlap(a, b, n1);
@@ -1126,7 +1143,7 @@ mod tests {
     /// `medieval_rpg audit <папка>`. Пороги — чуть выше нынешних; исправили — опустите.
     #[test]
     fn whole_map_passes_audit() {
-        const LIMITS: [(&str, usize); 5] = [("висит", 50), ("почти касается", 70), ("щель", 12), ("земля сквозь", 40), ("мерцание", 5)];
+        const LIMITS: [(&str, usize); 5] = [("висит", 42), ("почти касается", 36), ("щель", 12), ("земля сквозь", 16), ("мерцание", 2)];
         let issues = std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {

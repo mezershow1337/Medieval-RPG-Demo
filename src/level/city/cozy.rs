@@ -256,7 +256,8 @@ pub fn cushions(b: &mut Builder, f: Rect, y: f32, rng: &mut Rng) {
 /// `p` — середина на стене, `out` — от стены в комнату.
 pub fn wall_hanging(b: &mut Builder, p: Vec3, out: Vec3, w: f32, h: f32, rng: &mut Rng) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
-    let p = p - out * 0.035;
+    // `p` — грань стены: ткань лежит на ней (раньше уходила в кладку на 3,5 см и пропадала).
+    let p = p + out * 0.002;
     let ground = [Mat::Canvas, Mat::Canvas, Mat::PetalWhite, Mat::Rug][rng.int(4)];
     let ink = if ground == Mat::Rug { Mat::PetalYellow } else { [Mat::Rug, Mat::Cloth, Mat::PetalPurple][rng.int(3)] };
     let lo = p - side * (w / 2.0) - Vec3::Y * (h / 2.0);
@@ -265,16 +266,16 @@ pub fn wall_hanging(b: &mut Builder, p: Vec3, out: Vec3, w: f32, h: f32, rng: &m
     let front = out * 0.016;
     // Кайма сверху и снизу.
     for y in [-h / 2.0 + 0.06, h / 2.0 - 0.1] {
-        b.mesh(ink).cuboid(p - side * (w / 2.0 - 0.04) + Vec3::Y * y, p + side * (w / 2.0 - 0.04) + Vec3::Y * (y + 0.05) + front);
+        b.mesh(ink).cuboid(p - side * (w / 2.0 - 0.04) + Vec3::Y * y + out * 0.001, p + side * (w / 2.0 - 0.04) + Vec3::Y * (y + 0.05) + front);
     }
     // Клавы — вертикальные полосы.
     for s in [-0.28f32, 0.28] {
         let c = p + side * (s * w);
-        b.mesh(ink).cuboid(c - side * 0.025 - Vec3::Y * (h / 2.0 - 0.14), c + side * 0.025 + Vec3::Y * (h / 2.0 - 0.16) + front);
+        b.mesh(ink).cuboid(c - side * 0.025 - Vec3::Y * (h / 2.0 - 0.14) + out * 0.001, c + side * 0.025 + Vec3::Y * (h / 2.0 - 0.16) + front);
     }
     // Табула посередине (с внутренним квадратом).
     let t = 0.11f32.min(w * 0.12);
-    b.mesh(ink).cuboid(p - side * t - Vec3::Y * t, p + side * t + Vec3::Y * t + front);
+    b.mesh(ink).cuboid(p - side * t - Vec3::Y * t + out * 0.001, p + side * t + Vec3::Y * t + front);
     let i = t * 0.5;
     b.mesh(ground).cuboid(p - side * i - Vec3::Y * i + front, p + side * i + Vec3::Y * i + out * 0.02);
     // Бахрома снизу и палка сверху.
@@ -386,7 +387,7 @@ pub fn shelf_unit(b: &mut Builder, room: &mut Room, sides: &[Side], len: f32, up
 /// Колышки с кухонной утварью на стене: сковорода, черпак, сито, котелок.
 pub fn utensil_rail(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
-    let p = p - out * 0.03;
+    let p = p - out * 0.01;
     b.mesh(Mat::Wood).cuboid(p - side * 0.6 - Vec3::Y * 0.03, p + side * 0.6 + out * 0.04 + Vec3::Y * 0.03);
     for k in 0..4 {
         let q = p + side * (-0.45 + k as f32 * 0.3) + out * 0.04;
@@ -504,7 +505,7 @@ pub fn skein_pole(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
 /// Икона на стене: доска с золотым фоном и ликом (у зажиточных; в VI в. домашние иконы ещё редки).
 pub fn wall_icon(b: &mut Builder, p: Vec3, out: Vec3) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
-    let p = p - out * 0.03;
+    let p = p + out * 0.002;
     b.mesh(Mat::Wood).cuboid(p - side * 0.17 - Vec3::Y * 0.22, p + side * 0.17 + Vec3::Y * 0.22 + out * 0.03);
     b.mesh(Mat::Gold).cuboid(p - side * 0.14 - Vec3::Y * 0.19 + out * 0.03, p + side * 0.14 + Vec3::Y * 0.19 + out * 0.034);
     // Фигура святого: одеяние и лик.
@@ -512,7 +513,7 @@ pub fn wall_icon(b: &mut Builder, p: Vec3, out: Vec3) {
     b.mesh(Mat::Bread).cuboid(p - side * 0.035 + Vec3::Y * 0.06 + out * 0.034, p + side * 0.035 + Vec3::Y * 0.13 + out * 0.037);
     // Лампадка на цепочке перед иконой.
     let lamp = p + out * 0.18 - Vec3::Y * 0.32;
-    b.mesh(Mat::Bronze).beam(p + out * 0.04 + Vec3::Y * 0.25, lamp + Vec3::Y * 0.1, 0.003, 0.003, side);
+    b.mesh(Mat::Bronze).beam(p + out * 0.025 + Vec3::Y * 0.21, lamp + Vec3::Y * 0.08, 0.003, 0.003, side);
     b.mesh(Mat::Glass).lathe(lamp, &[(0.0, 0.0), (0.02, 0.01), (0.04, 0.06), (0.045, 0.09), (0.04, 0.09)], 8);
 }
 
@@ -607,7 +608,7 @@ pub fn hen_coop(b: &mut Builder, f: Rect) {
 /// Доска с инструментом на стене мастерской (по ремеслу — разные силуэты).
 pub fn tool_board(b: &mut Builder, p: Vec3, out: Vec3, tools: Mat, rng: &mut Rng) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
-    let p = p - out * 0.03;
+    let p = p - out * 0.005;
     b.mesh(Mat::Wood).cuboid(p - side * 0.55 - Vec3::Y * 0.35, p + side * 0.55 + Vec3::Y * 0.35 + out * 0.025);
     for k in 0..6 {
         let q = p + side * (-0.45 + k as f32 * 0.18) + out * 0.03 + Vec3::Y * 0.2;

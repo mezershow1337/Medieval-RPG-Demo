@@ -1060,8 +1060,14 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                     }
                 }
                 Trade::Netmaker => {
-                    if let Some((f, s)) = room.take(1.8, 0.2, &all, rng) {
-                        let a = f.center(0.3) - axis(s) * 0.8;
+                    // Сеть на жерди у стены (раньше висела сама по себе в 15 см от стены).
+                    if let Some((f, s)) = room.take(1.8, 0.2, &all, rng)
+                        && let Some(w) = room.wall_at(f.center(0.3) - inward(s) * 0.1, s)
+                    {
+                        let a = w + inward(s) * 0.08 - axis(s) * 0.8;
+                        let (ra, rc) = (a + Vec3::Y * 1.9 - axis(s) * 0.1, a + axis(s) * 1.7 + Vec3::Y * 1.9);
+                        b.mesh(Mat::Wood).beam(ra, rc, 0.02, 0.02, Vec3::Y);
+                        rod_to_wall(b, ra, rc, w, inward(s));
                         let m = b.mesh(Mat::Canvas);
                         for k in 0..6 {
                             m.beam(a + axis(s) * (k as f32 * 0.32), a + axis(s) * (k as f32 * 0.32) + Vec3::Y * 1.6, 0.004, 0.004, inward(s));

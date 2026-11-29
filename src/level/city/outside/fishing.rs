@@ -41,8 +41,9 @@ pub fn fishing_hut(b: &mut Builder) {
     // Лодка у мостков, вторая вытащена на берег к северу.
     skiff(b, Vec3::new(JETTY_END + 6.0, WATER_Y + 0.05, JETTY_Z + JETTY_W / 2.0 + 1.25), 0.06, 0.0);
     let beach = Vec2::new(-493.5, 257.0);
-    let by = ground_y(beach.x, beach.y).max(WATER_Y + 0.25);
-    skiff(b, Vec3::new(beach.x, by + 0.42, beach.y), -0.65, 0.12);
+    // Днище — на песке (или на воде у самой кромки); раньше лодка висела на 0,8 м над отмелью.
+    let by = ground_y(beach.x, beach.y).max(WATER_Y + 0.02);
+    skiff(b, Vec3::new(beach.x, by + 0.03, beach.y), -0.65, 0.12);
     oars_on_ground(b, g(-489.0, 258.8), Vec3::new(0.8, 0.0, -0.6).normalize());
     // Вешала с сетями к югу, рама с рыбой к северу.
     net_rack(b, g(-485.5, 273.0), g(-479.5, 273.0), &mut rng);
