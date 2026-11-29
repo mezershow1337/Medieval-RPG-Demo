@@ -27,16 +27,8 @@ fn g(x: f32, z: f32) -> Vec3 {
 }
 
 pub fn outside(b: &mut Builder) {
+    // Дороги и тропы рисует сама земля по карте дорог (`level::roads`), здесь их не строим.
     let roads = roads();
-    // Горные тропы — узкие, натоптанные; остальные дороги — грунтовки.
-    let trails: Vec<Vec<Vec2>> = highlands::trails().iter().cloned().chain(highlands::trail_links()).collect();
-    for r in &roads {
-        if trails.contains(r) {
-            highlands::trail(b, r);
-        } else {
-            road(b, r);
-        }
-    }
     milestone(b);
     necropolis(b, &roads);
     kleros(b);
@@ -112,26 +104,21 @@ fn road_distance(roads: &[Vec<Vec2>], p: Vec2) -> f32 {
     roads.iter().flat_map(|r| r.windows(2).map(move |w| seg_distance(p, w[0], w[1]))).fold(f32::MAX, f32::min)
 }
 
-/// Грунтовая дорога, лежащая по рельефу (без коллизии — по ней идут по земле).
-fn road(b: &mut Builder, pts: &[Vec2]) {
-    let lift = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.1, p.y);
-    for w in pts.windows(2) {
-        let (a, c) = (w[0], w[1]);
-        let len = a.distance(c);
-        let n = (len / 4.0).ceil() as usize;
-        let dir = (c - a) / len;
-        let side = Vec2::new(-dir.y, dir.x) * (ROAD_W / 2.0);
-        for k in 0..n {
-            let p0 = a + (c - a) * (k as f32 / n as f32);
-            let p1 = a + (c - a) * ((k + 1) as f32 / n as f32);
-            b.at(p0.x, p0.y);
-            b.mesh(Mat::Earth).quad([lift(p0 - side), lift(p1 - side), lift(p1 + side), lift(p0 + side)], Vec3::Y);
-        }
-    }
-    for p in &pts[1..pts.len() - 1] {
-        b.at(p.x, p.y);
-        b.mesh(Mat::Earth).disc(lift(*p) - Vec3::Y * 0.01, ROAD_W / 2.0, 12, true);
-    }
+/// Все дороги и тропы для карты дорог (`level::roads`): тележные грунтовки, горные тропы
+/// и тропинки рудника.
+pub fn road_specs() -> Vec<crate::level::roads::RoadSpec> {
+    use crate::level::roads::{RoadKind, RoadSpec};
+    let trails: Vec<Vec<Vec2>> = highlands::trails().iter().cloned().chain(highlands::trail_links()).collect();
+    let mut out: Vec<RoadSpec> = roads()
+        .into_iter()
+        .map(|pts| {
+            let trail = trails.contains(&pts);
+            RoadSpec { pts, half: if trail { highlands::TRAIL_W / 2.0 } else { ROAD_W / 2.0 }, kind: if trail { RoadKind::Trail } else { RoadKind::Cart } }
+        })
+        .collect();
+    out.extend(mines::footpaths().into_iter().map(|(pts, w)| RoadSpec { pts, half: w / 2.0, kind: RoadKind::Footpath }));
+    out.extend(fishing::paths().into_iter().map(|(pts, w)| RoadSpec { pts, half: w / 2.0, kind: RoadKind::Trail }));
+    out
 }
 
 /// Мильный столб у главных ворот (римский обычай: «от Херсона — миля первая»).

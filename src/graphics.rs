@@ -433,6 +433,10 @@ impl Plugin for GraphicsPlugin {
             warn!("Фотоматериалы не загружены — остаются процедурные поверхности");
         }
         let _ = SURFACE_TEXTURES.set(tex);
+        // Дороги рисует земля по карте дорог (запекается за доли секунды).
+        let roads = crate::level::roads::road_images();
+        let (atlas, index) = (images.add(roads.atlas), images.add(roads.index));
+        let _ = ROAD_TEXTURES.set((atlas, index, roads.params));
     }
 }
 
@@ -477,6 +481,17 @@ pub struct SurfaceExt {
     /// Нормаль (RG) и шероховатость (B).
     #[texture(103, dimension = "2d_array")]
     pub nrm: Option<Handle<Image>>,
+    /// Карта дорог (см. `level::roads`): атлас плиток и где какая плитка лежит.
+    #[texture(104)]
+    #[sampler(105)]
+    pub road_atlas: Option<Handle<Image>>,
+    #[texture(106, sample_type = "u_int")]
+    pub road_index: Option<Handle<Image>>,
+    /// Параметры карты дорог (`level::roads::RoadImages::params`).
+    #[uniform(100)]
+    pub road_a: Vec4,
+    #[uniform(100)]
+    pub road_b: Vec4,
 }
 
 impl MaterialExtension for SurfaceExt {
@@ -580,6 +595,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
     };
     let photo = photo_layers(mat);
     let tex = surface_textures();
+    let roads = ROAD_TEXTURES.get();
     // Слой, файла которого не нашлось, выключает фото только у своих материалов. Рельеф
     // вдобавок берёт почву и гальку по номерам прямо в шейдере.
     let extra_ok = mat != Mat::Terrain || (photo_layer_ok(crate::surface_layers::L_SOIL) && photo_layer_ok(crate::surface_layers::L_GRAVEL));
@@ -606,6 +622,10 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
             variant_inv: Vec4::new(inv(vt[0]), inv(vt[1]), inv(vs[0]), inv(vs[1])),
             albedo: tex.map(|t| t.0.clone()),
             nrm: tex.map(|t| t.1.clone()),
+            road_atlas: roads.map(|r| r.0.clone()),
+            road_index: roads.map(|r| r.1.clone()),
+            road_a: roads.map_or(Vec4::new(1.0e6, 1.0e6, 1.0, 1.0), |r| r.2[0]),
+            road_b: roads.map_or(Vec4::ONE, |r| r.2[1]),
         },
     }
 }
@@ -738,6 +758,8 @@ pub fn variant_layers(base: u32) -> [u32; 2] {
 }
 
 static SURFACE_TEXTURES: std::sync::OnceLock<Option<(Handle<Image>, Handle<Image>)>> = std::sync::OnceLock::new();
+/// Карта дорог для шейдера земли: атлас, карта плиток, параметры (см. `level::roads`).
+static ROAD_TEXTURES: std::sync::OnceLock<(Handle<Image>, Handle<Image>, [Vec4; 2])> = std::sync::OnceLock::new();
 /// Каких слоёв не нашлось (или они битые): их место в массиве пустое.
 static MISSING_LAYERS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
@@ -1154,6 +1176,9 @@ mod tests {
     fn terrain_layers_match_shader() {
         assert_eq!(L_SOIL, 8);
         assert_eq!(L_GRAVEL, 18);
+        // Дороги в шейдере земли — слой утоптанной земли.
+        assert_eq!(crate::surface_layers::L_EARTH, 6);
+        assert_eq!(crate::level::roads::TILE + 2, crate::level::roads::SLOT);
     }
 
     /// Слой без файла (или другого размера) не должен выключать фото у остальных.

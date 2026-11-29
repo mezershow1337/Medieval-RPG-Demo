@@ -18,6 +18,9 @@ mod spawns;
 pub mod mountains;
 pub use terrain::WORLD_HALF;
 mod terrain;
+pub mod roads;
+#[cfg(test)]
+mod zfight;
 
 pub use places::*;
 /// Полуширина главной улицы Херсона.

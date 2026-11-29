@@ -40,6 +40,10 @@ struct Surface {
     variants: vec4<f32>,
     // 1/м для каждого из четырёх вариантов.
     variant_inv: vec4<f32>,
+    // Карта дорог (level/roads.rs): x, z центра текселя (0, 0), шаг (м), плиток по x;
+    road_a: vec4<f32>,
+    // плиток по z, плиток в ряду атласа, ширина и высота атласа в пикселях.
+    road_b: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
@@ -50,6 +54,36 @@ var photo_albedo: texture_2d_array<f32>;
 var photo_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(103)
 var photo_nrm: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104)
+var road_atlas: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105)
+var road_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106)
+var road_index: texture_2d<u32>;
+
+// ---------- карта дорог ----------
+// Дороги нарисованы самой землёй (а не лентами поверх): карта запечена в level/roads.rs
+// плитками по 64 текселя (`TILE`), в атласе у каждой плитки рамка в тексель (`SLOT` = 66).
+const ROAD_TILE: f32 = 64.0;
+const ROAD_SLOT: f32 = 66.0;
+const ROAD_RANGE: f32 = 4.0;
+
+// Карта дорог в точке: x — до края дороги (м, на дороге меньше нуля), y — от оси (доля
+// полуширины), z — вид (1 — тележная, 0,6 — тропа, 0,3 — тропинка), w — подсыпка щебнем.
+fn road_at(p: vec2<f32>) -> vec4<f32> {
+    let g = (p - surface.road_a.xy) / surface.road_a.z;
+    let tile = floor(g / ROAD_TILE);
+    let tiles = vec2<f32>(surface.road_a.w, surface.road_b.x);
+    var slot = 0u;
+    if all(tile >= vec2<f32>(0.0)) && all(tile < tiles) {
+        slot = textureLoad(road_index, vec2<i32>(tile), 0).r;
+    }
+    let cols = max(u32(surface.road_b.y + 0.5), 1u);
+    let origin = vec2<f32>(f32(slot % cols), f32(slot / cols)) * ROAD_SLOT;
+    let uv = (origin + (g - tile * ROAD_TILE) + 1.5) / surface.road_b.zw;
+    let m = textureSampleLevel(road_atlas, road_sampler, uv, 0.0);
+    return vec4<f32>((m.r - 0.5) * 2.0 * ROAD_RANGE, m.g * 1.5, m.b, m.a);
+}
 
 // ---------- фотоматериалы ----------
 
@@ -1125,6 +1159,46 @@ fn fragment(
             crag_n = normalize(crag_n + pom_sun * (max(wall_l * 0.5 - crag_l, 0.0) - max(crag_l - wall_l * 1.9 - 0.2 * smoothstep(0.0, 0.2, wall_l), 0.0)));
             ph.n = normalize(mix(ph.n, crag_n, rk));
             ph.rough = mix(ph.rough, rock.rough, rk);
+            // Дороги и тропы — по карте дорог (level/roads.rs), прямо по рельефу: ничего поверх
+            // земли не лежит, поэтому нечему мерцать и нечему проступать сквозь дорогу.
+            let rd = road_at(wp.xz);
+            let cart = smoothstep(0.75, 0.95, rd.z);
+            // Мелкая рвань кромки: комья, осыпавшаяся земля, пучки на самом краю.
+            let fray = (fbm(wp.xz * 2.3 + vec2<f32>(3.7, 1.1)) - 0.5) * 0.34 + (fbm(wp.xz * 7.0 + vec2<f32>(0.4, 8.2)) - 0.5) * 0.12;
+            let rsd = rd.x + fray;
+            let raa = max(fwidth(rd.x) * 1.5, 0.05);
+            let on_road = 1.0 - smoothstep(-raa, raa, rsd);
+            // Обочина: в полуметре от края трава вытоптана, сквозь неё видна пыльная земля.
+            let verge = (1.0 - smoothstep(0.0, 0.8, rsd)) * (1.0 - on_road);
+            // Фото утоптанной земли (Ground109, слой L_EARTH = 6); рельеф — только на самой дороге.
+            let gate0 = pom_gate;
+            pom_gate = gate0 * (1.0 - smoothstep(-0.2, 0.6, rd.x));
+            let dirt = photo_top(6, 1.0 / 3.0, wp + vec3<f32>(5.0, 0.0, 11.0), n, relief, 1.0);
+            pom_gate = gate0;
+            // Колеи: две полосы, укатанные колёсами, — светлее и глаже; ось и края — с сором
+            // и сухой травой, темнее. Колея местами сходит на нет (там чаще ходят пешком).
+            let rut_c = 0.5 + (fbm(wp.xz * 0.15 + vec2<f32>(9.1, 2.3)) - 0.5) * 0.14;
+            let rut = exp(-pow((rd.y - rut_c) / 0.14, 2.0)) * cart * smoothstep(0.25, 0.5, fbm(wp.xz * 0.11 + vec2<f32>(1.3, 7.7)));
+            let lum = dot(dirt.albedo, vec3<f32>(0.3, 0.55, 0.15));
+            var road_c = mix(dirt.albedo, vec3<f32>(lum) * vec3<f32>(1.14, 1.0, 0.84), rut * 0.4) * (1.0 + rut * 0.12);
+            let hump = (1.0 - smoothstep(0.0, 0.3, rd.y)) * cart;
+            let rim = smoothstep(0.75, 1.0, rd.y);
+            road_c = road_c * mix(vec3<f32>(1.0), vec3<f32>(0.86, 0.87, 0.8), max(hump, rim) * 0.7);
+            // Тропы натоптаны ногами и копытами: земля темнее, камни под ногами.
+            let path_k = 1.0 - cart;
+            road_c = mix(road_c, mix(road_c, soil.albedo, 0.45) * vec3<f32>(0.82, 0.8, 0.76), path_k);
+            // Подсыпка: ямы и топкие места жители засыпали щебнем, кто как — пятнами.
+            let grav = smoothstep(0.35, 0.75, rd.w + (fbm(wp.xz * 1.1 + vec2<f32>(6.1, 0.7)) - 0.5) * 0.5);
+            road_c = mix(road_c, gravel.albedo * vec3<f32>(1.08, 1.04, 0.95), grav * mix(0.85, 0.6, path_k));
+            // Отдельные камни, вросшие в дорогу.
+            let stones = peb_far * smoothstep(0.52, 0.72, fbm(wp.xz * 0.9 + vec2<f32>(2.1, 4.4))) * mix(0.5, 1.0, max(path_k, grav));
+            road_c *= mix(1.0, mix(0.82, 1.16, peb.z) * (1.0 - 0.4 * peb_gap), stones * 0.7);
+            let road_n = normalize(mix(mix(dirt.n, gravel.n, grav), n, rut * 0.45));
+            ph.albedo = mix(ph.albedo, mix(ph.albedo, soil_c * 1.15, 0.55), verge * 0.65);
+            ph.albedo = mix(ph.albedo, road_c, on_road);
+            ph.n = normalize(mix(ph.n, road_n, on_road));
+            ph.rough = mix(ph.rough, mix(mix(dirt.rough, gravel.rough, grav), 0.86, rut * 0.5), on_road);
+            rock_fill = rock_fill * (1.0 - on_road);
             let shore = 1.0 - smoothstep(SEA_Y + 0.4, SEA_Y + 1.8, wp.y + (fbm(wp.xz * 0.3) - 0.5) * 0.8);
             // Галька лежит только на пологом берегу: у подножия обрыва в воду уходит сама скала
             // (галька снята сверху и на крутом тянулась вдоль склона серой рябой полосой).

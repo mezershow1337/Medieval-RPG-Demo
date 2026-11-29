@@ -615,37 +615,9 @@ fn mine(b: &mut Builder) {
     knoll_dressing(b, &mut rng);
 }
 
-/// Натоптанная тропа по рельефу (лента шириной `w`): края рваные (каждый — свой шум),
-/// к концам тропа сходит на нет, без тупых прямоугольных торцов.
-pub(crate) fn path_ribbon(b: &mut Builder, pts: &[Vec2], w: f32) {
-    let mut samples: Vec<(Vec2, Vec2)> = Vec::new();
-    for seg in pts.windows(2) {
-        let (a, c) = (seg[0], seg[1]);
-        let n = (a.distance(c) / 0.5).ceil().max(1.0) as usize;
-        let dir = (c - a).normalize_or_zero();
-        let side = Vec2::new(-dir.y, dir.x);
-        for k in 0..n {
-            samples.push((a + (c - a) * (k as f32 / n as f32), side));
-        }
-    }
-    if let (Some(&last), Some(&(_, side))) = (pts.last(), samples.last()) {
-        samples.push((last, side));
-    }
-    let total = samples.len().max(2) - 1;
-    let m = b.mesh(Mat::Earth);
-    let at = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.05, p.y);
-    let half = |k: usize, p: Vec2, seed: u32| {
-        let t = k as f32 / total as f32;
-        let taper = terrain::smoothstep(0.0, 0.12, t) * terrain::smoothstep(0.0, 0.12, 1.0 - t);
-        let n = terrain::fbm(p.x * 0.55, p.y * 0.55, seed);
-        w * 0.5 * (0.55 + 0.9 * n) * (0.25 + 0.75 * taper)
-    };
-    for (k, pair) in samples.windows(2).enumerate() {
-        let ((p0, s0), (p1, s1)) = (pair[0], pair[1]);
-        let (l0, l1) = (half(k, p0, 301), half(k + 1, p1, 301));
-        let (r0, r1) = (half(k, p0, 307), half(k + 1, p1, 307));
-        m.quad([at(p0 - s0 * l0), at(p1 - s1 * l1), at(p1 + s1 * r1), at(p0 + s0 * r0)], Vec3::Y);
-    }
+/// Натоптанные тропинки рудника: (ось, ширина) — для карты дорог (`level::roads`).
+pub fn footpaths() -> Vec<(Vec<Vec2>, f32)> {
+    vec![(shaft_trail().to_vec(), 1.3), (roast_trail().to_vec(), 1.2)]
 }
 
 /// Горка не голая: выходы породы и осыпи по склонам, тропа к шурфу, крепёжный лес у устья,
@@ -699,9 +671,8 @@ fn knoll_dressing(b: &mut Builder, rng: &mut Rng) {
         }
         ground_disc(b, Mat::Earth, g(mx + side * 11.5, fz - 1.5), 2.2, 0.03);
     }
-    // Тропа к шурфу (по ней носят бадьи) и тропа от площадки к обжигу.
-    path_ribbon(b, &trail, 1.3);
-    path_ribbon(b, &roast_trail(), 1.2);
+    // Тропа к шурфу (по ней носят бадьи) и тропа от площадки к обжигу — их рисует земля
+    // по карте дорог (`footpaths`).
     // Крепёжный лес у устья: штабель окорённых стоек на подкладках.
     let ts = g(mx - 6.2, fz - 3.6);
     b.at(ts.x, ts.z);
