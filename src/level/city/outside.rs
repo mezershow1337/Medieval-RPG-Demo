@@ -200,13 +200,14 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
     b.roof(Mat::Thatch, |m| {
         if ridge_x {
             for z in [ro.z0, ro.z1] {
-                m.ridge_pipe(Vec3::new(ro.x0, e - 0.13, z), Vec3::new(ro.x1, e - 0.13, z), 0.14, 6);
+                // Валик на сантиметр короче пласта: его торец лежал в плоскости среза снопов.
+                m.ridge_pipe(Vec3::new(ro.x0 + 0.01, e - 0.13, z), Vec3::new(ro.x1 - 0.01, e - 0.13, z), 0.14, 6);
                 m.beam(Vec3::new(ro.x0, e - 0.19, z), Vec3::new(ro.x1, e - 0.19, z), 0.14, 0.06, Vec3::Y);
             }
             m.ridge_pipe(Vec3::new(ro.x0 - 0.04, top - 0.1, r.cz()), Vec3::new(ro.x1 + 0.04, top - 0.1, r.cz()), 0.26, 7);
         } else {
             for x in [ro.x0, ro.x1] {
-                m.ridge_pipe(Vec3::new(x, e - 0.13, ro.z0), Vec3::new(x, e - 0.13, ro.z1), 0.14, 6);
+                m.ridge_pipe(Vec3::new(x, e - 0.13, ro.z0 + 0.01), Vec3::new(x, e - 0.13, ro.z1 - 0.01), 0.14, 6);
                 m.beam(Vec3::new(x, e - 0.19, ro.z0), Vec3::new(x, e - 0.19, ro.z1), 0.14, 0.06, Vec3::Y);
             }
             m.ridge_pipe(Vec3::new(r.cx(), top - 0.1, ro.z0 - 0.04), Vec3::new(r.cx(), top - 0.1, ro.z1 + 0.04), 0.26, 7);
@@ -232,6 +233,9 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
             }
         }
     }
+    // Фронтон доходит до нижней кромки пласта (низа кровли), а не до её верха: без свеса торец
+    // пласта стоит в той же плоскости, и выше он перекрывал фронтон — мерцало.
+    let (eave, top) = (eave - th, top - th);
     let m = b.mesh(gable);
     if ridge_x {
         for (x, s) in [(r.x0, -1.0f32), (r.x1, 1.0)] {

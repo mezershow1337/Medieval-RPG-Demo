@@ -11,7 +11,7 @@ use super::*;
 use std::collections::HashMap;
 
 /// Грани ближе этого по нормали считаются лежащими в одной плоскости (м). Сдвиг материалов
-/// по рангу (`graphics::depth_rank`) — 1,5 мм на ступень, варианты — по 0,13 мм (`VARIANT_STEP`).
+/// по рангу (`graphics::depth_rank`) — 1,2 мм на ступень, варианты — по 0,13 мм (`VARIANT_STEP`).
 const SAME_PLANE: f32 = 0.0001;
 /// Меньше этой площади перекрытие не видно (м²).
 const MIN_AREA: f32 = 0.002;
@@ -220,6 +220,9 @@ fn check_run(tris: &[Tri], run: &[(i32, i32, i32, f32, u32)], solid: &crate::col
         } else {
             return;
         };
+        if std::env::var("MRPG_ZF_DUMP").is_ok_and(|v| { let v: Vec<f32> = v.split(',').filter_map(|t| t.parse().ok()).collect(); Vec2::new(at.x - v[0], at.z - v[1]).length() < v[2] }) {
+            println!("    {why}: {:?} n{:?} | {:?} n{:?}", a.p, a.n, b.p, b.n);
+        }
         fights.push(Fight { a: (a.mat, a.variant), b: (b.mat, b.variant), why, area, at });
     };
     for cell in grid.values() {

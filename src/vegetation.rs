@@ -758,7 +758,13 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
             // Какой пучок: под ногами больше всего низкой дернины, над ней — луговые пучки,
             // на сухих местах ковыль, изредка разнотравье с цветами.
             let roll = hash2(gx, gz, 4);
-            let (cell, w, h, quads) = if roll < 0.05 + 0.05 * lush {
+            // На гриве между колеями, на островках у края и на обочине трава примята и выбита
+            // (по ней ходят и ездят): только низкая дернина, высокая — дальше от дороги.
+            let road_e = crate::level::roads::road_edge_distance(x, z);
+            let (cell, w, h, quads) = if road_e < 1.3 {
+                let t = ((road_e - 0.15) / 1.15).clamp(0.0, 1.0);
+                (3, 0.55 + hash2(gx, gz, 6) * 0.35, (0.1 + hash2(gx, gz, 7) * 0.08) * (1.0 + 0.8 * t), 2)
+            } else if roll < 0.05 + 0.05 * lush {
                 (2usize, 0.55 + hash2(gx, gz, 6) * 0.3, 0.5 + hash2(gx, gz, 7) * 0.35, 2)
             } else if roll < 0.12 + 0.3 * dry {
                 (1, 0.6 + hash2(gx, gz, 6) * 0.4, 0.5 + hash2(gx, gz, 7) * 0.4, 2)

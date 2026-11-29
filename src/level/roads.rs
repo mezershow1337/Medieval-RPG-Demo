@@ -26,6 +26,10 @@ use terrain::{fbm, smoothstep};
 pub const MASK_STEP: f32 = 0.5;
 /// Расстояние до края дороги в карте — от −RANGE до +RANGE, м.
 pub const RANGE: f32 = 4.0;
+/// Расстояние от оси в карте (канал G) — до этого, м.
+pub const AXIS_RANGE: f32 = 4.0;
+/// Колеи телеги — в стольких метрах от оси (колея ~1,4 м; шейдер: ROAD_RUT).
+pub const RUT_OFF: f32 = 0.7;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RoadKind {
@@ -79,6 +83,8 @@ struct Near {
     sd: f32,
     /// От оси, доля полуширины.
     across: f32,
+    /// От оси, м.
+    d: f32,
     /// Расстояние вдоль дороги от её начала, м.
     s: f32,
     kind: RoadKind,
@@ -108,11 +114,14 @@ fn islands(n: &Near, p: Vec2) -> f32 {
         RoadKind::Cart => {
             // Грива между колеями: трава полосой по оси дороги, местами (где реже ездят).
             let run = fbm(n.s * 0.022, n.road as f32 * 3.7, 7301);
-            let strip = (0.16 + 0.1 * fbm(p.x * 0.9, p.y * 0.9, 7303) - n.across) * 2.0;
-            let median = strip - (0.47 - run).max(0.0) * 14.0;
+            // Грива узкая, 30–45 см, и не сплошная: где ездят чаще, её выбивают, сходит на нет
+            // плавно (сужается), а не обрывается.
+            let fade = smoothstep(0.46, 0.58, run);
+            let wm = (0.16 + 0.07 * fbm(p.x * 0.9, p.y * 0.9, 7303)) * fade;
+            let median = wm - n.d - (1.0 - fade) * 0.3;
             // Островки и «укусы» травы с краёв: дорогу тут давно не подновляли.
             // Поперёк всей дороги трава не встаёт (ездят же), поэтому к оси островки сходят на нет.
-            let blob = (fbm(p.x * 0.21, p.y * 0.21, 7307) + 0.18 * fbm(p.x * 0.9, p.y * 0.9, 7309) - 0.66) * 7.0 - (0.5 - n.across).max(0.0) * 16.0;
+            let blob = (fbm(p.x * 0.21, p.y * 0.21, 7307) + 0.18 * fbm(p.x * 0.9, p.y * 0.9, 7309) - 0.66) * 7.0 - (RUT_OFF + 0.55 - n.d).max(0.0) * 8.0;
             // Мелкие выщербины травы по кромке — и у ворот тоже: края никто не ровнял.
             let bite = (n.across - 0.86 + (fbm(p.x * 0.45, p.y * 0.45, 7323) - 0.5) * 0.55) * 5.0;
             (median.max(blob) - (1.0 - kept) * 3.0).max(bite)
@@ -217,7 +226,7 @@ fn bake(specs: &[RoadSpec]) -> RoadMask {
                         let half = half_at(spec, s, sg.road, sg.total);
                         let sd = d - half;
                         if best.is_none_or(|n| sd < n.sd) {
-                            best = Some(Near { sd, across: d / half.max(0.05), s, kind: spec.kind, road: sg.road });
+                            best = Some(Near { sd, across: d / half.max(0.05), d, s, kind: spec.kind, road: sg.road });
                         }
                     }
                     let Some(n) = best else { continue };
@@ -227,7 +236,7 @@ fn bake(specs: &[RoadSpec]) -> RoadMask {
                         _ => (fbm(p.x * 0.6, p.y * 0.6, 7323) - 0.47) * 0.35,
                     };
                     let sd = (n.sd + wobble).max(islands(&n, p));
-                    texels[(j * TILE + i) as usize] = [byte(0.5 + sd / (2.0 * RANGE)), byte(n.across / 1.5), byte(n.kind.code()), byte(gravel(&n, p))];
+                    texels[(j * TILE + i) as usize] = [byte(0.5 + sd / (2.0 * RANGE)), byte(n.d / AXIS_RANGE), byte(n.kind.code()), byte(gravel(&n, p))];
                 }
             }
             ((tx, tz), texels)
@@ -335,8 +344,7 @@ mod tests {
         let m = road_mask().expect("у Херсонеса есть дороги");
         let specs = city::outside::road_specs();
         // На оси тележной дороги, вдали от трав, — дорога; в 6 м от оси — уже нет.
-        let mut on = 0;
-        let mut total = 0;
+        let (mut on, mut edge_grass, mut total) = (0, 0, 0);
         for s in specs.iter().filter(|s| s.kind == RoadKind::Cart) {
             for w in s.pts.windows(2) {
                 let (a, c) = (w[0], w[1]);
@@ -344,9 +352,15 @@ mod tests {
                     let p = a + (c - a) * (k as f32 / 8.0);
                     let side = (c - a).normalize().perp();
                     total += 1;
-                    // Колея (в метре от оси) — дорога, если только тут не островок травы.
-                    if m.edge_distance(p.x + side.x, p.y + side.y) < 0.0 {
+                    // Колея (RUT_OFF от оси) травой не зарастает: по ней ездят.
+                    let rut = p + side * RUT_OFF;
+                    if m.edge_distance(rut.x, rut.y) < 0.0 {
                         on += 1;
+                    }
+                    // А у края (1,6 м от оси) — островки и выщербины травы.
+                    let e = p + side * 1.6;
+                    if m.edge_distance(e.x, e.y) > 0.0 {
+                        edge_grass += 1;
                     }
                     let far = p + side * 6.5;
                     if super::super::road_distance(far.x, far.y) > 6.0 {
@@ -355,9 +369,11 @@ mod tests {
                 }
             }
         }
-        // Травы на дороге — заметно, но дорога остаётся дорогой.
         let share = on as f32 / total as f32;
-        assert!((0.75..0.97).contains(&share), "колеи дороги заросли или травы нет вовсе: {share:.2}");
+        assert!(share > 0.97, "колеи заросли: дорога на колее только в {share:.2}");
+        // Травы у края — заметно, но дорога остаётся дорогой.
+        let grass = edge_grass as f32 / total as f32;
+        assert!((0.08..0.6).contains(&grass), "у края дороги травы нет вовсе или она съела дорогу: {grass:.2}");
     }
 
     /// Где на дорогах травяные островки (для снимков): `cargo test print_road_islands -- --ignored --nocapture`.

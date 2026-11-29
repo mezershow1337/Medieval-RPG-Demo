@@ -652,29 +652,36 @@ fn wet_capacity(mat: Mat) -> f32 {
 pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
         // Полотно навесов и мешков — поверх крашеной ткани (они лежали в одной плоскости).
-        Mat::Canvas => 13,
-        Mat::Rug | Mat::Banner => 12,
-        Mat::Felt | Mat::Cloth => 11,
-        Mat::Water | Mat::Coals => 10,
-        Mat::Mosaic | Mat::Signinum => 9,
-        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 8,
-        Mat::Ochre => 7,
-        Mat::Paving | Mat::Floor | Mat::Cobble => 7,
-        Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 6,
-        Mat::Wood | Mat::Timber => 5,
-        Mat::Marble => 4,
+        Mat::Canvas => 17,
+        Mat::Rug | Mat::Banner => 16,
+        // Войлок на ткани, ткань на остальном.
+        Mat::Felt => 15,
+        Mat::Cloth => 14,
+        Mat::Water | Mat::Coals => 13,
+        Mat::Mosaic | Mat::Signinum => 12,
+        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 11,
+        Mat::Ochre | Mat::Paving | Mat::Floor | Mat::Cobble => 10,
+        Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 9,
+        // Брус поверх доски.
+        Mat::Timber => 8,
+        Mat::Wood => 7,
         // Черепица — над кладкой фронтонов (кромка кровли ложилась на фронтон).
-        Mat::Tile | Mat::Roof => 4,
-        Mat::OpusMixtum | Mat::Brick => 3,
-        Mat::Limestone | Mat::Stone | Mat::DarkStone => 2,
-        // Солома ступенью выше нуля: подстилка на полу и кожаные вещи на ней иначе совпадали
-        // после сдвига (кожа на 12 мм выше пола + свой сдвиг = солома без сдвига).
-        Mat::Rubble | Mat::Thatch => 1,
+        Mat::Tile | Mat::Roof | Mat::Marble => 6,
+        Mat::OpusMixtum | Mat::Brick => 5,
+        Mat::Limestone | Mat::Stone | Mat::DarkStone => 4,
+        // Бут под соломой; солома выше нуля: подстилка на полу и кожаные вещи на ней иначе совпадали.
+        Mat::Rubble => 3,
+        Mat::Thatch => 2,
+        // Сажа на земле.
+        Mat::Soot => 1,
         _ => 0,
     };
-    // Полтора миллиметра на ступень: незаметно глазу, но глубины уже не совпадают.
-    rank as f32 * 0.0015
+    rank as f32 * RANK_STEP
 }
+
+/// Сдвиг по нормали за ступень ранга материала, м: незаметно глазу, но глубины уже не совпадают.
+/// Больше, чем дают все варианты одного материала ([`VARIANT_STEP`] × 8 = 1,04 мм), с запасом.
+pub const RANK_STEP: f32 = 0.0012;
 
 /// Сдвигает вершины меша по их нормалям на `dist` метров.
 /// Варианты текстуры одного материала (соседние дома с разной кладкой, черепицей) тоже
@@ -700,7 +707,7 @@ pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
     }
 }
 
-/// Сдвиг грани по нормали за номер варианта текстуры, м (вариантов до 9: 1,2 мм < 1,5 мм ступени материала).
+/// Сдвиг грани по нормали за номер варианта текстуры, м (вариантов до 9: 1,04 мм < [`RANK_STEP`]).
 pub const VARIANT_STEP: f32 = 0.00013;
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
@@ -1196,6 +1203,8 @@ mod tests {
         // Дороги в шейдере земли — слой утоптанной земли.
         assert_eq!(crate::surface_layers::L_EARTH, 6);
         assert_eq!(crate::level::roads::TILE + 2, crate::level::roads::SLOT);
+        // Вариант не догоняет полуступень ранга материала (с запасом на допуск детектора мерцания).
+        assert!((crate::level::VARIANTS - 1) as f32 * super::VARIANT_STEP < super::RANK_STEP - 0.0001);
     }
 
     /// Слой без файла (или другого размера) не должен выключать фото у остальных.

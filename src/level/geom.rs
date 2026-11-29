@@ -196,10 +196,13 @@ impl MeshBuilder {
 
     /// Нервюра или обрамление вдоль ломаной.
     pub fn beam_path(&mut self, pts: &[Vec3], half_w: f32, half_h: f32, up_hint: Vec3) {
-        for w in pts.windows(2) {
-            // Чуть удлиняем сегменты, чтобы не было щелей на изгибах.
+        for (i, w) in pts.windows(2).enumerate() {
+            // Чуть удлиняем сегменты, чтобы не было щелей на изгибах. На прямом участке концы
+            // соседних сегментов заходят друг в друга в одной плоскости — каждый второй на
+            // полмиллиметра тоньше, чтобы грани нахлёста не мерцали.
             let d = (w[1] - w[0]).normalize_or_zero() * half_h.min(half_w) * 0.5;
-            self.beam(w[0] - d, w[1] + d, half_w, half_h, up_hint);
+            let thin = if i % 2 == 1 { 0.0005f32.min(half_w.min(half_h) * 0.1) } else { 0.0 };
+            self.beam(w[0] - d, w[1] + d, half_w - thin, half_h - thin, up_hint);
         }
     }
 

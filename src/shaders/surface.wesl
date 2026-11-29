@@ -67,9 +67,11 @@ var road_index: texture_2d<u32>;
 const ROAD_TILE: f32 = 64.0;
 const ROAD_SLOT: f32 = 66.0;
 const ROAD_RANGE: f32 = 4.0;
+// Канал «от оси» хранит метры до ROAD_AXIS; колеи — в ROAD_RUT м от оси (roads.rs: AXIS_RANGE, RUT_OFF).
+const ROAD_AXIS: f32 = 4.0;
+const ROAD_RUT: f32 = 0.7;
 
-// Карта дорог в точке: x — до края дороги (м, на дороге меньше нуля), y — от оси (доля
-// полуширины), z — вид (1 — тележная, 0,6 — тропа, 0,3 — тропинка), w — подсыпка щебнем.
+// Карта дорог в точке: x — до края дороги (м, на дороге меньше нуля), y — от оси (м), z — вид (1 — тележная, 0,6 — тропа, 0,3 — тропинка), w — подсыпка щебнем.
 fn road_at(p: vec2<f32>) -> vec4<f32> {
     let g = (p - surface.road_a.xy) / surface.road_a.z;
     let tile = floor(g / ROAD_TILE);
@@ -82,7 +84,7 @@ fn road_at(p: vec2<f32>) -> vec4<f32> {
     let origin = vec2<f32>(f32(slot % cols), f32(slot / cols)) * ROAD_SLOT;
     let uv = (origin + (g - tile * ROAD_TILE) + 1.5) / surface.road_b.zw;
     let m = textureSampleLevel(road_atlas, road_sampler, uv, 0.0);
-    return vec4<f32>((m.r - 0.5) * 2.0 * ROAD_RANGE, m.g * 1.5, m.b, m.a);
+    return vec4<f32>((m.r - 0.5) * 2.0 * ROAD_RANGE, m.g * ROAD_AXIS, m.b, m.a);
 }
 
 // ---------- фотоматериалы ----------
@@ -1177,12 +1179,12 @@ fn fragment(
             pom_gate = gate0;
             // Колеи: две полосы, укатанные колёсами, — светлее и глаже; ось и края — с сором
             // и сухой травой, темнее. Колея местами сходит на нет (там чаще ходят пешком).
-            let rut_c = 0.5 + (fbm(wp.xz * 0.15 + vec2<f32>(9.1, 2.3)) - 0.5) * 0.14;
-            let rut = exp(-pow((rd.y - rut_c) / 0.14, 2.0)) * cart * smoothstep(0.25, 0.5, fbm(wp.xz * 0.11 + vec2<f32>(1.3, 7.7)));
+            let rut_c = ROAD_RUT + (fbm(wp.xz * 0.15 + vec2<f32>(9.1, 2.3)) - 0.5) * 0.12;
+            let rut = exp(-pow((rd.y - rut_c) / 0.15, 2.0)) * cart * smoothstep(0.25, 0.5, fbm(wp.xz * 0.11 + vec2<f32>(1.3, 7.7)));
             let lum = dot(dirt.albedo, vec3<f32>(0.3, 0.55, 0.15));
             var road_c = mix(dirt.albedo, vec3<f32>(lum) * vec3<f32>(1.14, 1.0, 0.84), rut * 0.4) * (1.0 + rut * 0.12);
-            let hump = (1.0 - smoothstep(0.0, 0.3, rd.y)) * cart;
-            let rim = smoothstep(0.75, 1.0, rd.y);
+            let hump = (1.0 - smoothstep(0.12, 0.45, rd.y)) * cart;
+            let rim = 1.0 - smoothstep(-0.7, -0.12, rd.x);
             road_c = road_c * mix(vec3<f32>(1.0), vec3<f32>(0.86, 0.87, 0.8), max(hump, rim) * 0.7);
             // Тропы натоптаны ногами и копытами: земля темнее, камни под ногами.
             let path_k = 1.0 - cart;

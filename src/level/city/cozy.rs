@@ -263,18 +263,20 @@ pub fn wall_hanging(b: &mut Builder, p: Vec3, out: Vec3, w: f32, h: f32, rng: &m
     let hi = p + side * (w / 2.0) + Vec3::Y * (h / 2.0);
     b.mesh(ground).cuboid(lo, hi + out * 0.012);
     let front = out * 0.016;
+    // Узор нашит поверх: его тыльная грань чуть отступает от тыла полотна (иначе совпадали — мерцало).
+    let back = out * 0.002;
     // Кайма сверху и снизу.
     for y in [-h / 2.0 + 0.06, h / 2.0 - 0.1] {
-        b.mesh(ink).cuboid(p - side * (w / 2.0 - 0.04) + Vec3::Y * y, p + side * (w / 2.0 - 0.04) + Vec3::Y * (y + 0.05) + front);
+        b.mesh(ink).cuboid(p - side * (w / 2.0 - 0.04) + Vec3::Y * y + back, p + side * (w / 2.0 - 0.04) + Vec3::Y * (y + 0.05) + front);
     }
     // Клавы — вертикальные полосы.
     for s in [-0.28f32, 0.28] {
         let c = p + side * (s * w);
-        b.mesh(ink).cuboid(c - side * 0.025 - Vec3::Y * (h / 2.0 - 0.14), c + side * 0.025 + Vec3::Y * (h / 2.0 - 0.16) + front);
+        b.mesh(ink).cuboid(c - side * 0.025 - Vec3::Y * (h / 2.0 - 0.14) + back, c + side * 0.025 + Vec3::Y * (h / 2.0 - 0.16) + front);
     }
     // Табула посередине (с внутренним квадратом).
     let t = 0.11f32.min(w * 0.12);
-    b.mesh(ink).cuboid(p - side * t - Vec3::Y * t, p + side * t + Vec3::Y * t + front);
+    b.mesh(ink).cuboid(p - side * t - Vec3::Y * t + back, p + side * t + Vec3::Y * t + front);
     let i = t * 0.5;
     b.mesh(ground).cuboid(p - side * i - Vec3::Y * i + front, p + side * i + Vec3::Y * i + out * 0.02);
     // Бахрома снизу и палка сверху.
