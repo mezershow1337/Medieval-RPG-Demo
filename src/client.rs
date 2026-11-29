@@ -183,6 +183,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
+        .add_plugins(crate::gates::GatesClientPlugin)
         .add_plugins(crate::map::MapClientPlugin)
         .add_plugins(crate::minimap::MinimapPlugin)
         .add_plugins(crate::residents::ResidentsPlugin)

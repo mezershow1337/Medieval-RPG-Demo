@@ -31,6 +31,7 @@ mod console_net;
 mod console_server;
 mod consumables;
 mod doors;
+mod gates;
 mod economy;
 mod estates;
 mod factions;

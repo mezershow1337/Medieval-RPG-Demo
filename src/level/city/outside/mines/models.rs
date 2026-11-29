@@ -911,7 +911,7 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
             log(t, Vec3::new(ix + 0.02, 0.0, z), Vec3::new(ix + 0.02, door_h + 0.08, z), 0.08, 0.075, 6500 + (z > 0.0) as u32);
         }
         log(t, Vec3::new(ix + 0.02, door_h + 0.1, dz0 - 0.3), Vec3::new(ix + 0.02, door_h + 0.12, dz1 + 0.3), 0.1, 0.1, 6510);
-        t.door(DoorSpec { center: Vec3::new(ix, 0.0, 0.0), along_x: false, width: dz1 - dz0, height: door_h, wall_t: 0.26, double: false, open: false });
+        t.door(DoorSpec { center: Vec3::new(ix, 0.0, 0.0), along_x: false, width: dz1 - dz0, height: door_h, wall_t: 0.26, double: false, open: false, gate: None, flip: false });
         // Стены для столкновений (с проёмом двери).
         kit::hidden(t, Vec3::new(l.x0, 0.0, l.z0), Vec3::new(l.x1, ht, l.z0 + 0.28));
         kit::hidden(t, Vec3::new(l.x0, 0.0, l.z1 - 0.28), Vec3::new(l.x1, ht, l.z1));

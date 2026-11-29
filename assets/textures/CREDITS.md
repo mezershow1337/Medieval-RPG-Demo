@@ -52,3 +52,4 @@ https://polyhaven.com/license): можно использовать, менят�
 | limewash_b | [PaintedPlaster017](https://ambientcg.com/view?id=PaintedPlaster017) | вариант побелки: гладкая, в волосяных трещинах |
 | wood_b | [weathered_planks](https://polyhaven.com/a/weathered_planks) (Poly Haven, Dario Barresi, Dimitrios Savva) | вариант досок: узкие, обветренные |
 | wood_c | [old_planks_02](https://polyhaven.com/a/old_planks_02) (Poly Haven, Rob Tuytel) | вариант досок: старые, с сучками |
+| gate | своя (Blender: tools/textures/blender_gate_oak.py); волокно — [Wood060](https://ambientcg.com/view?id=Wood060) | створки крепостных ворот: дубовые доски, кованые гвозди, ржавые потёки |

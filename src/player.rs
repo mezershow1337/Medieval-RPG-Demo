@@ -210,6 +210,13 @@ fn movement(
         p.velocity.y -= GRAVITY * dt;
 
         let mut feet = transform.translation;
+        // Оказались внутри коробки (дверь захлопнулась или распахнулась прямо на нас из-за
+        // задержки сети) — выходим в ближайшее свободное место, а не стоим замурованными.
+        if !level.body_is_free(&body, feet)
+            && let Some(free) = unstick(&level, &body, feet)
+        {
+            feet = free;
+        }
         let delta = p.velocity * dt;
         let result = level.move_body(&body, &mut feet, delta, p.grounded);
         p.grounded = result.grounded;
@@ -248,6 +255,21 @@ fn movement(
         }
         transform.translation = feet;
     }
+}
+
+/// Ближайшая свободная точка в полуметре вокруг `feet` (по кругу, сначала ближние).
+fn unstick(level: &LevelColliders, body: &Body, feet: Vec3) -> Option<Vec3> {
+    for k in 1..=9 {
+        let r = k as f32 * 0.05;
+        for a in 0..16 {
+            let ang = a as f32 / 16.0 * std::f32::consts::TAU;
+            let p = feet + Vec3::new(ang.cos(), 0.0, ang.sin()) * r;
+            if level.body_is_free(body, p) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Полёт из консоли разработчика: WASD по направлению взгляда, Пробел вверх, Ctrl/C вниз,

@@ -1210,14 +1210,9 @@ pub fn citadel(b: &mut Builder) {
     walls::round_tower(b, Vec2::new(ex, sz), 5.2, 12.5);
     b.vary(own);
     walls::rect_tower(b, Vec2::new(ex, c.cz() - 4.0), Vec2::Y, Vec2::X);
-    // Створки ворот открыты внутрь.
-    for s in [-1.0f32, 1.0] {
-        let leaf = Vec3::new(gate + s * 1.94, 2.3, c.z1 - 1.0);
-        b.mesh(Mat::Wood).obox(leaf, Vec3::new(1.1, 2.3, 0.07), std::f32::consts::FRAC_PI_2);
-        for y in [0.6, 2.3, 4.0] {
-            b.mesh(Mat::Iron).obox(leaf + Vec3::new(-s * 0.02, y - 2.3, 0.0), Vec3::new(1.05, 0.06, 0.08), std::f32::consts::FRAC_PI_2);
-        }
-    }
+    // Ворота цитадели — у наружной грани стены, распахиваются во двор; на ночь их запирают
+    // (`gates.rs`), стража ходит и ночью.
+    walls::gate(b, Vec3::new(gate, 0.0, c.z1 + t - 0.75), true, 4.0, 3.4, Vec3::NEG_Z, true);
     b.torch(gate - 3.0, 3.4, c.z1 + t + 0.3, Vec3::Z);
     b.torch(gate + 3.0, 3.4, c.z1 + t + 0.3, Vec3::Z);
     b.torch(gate - 3.0, 3.4, c.z1 - 0.3, Vec3::NEG_Z);

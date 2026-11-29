@@ -49,6 +49,10 @@ fn doors(time: Res<Time>, level: Option<Res<LevelColliders>>, ears: Res<Ears>, l
     let quiet = now - since < 4.0;
     let mut played = 0;
     for (leaf, gt) in &leaves {
+        // У ворот свои звуки (`gates.rs`).
+        if leaf.heavy {
+            continue;
+        }
         let open = level.door_open(leaf.id as usize);
         let prev = mem.open.insert(leaf.id, open);
         if quiet || prev.is_none() || prev == Some(open) || played >= 3 {

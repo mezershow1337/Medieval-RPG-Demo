@@ -525,6 +525,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::DarkStone => (Color::srgb(0.38, 0.37, 0.38), Color::srgb(0.14, 0.13, 0.14), P_ASHLAR, 0.9, 0.25, 1.0, 0.85, 0.0, 0.4, 0.6, 0.0),
         Mat::Floor => (Color::srgb(0.42, 0.38, 0.34), Color::srgb(0.16, 0.14, 0.13), P_FLAGSTONE, 1.0, 0.3, 0.8, 0.55, 0.0, 0.0, 0.2, 0.0),
         Mat::Wood => (Color::srgb(0.27, 0.19, 0.12), Color::srgb(0.15, 0.10, 0.06), P_WOOD, 1.0, 0.35, 0.6, 0.75, 0.0, 0.0, 0.0, 0.0),
+        Mat::GateOak => (Color::srgb(0.3, 0.24, 0.19), Color::srgb(0.15, 0.11, 0.08), P_WOOD, 1.0, 0.25, 0.6, 0.8, 0.0, 0.0, 0.25, 0.0),
         Mat::Banner => (Color::srgb(0.50, 0.04, 0.05), Color::srgb(0.85, 0.62, 0.20), P_CLOTH, 1.0, 0.2, 0.3, 0.9, 0.0, 0.0, 0.0, 0.0),
         Mat::Gold => (Color::srgb(0.90, 0.68, 0.30), Color::srgb(0.55, 0.38, 0.12), P_METAL, 1.0, 0.2, 0.3, 0.3, 1.0, 0.0, 0.0, 0.0),
         Mat::Trim => (Color::srgb(0.62, 0.58, 0.52), Color::srgb(0.30, 0.28, 0.25), P_ASHLAR, 1.6, 0.15, 0.5, 0.8, 0.0, 0.3, 0.4, 0.0),
@@ -619,7 +620,7 @@ fn wet_capacity(mat: Mat) -> f32 {
         Mat::Terrain => 0.7,
         Mat::Marble => 0.6,
         Mat::Limestone | Mat::Stone | Mat::DarkStone | Mat::Rubble | Mat::Trim | Mat::OpusMixtum | Mat::Brick => 0.5,
-        Mat::Grass | Mat::Wood | Mat::Timber | Mat::Thatch => 0.45,
+        Mat::Grass | Mat::Wood | Mat::Timber | Mat::Thatch | Mat::GateOak => 0.45,
         Mat::Plaster | Mat::Signinum | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 0.3,
         _ => 0.0,
     }
@@ -639,7 +640,7 @@ pub fn depth_rank(mat: Mat) -> f32 {
         Mat::Ochre => 7,
         Mat::Paving | Mat::Floor | Mat::Cobble => 7,
         Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 6,
-        Mat::Wood | Mat::Timber => 5,
+        Mat::Wood | Mat::Timber | Mat::GateOak => 5,
         Mat::Marble => 4,
         Mat::OpusMixtum | Mat::Brick | Mat::Tile | Mat::Roof => 3,
         Mat::Limestone | Mat::Stone | Mat::DarkStone => 2,
@@ -688,6 +689,8 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::Earth => (L_EARTH, L_EARTH, 0.6, 0.9),
         Mat::Terrain => (L_GRASS, L_ROCK, 0.5, 1.0),
         Mat::Wood => (L_WOOD, L_WOOD, 0.85, 0.9),
+        // Створки ворот (своя текстура из Blender: доски, гвозди, ржавчина) — тон уже нужный.
+        Mat::GateOak => (L_GATE, L_GATE, 0.15, 1.0),
         // Своя черепица (запечена в Blender) уже нужного тона — перекрашиваем слегка.
         Mat::Tile => (L_ROOF, L_ROOF, 0.15, 1.0),
         // Своя солома (тоже из Blender): пучки разного оттенка, перекрашиваем умеренно.

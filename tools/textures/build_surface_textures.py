@@ -72,6 +72,7 @@ LAYERS = [
     ("limewash_c", "Plaster007", 2.8, "побелка, вариант 3: с разводами от дождя"),
     ("wood_b", "weathered_planks", 4.0, "доски, вариант 2: узкие, обветренные (фотоскан Poly Haven)"),
     ("wood_c", "old_planks_02", 4.0, "доски, вариант 3: старые, с сучками (фотоскан Poly Haven)"),
+    ("gate", "MrpgGateOak", 1.2, "створки крепостных ворот: дубовые доски с коваными гвоздями и ржавыми потёками (своя, Blender: tools/textures/blender_gate_oak.py, волокно — Wood060)"),
 ]
 
 
