@@ -168,6 +168,9 @@ impl CharacterAssets {
 }
 
 pub fn run(start: crate::menu::Start) {
+    // Журнал запуска в log.txt и выбор способа рисования — до окна и до чтения настроек графики.
+    crate::gpu::start_log();
+    crate::gpu::prepare();
     // Город строится в фоне, пока открывается окно, запускается видеокарта и грузятся текстуры.
     level::keep_meshes();
     level::prebuild();
@@ -175,7 +178,8 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), ..default() }),
             ..default()
-        }))
+        }).set(crate::gpu::render_plugin()).set(crate::gpu::log_plugin()).set(crate::gpu::task_pool_plugin()))
+        .add_plugins(crate::gpu::GpuWatchPlugin)
         .add_plugins((RenetClientPlugin, NetcodeClientPlugin, PlayerPlugin, fight::FightPlugin, crate::self_body::SelfBodyPlugin, hud::HudPlugin, graphics::GraphicsPlugin, crate::textures::TexturesPlugin))
         .add_plugins(rig::RigPlugin)
         .add_plugins(crate::vegetation::VegetationPlugin)

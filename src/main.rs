@@ -21,6 +21,7 @@ mod civil_client;
 mod civil_server;
 mod civilians;
 mod cloud_map;
+mod gpu;
 mod mountain_map;
 mod cloud_noise;
 mod client;
@@ -227,7 +228,8 @@ fn main() {
         // SAFETY: других потоков ещё нет — переменную окружения никто не читает одновременно.
         unsafe { std::env::set_var("RUST_MIN_STACK", (16 * 1024 * 1024).to_string()) };
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Флаги видеокарты (`--safe`, `--gpu=gl`) разбирает gpu.rs, остальное — команды игры.
+    let args: Vec<String> = gpu::take_flags(std::env::args().skip(1).collect());
     launcher::install_crash_report();
     if !args.is_empty() {
         launcher::attach_parent_console();
