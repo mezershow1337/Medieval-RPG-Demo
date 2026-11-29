@@ -1496,7 +1496,6 @@ pub fn spawn_level(
     mut meshes: ResMut<Assets<Mesh>>,
     mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>,
     mut glass_mats: ResMut<Assets<crate::graphics::GlassMaterial>>,
-    mut flame_mats: ResMut<Assets<crate::graphics::FlameMaterial>>,
     mut smoke_mats: ResMut<Assets<crate::smoke::SmokeMaterial>>,
     mut window_mats: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -1622,10 +1621,9 @@ pub fn spawn_level(
     if !holders.is_empty() {
         commands.spawn((Mesh3d(meshes.add(holders.build())), MeshMaterial3d(surfaces.add(crate::graphics::surface_material(Mat::Iron)))));
     }
-    let flame_mesh = meshes.add(Rectangle::new(0.42, 0.75));
-    let flame = flame_mats.add(crate::graphics::FlameMaterial::default());
     for (i, t) in layout.torches.iter().enumerate() {
-        crate::graphics::spawn_flame(&mut commands, flame_mesh.clone(), flame.clone(), t.pos + Vec3::Y * 0.12, t.out, i as f32 * 1.7);
+        // Чаша скобы — верх держателя (см. выше: основание на 0.35 ниже, чаша 0.02..0.14).
+        crate::graphics::spawn_flame(&mut commands, t.pos - Vec3::Y * 0.27, t.out, i as f32 * 1.7);
     }
     // Ночью в части окон горит свет: тёплое свечение за деревянной решёткой (не у всех — кто-то спит).
     let mut glow = MeshBuilder::default();

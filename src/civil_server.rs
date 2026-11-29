@@ -264,6 +264,8 @@ pub struct CivilWorld {
     shifts: Shifts,
     /// Где светло: факелы и лампы (точка, радиус).
     lights: Vec<(Vec3, f32)>,
+    /// Где сейчас игроки с горящим факелом (torch_server.rs): их видно издалека.
+    pub torch_bearers: Vec<Vec3>,
     /// Что показано игроку про свидетелей (число, секунды).
     shown: HashMap<u64, (u8, i32)>,
     jail: Option<Vec3>,
@@ -312,6 +314,7 @@ impl CivilWorld {
             militia_gen: 0,
             shifts: Shifts::default(),
             lights: Vec::new(),
+            torch_bearers: Vec::new(),
             shown: HashMap::new(),
             jail: None,
             barracks: None,
@@ -377,6 +380,13 @@ impl CivilWorld {
             let d2 = at.distance_squared(p);
             if d2 < r * r {
                 best = best.max(1.0 - d2 / (r * r));
+            }
+        }
+        // Игрок со своим факелом освещён сам (и всё вокруг себя).
+        for at in &self.torch_bearers {
+            let d2 = at.distance_squared(p);
+            if d2 < 64.0 {
+                best = best.max(1.0 - d2 / 64.0);
             }
         }
         // Ночной дозор ходит с факелами.

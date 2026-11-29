@@ -172,7 +172,8 @@ impl Inventory {
                 Ok(self.equipment[slot.index()].replace(item))
             }
             Target::EquipOrAuto => match item.info().slot {
-                Some(slot) if self.equipment[slot.index()].is_none() => self.place(item, Target::Equip(slot)),
+                // Факел сам не зажигается: в руку его берут нарочно (хотбар, перетаскивание).
+                Some(slot) if self.equipment[slot.index()].is_none() && item.info().name != crate::torch::TORCH => self.place(item, Target::Equip(slot)),
                 _ => self.place(item, Target::Auto),
             },
             Target::Auto => {

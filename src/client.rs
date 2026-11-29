@@ -189,6 +189,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::world_clock::ClockClientPlugin)
         .add_plugins(crate::life_client::LifeClientPlugin)
         .add_plugins(crate::night_lights::NightLightsPlugin)
+        .add_plugins(crate::torch::TorchPlugin)
         .add_plugins(crate::daylight::DaylightPlugin)
         .add_plugins(crate::civil_client::CivilClientPlugin)
         .add_plugins(crate::trade_client::TradeClientPlugin)
@@ -1144,6 +1145,28 @@ pub(crate) struct BodyMotion {
     pub speed: f32,
     pub pitch: f32,
     pub time: f32,
+    /// В левой руке горящий факел (левая рука держит его перед собой).
+    pub torch: bool,
+}
+
+/// Где левая рука держит факел: (кулак, ось древка) в системе бойца (вперёд — −Z).
+/// Чуть впереди и левее груди, голова факела выше плеча; на ходу покачивается.
+pub(crate) fn torch_hold(m: &BodyMotion) -> (Vec3, Vec3) {
+    let eye = 1.65 - 0.6 * m.crouch;
+    let step = m.walk_phase.sin() * m.walk;
+    let grip = Vec3::new(-0.25 + 0.012 * step, eye - 0.43 - 0.012 * (m.walk_phase * 2.0).cos().abs() * m.walk, -0.3);
+    let axis = Vec3::new(-0.08 + 0.02 * step, 1.0, -0.26).normalize();
+    (grip, axis)
+}
+
+impl RemoteActor {
+    pub(crate) fn holds_torch(&self) -> bool {
+        crate::torch::holds_torch(&self.gear)
+    }
+    /// Движение тела для позы (как в `animate_remote`).
+    pub(crate) fn motion(&self, now: f32) -> BodyMotion {
+        BodyMotion { crouch: self.crouch, walk_phase: self.walk_phase, walk: self.walk, speed: self.speed, pitch: self.pitch, time: now + self.id as f32, torch: self.holds_torch() }
+    }
 }
 
 /// Щит на руке: в стойке — перед собой, иначе — у левого бока. Плавно из `from` (доля `k`).
@@ -1186,8 +1209,10 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
     // Меч и щит ставятся как раньше (по ним считается бой), руки тянутся к ним.
     let mut sword_tf = Transform::from_translation(Vec3::Y * (eye - 0.25) + aim * hilt).with_rotation(Quat::from_rotation_arc(Vec3::Y, aim * dir));
     let (right, left) = weapon_grips(fighter.weapon);
+    // Факел в левой руке (если она не на древке и не со щитом).
+    let torch_l = (m.torch && left.is_none() && shield_tf.is_none()).then(|| torch_hold(m));
     // Без оружия и без щита левый кулак тоже поднят (стойка кулачного бойца).
-    let fist_l = (fighter.weapon == WeaponKind::Fists && shield_tf.is_none()).then(|| {
+    let fist_l = (fighter.weapon == WeaponKind::Fists && shield_tf.is_none() && torch_l.is_none()).then(|| {
         let guard = matches!(fighter.action, Action::Windup { .. } | Action::Strike { .. } | Action::Recovery { .. });
         Vec3::Y * (eye - 0.25) + aim * if guard { Vec3::new(-0.16, -0.08, -0.28) } else { Vec3::new(-0.2, -0.18, -0.3) }
     });
@@ -1201,10 +1226,10 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
         lean,
         time: m.time,
         right_grip: Some(sword_tf.transform_point(right)),
-        left_grip: left.map(|l| sword_tf.transform_point(l)).or(shield_tf.map(|s| s.transform_point(SHIELD_GRIP))).or(fist_l),
+        left_grip: left.map(|l| sword_tf.transform_point(l)).or(shield_tf.map(|s| s.transform_point(SHIELD_GRIP))).or(torch_l.map(|t| t.0)).or(fist_l),
         // Кулак обхватывает рукоять/древко по оси оружия, щит — за горизонтальную ручку.
         right_axis: Some(sword_tf.rotation * Vec3::Y),
-        left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
+        left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(torch_l.map(|t| t.1)).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
     };
     let mut solved = rig::solve_pose(&input);
     // Если руки не дотягиваются до рукояти, меч придвигается к ним (только внешний вид,
@@ -1310,7 +1335,7 @@ fn animate_remote(
             *shield = shield_pose(&r.fighter.action, r.crouch, *shield, t * 1.5);
             shield_tf = Some(*shield);
         }
-        let motion = BodyMotion { crouch: r.crouch, walk_phase: r.walk_phase, walk: r.walk, speed: r.speed, pitch: r.pitch, time: now + r.id as f32 };
+        let motion = r.motion(now);
         let (solved_pose, sword_tf) = solve_fighter_body(&r.fighter, hilt, dir, &motion, shield_tf, now);
         if let Some(e) = rig_entity
             && let Ok(mut pose) = rigs.get_mut(e)

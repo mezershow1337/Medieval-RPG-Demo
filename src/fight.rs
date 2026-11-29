@@ -364,7 +364,7 @@ fn animate_view_sword(
     hints: Res<CombatHints>,
     mut cam_motion: Local<CamMotion>,
     mut smoothed: Local<Option<(Vec3, Quat)>>,
-    (work, fishing, mut rod_view): (Option<Res<crate::work_client::MyWork>>, Option<Res<crate::fishing_client::FishingHands>>, Option<ResMut<crate::fishing_client::RodView>>),
+    (work, fishing, mut rod_view, torch): (Option<Res<crate::work_client::MyWork>>, Option<Res<crate::fishing_client::FishingHands>>, Option<ResMut<crate::fishing_client::RodView>>, Option<Res<crate::torch::ViewTorchGrip>>),
 ) {
     let Ok((p, f, swimming)) = local.single() else { return };
     let dt = time.delta_secs();
@@ -442,6 +442,9 @@ fn animate_view_sword(
             Some((st.transform_point(right_grip), axis))
         } else if let Some(l) = left_grip {
             Some((st.transform_point(l), axis))
+        } else if let Some((g, a)) = torch.as_ref().and_then(|t| t.0) {
+            // Факел в левой руке (torch.rs ставит его и считает хват).
+            Some((g, a))
         } else if fists {
             let guard = matches!(f.fighter.action, Action::Windup { .. } | Action::Strike { .. } | Action::Recovery { .. });
             let fist = if guard { Vec3::new(-0.16, -0.08, -0.28) } else { Vec3::new(-0.2, -0.18, -0.3) };

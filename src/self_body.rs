@@ -305,6 +305,8 @@ fn animate_self_body(
             speed: b.speed,
             pitch: p.pitch,
             time: now,
+            // Факела в тени своего тела нет — и рука в тени не поднята.
+            torch: false,
         };
         let (pose, sword_tf) = solve_fighter_body(&f.fighter, hilt, dir, &motion, shield_tf, now);
         // Видимое тело — без наклона головы: взгляд вниз не заваливает грудь под камеру.

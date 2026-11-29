@@ -33,6 +33,8 @@ pub const ITEM_GRIPS: &[(&str, [f32; 2])] = &[
     ("steppe_curved_sword", [-0.0059, 0.0000]),
     ("straight_scythe", [0.0100, 0.0000]),
     ("throwing_axe", [0.0593, 0.0000]),
+    ("torch", [0.0057, -0.0001]),
+    ("torch_burnt", [0.0057, 0.0002]),
     ("war_hammer", [-0.0300, -0.0002]),
     ("war_pick", [-0.0650, 0.0000]),
 ];

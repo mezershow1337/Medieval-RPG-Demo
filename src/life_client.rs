@@ -99,7 +99,6 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     let leather = mat(Color::srgb(0.35, 0.18, 0.1), 0.7, 0.0);
     let wax = mat(Color::srgb(0.2, 0.12, 0.05), 0.5, 0.0);
     let bronze = mat(Color::srgb(0.62, 0.45, 0.24), 0.4, 0.8);
-    let flame = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.6, 0.2), emissive: LinearRgba::rgb(14.0, 6.0, 1.5), unlit: true, ..default() });
     let mut m = |mesh: Mesh| meshes.add(mesh);
     let at = |y: f32| Transform::from_xyz(0.0, y, 0.0);
     use std::collections::HashMap;
@@ -150,10 +149,7 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     );
     parts.insert(Prop::Basket, PropParts(vec![(m(Cylinder::new(0.16, 0.16).into()), wicker.clone(), at(-0.16)), (m(Torus::new(0.006, 0.012).into()), wicker.clone(), at(0.0))]));
     parts.insert(Prop::Cup, PropParts(vec![(m(Cylinder::new(0.04, 0.08).into()), clay.clone(), at(0.03))]));
-    parts.insert(
-        Prop::Torch,
-        PropParts(vec![(m(Cylinder::new(0.02, 0.55).into()), dark_wood.clone(), at(0.05)), (m(Sphere::new(0.07).into()), flame.clone(), at(0.36))]),
-    );
+    // Факел — модель предмета и огонь (torch.rs, вешает night_lights.rs).
     parts.insert(Prop::Book, PropParts(vec![(m(Cuboid::new(0.2, 0.05, 0.26).into()), leather.clone(), Transform::IDENTITY)]));
     parts.insert(
         Prop::Tablet,
