@@ -28,6 +28,9 @@ pub const MODEL_PATH: &str = "models/humans.glb";
 /// Доспехи игроков сверх тех, что носят враги (поддоспешник, перчатки, наручи, поножи,
 /// гребенчатый шлем): собирает `tools/models/build_armor.py` на том же скелете.
 pub const ARMOR_PATH: &str = "models/armor.glb";
+/// Щиты (овальный и круглый): сделаны в Blender по `tools/models/blender_shields.py`,
+/// грузятся последними и заменяют одноимённые старые щиты из humans.glb.
+pub const SHIELDS_PATH: &str = "models/shields.glb";
 
 // ---------------------------------------------------------------------------------------------
 // Кости
@@ -299,7 +302,12 @@ impl Outfit {
 
     /// Детали glb (скинованные на весь скелет), из которых собран персонаж.
     pub fn layers(&self) -> Vec<&'static str> {
-        let mut l = vec!["body.head", "body.hands", "eyes", "brows", "belt"];
+        // В перчатках кисти не рисуем: перчатка — тонкая оболочка той же кисти, и на сгибах
+        // пальцев кожа проступала сквозь неё пятнами.
+        let mut l = vec!["body.head", "eyes", "brows", "belt"];
+        if self.arms != ArmGear::Gloves {
+            l.insert(1, "body.hands");
+        }
         l.push(match self.tunic {
             Tunic::Byzantine => "tunic.byz",
             Tunic::Gothic => "tunic.goth",
@@ -527,7 +535,7 @@ impl CharacterModels {
 }
 
 fn load_models(mut commands: Commands, server: Res<AssetServer>) {
-    commands.insert_resource(ModelsHandle(vec![server.load(MODEL_PATH), server.load(ARMOR_PATH)]));
+    commands.insert_resource(ModelsHandle(vec![server.load(MODEL_PATH), server.load(ARMOR_PATH), server.load(SHIELDS_PATH)]));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1318,7 +1326,7 @@ mod tests {
             let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
             String::from_utf8_lossy(&glb[20..20 + len]).to_string()
         };
-        let json = json_of(MODEL_PATH) + &json_of(ARMOR_PATH);
+        let json = json_of(MODEL_PATH) + &json_of(ARMOR_PATH) + &json_of(SHIELDS_PATH);
         let mut names: Vec<String> = Outfit::for_actor(ActorKind::Player, 1).layers().iter().map(|s| s.to_string()).collect();
         for kind in ActorKind::ENEMIES {
             for id in 0..8 {

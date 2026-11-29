@@ -298,6 +298,17 @@ fn shot_tour(
                 Some((n, h)) => (n, h.trim().parse::<f64>().ok().map(|h| h * 3600.0)),
                 None => (name, None),
             };
+            // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
+            if let Some(rest) = cam.strip_prefix('@') {
+                let t: Vec<&str> = rest.split(',').map(str::trim).collect();
+                let p = crate::level::place_pos(t[0])?;
+                let d: Vec<f32> = t[1..].iter().filter_map(|v| v.parse().ok()).collect();
+                if d.len() != 6 {
+                    return None;
+                }
+                let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
+                return Some((name.trim(), at, tf));
+            }
             let t: Vec<&str> = cam.split(',').map(str::trim).collect();
             let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
             if f.len() != 6 {
@@ -434,8 +445,8 @@ fn spawn_remote_shield(p: &mut ChildSpawnerCommands, kind: ShieldKind) {
     p.spawn((RemoteShield, NeedsShield(kind), Transform::from_xyz(-0.42, 1.05, -0.1), Visibility::default()));
 }
 
-/// Где левая рука держит щит (ремни на обратной стороне).
-pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
+/// Где левая рука держит щит: поперечная рукоять за умбоном (shields.glb, обратная сторона).
+pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, 0.0, -0.012);
 
 fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot) {
     let pos: Vec3 = snap.pos.into();

@@ -229,7 +229,7 @@ fn view_shield_pose(action: &Action, raise: f32, time: f32) -> (Vec3, Quat) {
 
 /// Середина щита в блоке (пространство камеры): верхняя кромка (полвысоты щита над ней) —
 /// чуть ниже прицела.
-const SHIELD_BLOCK_POS: Vec3 = Vec3::new(-0.14, -0.57, -0.56);
+const SHIELD_BLOCK_POS: Vec3 = Vec3::new(-0.15, -0.515, -0.57);
 
 
 /// Какое оружие показано от первого лица.
@@ -371,6 +371,9 @@ fn tick_local(time: Res<Time>, mut local: Query<(&mut LocalPlayer, &mut LocalFig
 /// — серия снимков за один запуск: после `MRPG_FP_WARM` кадров (по умолчанию 170, пока
 /// собираются шейдеры) каждая поза держится `MRPG_FP_HOLD` кадров (12) и снимается в
 /// `MRPG_TOUR_DIR/fp_<номер>.png`, после последней игра закрывается.
+/// Снимки предметов в руке (`MRPG_FP_POSE` с `#Предмет`): оружие задаёт сам снимок, сервер его не перебивает.
+static SHOT_WEAPON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn fp_pose_for_shots(
     mut commands: Commands,
     mut local: Query<(&mut LocalFighter, &mut LocalPlayer)>,
@@ -388,16 +391,29 @@ fn fp_pose_for_shots(
         *frames += 1;
         let n = frames.saturating_sub(warm) / hold;
         let i = (n as usize).min(list.len() - 1);
-        if n as usize >= list.len() {
+        // Последний снимок пишется на диск через кадр-другой: выходим на целую выдержку позже.
+        if n as usize > list.len() {
             exit.write(AppExit::Success);
             return;
         }
-        let (pose, pitch) = list[i].split_once('@').unwrap_or((list[i], ""));
+        // `поза@наклон#Предмет` — для снимков всех предметов в руке за один запуск.
+        let (entry, item) = list[i].split_once('#').unwrap_or((list[i], ""));
+        if let Some(base) = crate::items::ItemBaseId::find(item.trim()) {
+            SHOT_WEAPON.store(true, std::sync::atomic::Ordering::Relaxed);
+            f.fighter.weapon = combat::WeaponKind::from_item_name(item.trim());
+            f.gear.main_hand = Some(base.0);
+            f.gear.holstered = false;
+        } else if item.trim() == "кулаки" {
+            SHOT_WEAPON.store(true, std::sync::atomic::Ordering::Relaxed);
+            f.fighter.weapon = combat::WeaponKind::Fists;
+            f.gear.main_hand = None;
+        }
+        let (pose, pitch) = entry.split_once('@').unwrap_or((entry, ""));
         spec = pose.to_string();
         if let Ok(pitch) = pitch.parse::<f32>() {
             p.pitch = pitch;
         }
-        if *frames >= warm && (*frames - warm) % hold == hold - 1 {
+        if (n as usize) < list.len() && *frames >= warm && (*frames - warm) % hold == hold - 1 {
             let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
             let path = format!("{dir}/fp_{i:02}.png");
             info!("снимок позы {spec}: {path}");
@@ -430,11 +446,12 @@ pub fn reconcile(local: &mut LocalFighter, snap: &ActorSnapshot) {
     }
     local.fighter.action_speed = snap.action_speed;
     local.finish = snap.finish;
-    if let Some(gear) = snap.gear {
+    let shot = SHOT_WEAPON.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(gear) = snap.gear.filter(|_| !shot) {
         local.gear = gear;
     }
     // Оружие меняем только вне удара, чтобы не сбить анимацию.
-    if snap.weapon != local.fighter.weapon && matches!(local.fighter.action, Action::Idle | Action::Guard { .. }) {
+    if !shot && snap.weapon != local.fighter.weapon && matches!(local.fighter.action, Action::Idle | Action::Guard { .. }) {
         local.fighter.weapon = snap.weapon;
     }
     let forced = matches!(snap.action, Action::Stagger { .. } | Action::Recoil { .. } | Action::Flinch { .. } | Action::GuardStagger { .. } | Action::Dead);
