@@ -45,6 +45,7 @@ const TREES: &[(PlantKind, &str, u32)] = &[
     (PlantKind::Fig, "fig", 2),
     (PlantKind::Shrub, "shrub", 3),
     (PlantKind::Fir, "fir", 3),
+    (PlantKind::Vine, "vine", 3),
 ];
 
 /// Фотосканы камней (Poly Haven, CC0), `models/rocks/<id>.glb`.
@@ -188,12 +189,15 @@ fn load_vegetation(mut commands: Commands, server: Res<AssetServer>, mut images:
         for v in 0..n {
             let id = format!("{name}_{v}");
             trees.push((kind, id.clone(), server.load(format!("models/vegetation/{id}.glb"))));
-            impostors.insert(id.clone(), load_image(&mut images, &format!("textures/vegetation/{id}_imp.png"), true, true));
+            // У лозы импостора нет: вдали её рисует облегчённая листва (виноградник видят сверху).
+            if kind != PlantKind::Vine {
+                impostors.insert(id.clone(), load_image(&mut images, &format!("textures/vegetation/{id}_imp.png"), true, true));
+            }
         }
     }
     let rocks = ROCKS.iter().map(|r| (r.to_string(), server.load(format!("models/rocks/{r}.glb")))).collect();
     let mut atlases = HashMap::new();
-    for a in ["broadleaf", "pine", "scale", "bough", "grass"] {
+    for a in ["broadleaf", "pine", "scale", "bough", "grass", "vine"] {
         atlases.insert(a, load_image(&mut images, &format!("textures/vegetation/{a}_atlas.png"), true, true));
     }
     let bark = (
@@ -214,10 +218,33 @@ struct TreeModel {
     height: f32,
     lod0: (Handle<Mesh>, Handle<Mesh>),
     lod1: (Handle<Mesh>, Handle<Mesh>),
-    imp: Handle<Mesh>,
+    /// У лозы импостора нет.
+    imp: Option<Handle<Mesh>>,
+    /// Грозди лозы (ближний и дальний LOD).
+    fruit: Option<(Handle<Mesh>, Handle<Mesh>)>,
     bark: Handle<FoliageMaterial>,
     leaf: Handle<FoliageMaterial>,
     imp_mat: Handle<FoliageMaterial>,
+}
+
+/// Гроздь на лозе: сорт и очередь сбора (`vineyard_client` показывает и прячет грозди по
+/// времени года и ходу сбора).
+#[derive(Component, Clone, Copy, Debug)]
+pub struct VineFruit {
+    pub white: bool,
+    /// Ряд в очереди сбора (`vineyard::rows()`), 255 — лоза не на клере (обирают к концу сбора).
+    pub rank: u8,
+    /// Лоза в ряду (от восточного конца) и сколько лоз в ряду.
+    pub k: u8,
+    pub n: u8,
+}
+
+/// Материалы гроздей: зелёные (до августа), спелые чёрные и белые.
+#[derive(Resource, Clone)]
+pub struct VineFruitMaterials {
+    pub unripe: Handle<FoliageMaterial>,
+    pub red: Handle<FoliageMaterial>,
+    pub white: Handle<FoliageMaterial>,
 }
 
 struct RockModel {
@@ -243,6 +270,8 @@ fn look(kind: PlantKind) -> (&'static str, Color, [f32; 3]) {
         // Хвоя в бору тёмная, с сизым отливом; затенение кроны — в цвете вершин модели.
         PlantKind::Fir => ("bough", Color::srgb(0.66, 0.58, 0.64), [0.74, 0.72, 0.74]),
         PlantKind::Rock => ("broadleaf", Color::WHITE, [1.0, 1.0, 1.0]),
+        // Лоза: старая кора бурая, волокнистая; лист — атлас виноградных листьев.
+        PlantKind::Vine => ("vine", Color::srgb(0.92, 0.95, 0.82), [1.05, 0.92, 0.82]),
     }
 }
 
@@ -257,6 +286,8 @@ fn crown_of(kind: PlantKind) -> Option<(f32, f32)> {
         PlantKind::Cypress => Some((0.7, 4.6)),
         PlantKind::Fig => Some((0.85, 2.8)),
         PlantKind::Shrub => Some((0.8, 0.8)),
+        // Куст лозы — «шар» вокруг подвязки к колу.
+        PlantKind::Vine => Some((0.55, 1.0)),
         PlantKind::Fir | PlantKind::Rock => None,
     }
 }
@@ -266,6 +297,7 @@ fn crown_of(kind: PlantKind) -> Option<(f32, f32)> {
 fn shade_of(kind: PlantKind) -> f32 {
     match kind {
         PlantKind::Cypress => 0.3,
+        PlantKind::Vine => 0.55,
         PlantKind::Fir | PlantKind::Rock => 0.0,
         _ => 1.0,
     }
@@ -339,6 +371,11 @@ fn smooth_bark(mesh: &mut Mesh) {
     }
     let out: Vec<[f32; 3]> = pos.iter().zip(&nrm).map(|(p, n)| sum[&key(p)].try_normalize().unwrap_or(Vec3::from(*n)).to_array()).collect();
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, out);
+}
+
+/// Ближние грозди видны там же, где ближняя листва.
+fn near_fruit(d0: f32) -> VisibilityRange {
+    VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false }
 }
 
 /// Во сколько раз притушить импостор, чтобы он совпал с живой кроной: у лиственных запечённая
@@ -432,10 +469,24 @@ fn spawn_plants(
             continue;
         };
         let m = |suffix: &str| mesh_named(gltf, &gltf_meshes, &format!("{id}_{suffix}"));
-        let (Some(b0), Some(l0), Some(b1), Some(l1), Some(imp)) = (m("lod0_bark"), m("lod0_leaf"), m("lod1_bark"), m("lod1_leaf"), m("imp")) else {
+        let imp = m("imp");
+        let (Some(b0), Some(l0), Some(b1), Some(l1)) = (m("lod0_bark"), m("lod0_leaf"), m("lod1_bark"), m("lod1_leaf")) else {
             warn!("в модели {id} не все LOD");
             continue;
         };
+        if imp.is_none() && *kind != PlantKind::Vine {
+            warn!("в модели {id} нет импостора");
+            continue;
+        }
+        // Грозди — шейдером листвы: без второго UV (ветер) его конвейер не собирается, и
+        // кадр так и не дорисовывается (снимки экрана не сохраняются) — лучше без гроздей.
+        let fruit = m("lod0_fruit").zip(m("lod1_fruit")).filter(|(a, c)| {
+            let ok = [a, c].iter().all(|h| meshes.get(*h).is_some_and(|me| me.attribute(Mesh::ATTRIBUTE_UV_1).is_some()));
+            if !ok {
+                warn!("у гроздей {id} нет второго UV (ветра) — грозди не рисуем");
+            }
+            ok
+        });
         for h in [&b0, &b1] {
             if let Some(mut mesh) = meshes.get_mut(h) {
                 smooth_bark(&mut mesh);
@@ -476,6 +527,7 @@ fn spawn_plants(
             lod0: (b0, l0),
             lod1: (b1, l1),
             imp,
+            fruit,
             bark: bark_mats[kind].clone(),
             leaf: leaf_mats[kind].clone(),
             imp_mat,
@@ -502,6 +554,25 @@ fn spawn_plants(
         rocks.push(RockModel { size, lod0: p0.mesh.clone(), lod1: p1.mesh.clone(), mat: standard.add(sm) });
     }
 
+    // Грозди: ягоды с восковым налётом (матовые, с мягким бликом); оттенок вершин — яркость ягоды.
+    let mut fruit_mat = |c: Color, rough: f32, reflect: f32, trans: f32| {
+        let mut m = foliage_material(
+            StandardMaterial { base_color: c, perceptual_roughness: rough, reflectance: reflect, diffuse_transmission: trans, ..default() },
+            WindKind::Leaves,
+        );
+        // Ягоды не трепещут, как листья: только качаются вместе с побегом.
+        m.extension.wind.z = 0.0;
+        let h = foliage.add(m);
+        wind.0.push((h.clone(), WindKind::Leaves));
+        h
+    };
+    let fruit_mats = VineFruitMaterials {
+        unripe: fruit_mat(Color::srgb(0.42, 0.56, 0.2), 0.38, 0.4, 0.1),
+        red: fruit_mat(Color::srgb(0.2, 0.12, 0.25), 0.5, 0.45, 0.0),
+        white: fruit_mat(Color::srgb(0.68, 0.66, 0.3), 0.42, 0.4, 0.2),
+    };
+    commands.insert_resource(fruit_mats.clone());
+
     let mut counts: HashMap<PlantKind, usize> = HashMap::new();
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
@@ -514,14 +585,20 @@ fn spawn_plants(
             commands.spawn((Mesh3d(r.lod1.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 40.0..50.0, end_margin: far..far + 20.0, use_aabb: false }));
             continue;
         }
+        let dbg = std::env::var("MRPG_VINE_DBG").unwrap_or_default();
+        if plant.kind == PlantKind::Vine && dbg == "novine" {
+            continue;
+        }
         let Some(list) = models.get(&plant.kind).filter(|l| !l.is_empty()) else { continue };
-        let m = &list[plant.variant as usize % list.len()];
-        let s = plant.height / m.height;
+        let model = if plant.kind == PlantKind::Vine { plant.variant & 3 } else { plant.variant };
+        let m = &list[model as usize % list.len()];
+        // У лозы `height` — масштаб модели: подвязка побегов должна прийтись на верх кола.
+        let (s, height) = if plant.kind == PlantKind::Vine { (plant.height, plant.height * m.height) } else { (plant.height / m.height, plant.height) };
         // Высокая ель стройнее низкой: растёт вверх, а не вширь.
         let slim = if plant.kind == PlantKind::Fir { 1.0 - 0.25 * ((plant.height - 10.0) / 14.0).clamp(0.0, 1.0) } else { 1.0 };
         let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s * slim, s, s * slim));
         // Дальности LOD растут с размером растения: кусты переходят на импостор раньше деревьев.
-        let k = (plant.height / 8.0).clamp(0.35, 1.5);
+        let k = (height / 8.0).clamp(0.35, 1.5);
         let (d0, d1, d2) = (40.0 * k, 120.0 * k, 900.0 * k.min(1.0));
         let near = VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false };
         let mid = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
@@ -533,12 +610,24 @@ fn spawn_plants(
         if m.kind == PlantKind::Shrub {
             leaf.insert(NotShadowCaster);
         }
-        if m.kind == PlantKind::Shrub {
-            // Кусты часто видны сверху (с холма, со стены), а импостер — плоский крест и сверху
+        if let Some((f0, f1)) = m.fruit.as_ref().filter(|_| dbg != "nofruit") {
+            let v = plant.variant;
+            let tag = VineFruit { white: v & 4 != 0, rank: (v >> 8) as u8, k: (v >> 16) as u8, n: (v >> 24) as u8 };
+            let mat = if tag.white { fruit_mats.white.clone() } else { fruit_mats.red.clone() };
+            // Дальние грозди — без тени: мелочь, а теней от тысячи лоз много.
+            let fruit_far = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
+            commands.spawn((Mesh3d(f0.clone()), MeshMaterial3d(mat.clone()), t, near_fruit(d0), tag));
+            commands.spawn((Mesh3d(f1.clone()), MeshMaterial3d(mat), t, fruit_far, NotShadowCaster, tag));
+        }
+        match &m.imp {
+            // Кусты и лозы часто видны сверху (с холма, со стены), а импостер — плоский крест и сверху
             // превращается в тёмную кляксу. Вдали у куста остаётся облегчённая листва (~450 треугольников).
-            commands.spawn((Mesh3d(m.lod1.1.clone()), MeshMaterial3d(m.leaf.clone()), t, far, NotShadowCaster));
-        } else {
-            commands.spawn((Mesh3d(m.imp.clone()), MeshMaterial3d(m.imp_mat.clone()), t, far, NotShadowCaster));
+            Some(imp) if m.kind != PlantKind::Shrub => {
+                commands.spawn((Mesh3d(imp.clone()), MeshMaterial3d(m.imp_mat.clone()), t, far, NotShadowCaster));
+            }
+            _ => {
+                commands.spawn((Mesh3d(m.lod1.1.clone()), MeshMaterial3d(m.leaf.clone()), t, far, NotShadowCaster));
+            }
         }
     }
     info!("Растительность: {:?} за {:.2} с", counts, started.elapsed().as_secs_f32());
@@ -862,7 +951,7 @@ mod tests {
         for r in ROCKS {
             assert!(root.join(format!("models/rocks/{r}.glb")).exists(), "нет камня {r}");
         }
-        for a in ["broadleaf", "pine", "scale", "bough", "grass"] {
+        for a in ["broadleaf", "pine", "scale", "bough", "grass", "vine"] {
             assert!(root.join(format!("textures/vegetation/{a}_atlas.png")).exists());
         }
     }

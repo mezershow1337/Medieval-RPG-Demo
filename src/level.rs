@@ -32,7 +32,7 @@ pub fn road_distance(x: f32, z: f32) -> f32 {
 
 /// Голая земля без травы: кострища и натоптанные тропы рудника, площадка порта под обрывом.
 pub fn bare_ground(x: f32, z: f32) -> bool {
-    city::outside::mines::bare_ground(Vec2::new(x, z)) || terrain::port_ground(x, z)
+    city::outside::mines::bare_ground(Vec2::new(x, z)) || terrain::port_ground(x, z) || city::outside::vineyard::bare(Vec2::new(x, z))
 }
 
 use crate::collision::{Aabb, HeightField, LevelColliders};
@@ -193,6 +193,10 @@ pub enum PlantKind {
     Fir,
     /// Глыба известняка (фотоскан).
     Rock,
+    /// Виноградная лоза на колу. `variant`: биты 0–1 — модель, бит 2 — сорт (0 — чёрный,
+    /// 1 — белый), биты 8–15 — ряд в очереди сбора (255 — не на клере), 16–23 — лоза в ряду,
+    /// 24–31 — лоз в ряду (см. `vineyard_client`).
+    Vine,
 }
 
 /// Где стоит растение: основание, высота (м), поворот и номер варианта модели.
