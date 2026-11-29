@@ -111,7 +111,8 @@ fn islands(n: &Near, p: Vec2) -> f32 {
             let strip = (0.16 + 0.1 * fbm(p.x * 0.9, p.y * 0.9, 7303) - n.across) * 2.0;
             let median = strip - (0.47 - run).max(0.0) * 14.0;
             // Островки и «укусы» травы с краёв: дорогу тут давно не подновляли.
-            let blob = (fbm(p.x * 0.21, p.y * 0.21, 7307) + 0.18 * fbm(p.x * 0.9, p.y * 0.9, 7309) - 0.66) * 7.0;
+            // Поперёк всей дороги трава не встаёт (ездят же), поэтому к оси островки сходят на нет.
+            let blob = (fbm(p.x * 0.21, p.y * 0.21, 7307) + 0.18 * fbm(p.x * 0.9, p.y * 0.9, 7309) - 0.66) * 7.0 - (0.5 - n.across).max(0.0) * 16.0;
             // Мелкие выщербины травы по кромке — и у ворот тоже: края никто не ровнял.
             let bite = (n.across - 0.86 + (fbm(p.x * 0.45, p.y * 0.45, 7323) - 0.5) * 0.55) * 5.0;
             (median.max(blob) - (1.0 - kept) * 3.0).max(bite)
@@ -365,6 +366,7 @@ mod tests {
     fn print_road_islands() {
         let m = road_mask().unwrap();
         println!("плиток {}×{}, с дорогами {}, от {}", m.tiles.0, m.tiles.1, m.data.len(), m.origin);
+        println!("термы {:?}", crate::level::place_pos("thermae"));
         for s in city::outside::road_specs().iter().filter(|s| s.kind == RoadKind::Cart).take(3) {
             for w in s.pts.windows(2) {
                 let (a, c) = (w[0], w[1]);
