@@ -1331,8 +1331,32 @@ pub fn hand_mill(b: &mut Builder, p: Vec3) {
 /// которым её раньше рисовали). Волокна идут вдоль, а не по осям мира, как у досок: тонкие
 /// косые брусья с фото досок выглядели мраморными.
 pub fn pole(b: &mut Builder, a: Vec3, c: Vec3, r: f32) {
-    let seed = ((a.x * 31.0 + a.z * 17.0 + c.y * 7.0) as i32 as u32) ^ 0x9E37;
-    log(b, a, c, r * 1.04, r * 0.9, seed);
+    log(b, a, c, r * 1.04, r * 0.9, pole_seed(a, c));
+}
+
+fn pole_seed(a: Vec3, c: Vec3) -> u32 {
+    ((a.x * 31.0 + a.z * 17.0 + c.y * 7.0) as i32 as u32) ^ 0x9E37
+}
+
+/// Ось жерди [`pole`] от `a` до `c` в доле `t` длины — с её изгибом: за прямую a→c не цеплять
+/// подвешенное (шнуры не доставали до кривой жерди и висели в воздухе).
+pub fn pole_at(a: Vec3, c: Vec3, t: f32) -> Vec3 {
+    log_center(a, c, pole_seed(a, c), t)
+}
+
+fn log_bow(a: Vec3, c: Vec3, seed: u32) -> Vec3 {
+    let len = a.distance(c);
+    let d = (c - a) / len.max(1e-4);
+    let up = if d.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let s = d.cross(up).normalize();
+    let w = s.cross(d);
+    let mut rng = Rng::new(seed.wrapping_mul(7919).wrapping_add(17));
+    let ba = rng.range(0.0, TAU);
+    (s * ba.cos() + w * ba.sin()) * len * rng.range(0.005, 0.014)
+}
+
+fn log_center(a: Vec3, c: Vec3, seed: u32, t: f32) -> Vec3 {
+    a.lerp(c, t) + log_bow(a, c, seed) * (std::f32::consts::PI * t).sin()
 }
 
 /// Бревно от `a` до `c` (радиус у комля `r0`, у вершины `r1`): чуть кривое, неровное, с торцами.

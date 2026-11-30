@@ -466,7 +466,9 @@ fn camp(b: &mut Builder) {
     let fire = g(c.x - 2.0, c.y + 3.0);
     campfire(b, fire);
     kit::tripod_cauldron(b, fire);
+    // Поленница на склоне — по нижнему углу: от середины её угол висел на треть метра.
     let wp = g(c.x - 9.0, c.y - 4.0);
+    let wp = Vec3::new(wp.x, [(-1.3f32, -0.4f32), (1.3, -0.4), (-1.3, 0.4), (1.3, 0.4)].iter().map(|&(dx, dz)| ground_y(wp.x + dx, wp.z + dz)).fold(wp.y, f32::min) - 0.02, wp.z);
     b.placed(wp, |t| kit::woodpile(t, Rect::new(-1.3, -0.4, 1.3, 0.4), 0.85));
     // Пастушьи посохи у стены хижины.
     let staff = g(hut.x1 + 0.3, hut.z1 - 0.8);

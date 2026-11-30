@@ -426,10 +426,10 @@ pub fn hanging_cloth(b: &mut Builder, mat: Mat, top: Vec3, side: Vec3, out: Vec3
 pub fn hanging_bunches(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
     kit::pole(b, a, c, 0.025);
     for k in 0..n {
-        let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
+        // Точка на оси самой жерди (kit::pole слегка кривая — от прямой a→c шнур не доставал).
+        let q = kit::pole_at(a, c, (k as f32 + 0.5) / n as f32);
         let mat = [Mat::HerbGreen, Mat::Plaster, Mat::HerbSilver, Mat::PetalYellow][k % 4];
-        // Шнур начинается внутри жерди (kit::pole слегка кривая — от прямой a→c не доставал).
-        b.mesh(Mat::Rope).beam(q + Vec3::Y * 0.04, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
+        b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
         b.mesh(mat).lathe(q - Vec3::Y * 0.55, &[(0.0, 0.0), (0.07, 0.08), (0.05, 0.25), (0.0, 0.3)], 6);
     }
 }

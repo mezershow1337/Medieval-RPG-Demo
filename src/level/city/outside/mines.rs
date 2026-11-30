@@ -705,7 +705,9 @@ fn knoll_dressing(b: &mut Builder, rng: &mut Rng) {
     path_ribbon(b, &roast_trail(), 1.2);
     // Крепёжный лес у устья: штабель окорённых стоек на подкладках.
     // Стоит на полу площадки (он ниже рельефа карты высот — вырез в горке), а не на рельефе.
-    let ts = Vec3::new(mx - 6.2, models::yard_y(mx - 6.2, fz - 3.6), fz - 3.6);
+    // По нижнему из концов подкладок: от середины на уклоне площадки край висел на 12 см.
+    let ty = [(-1.1f32, -0.75f32), (1.1, -0.75), (-1.1, 0.75), (1.1, 0.75)].iter().map(|&(dx, dz)| models::yard_y(mx - 6.2 + dx, fz - 3.6 + dz)).fold(f32::MAX, f32::min);
+    let ts = Vec3::new(mx - 6.2, ty - 0.03, fz - 3.6);
     b.at(ts.x, ts.z);
     for sx in [-1.1f32, 1.1] {
         models::log(b, ts + Vec3::new(sx, 0.07, -0.75), ts + Vec3::new(sx, 0.07, 0.75), 0.075, 0.07, 3000 + (sx > 0.0) as u32);
