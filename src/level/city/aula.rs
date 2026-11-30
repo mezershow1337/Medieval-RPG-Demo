@@ -8,7 +8,7 @@ use super::kit::{self, Op, Rect};
 use super::public::column;
 use super::*;
 use crate::collision::Aabb;
-use crate::level::Role;
+use crate::level::{MeshBuilder as Mb, Role};
 use std::f32::consts::{PI, TAU};
 
 /// Наружные грани стен зала (на месте прежнего горреума у северной стены цитадели).
@@ -131,36 +131,95 @@ pub fn hall(b: &mut Builder) {
         b.invisible.push(Aabb::new(q - Vec3::new(0.55, 0.0, 0.55), q + Vec3::new(0.55, APSE_H, 0.55)));
     }
 
-    // --- Полы: мраморные плиты (opus sectile залов претории), кайма тёмного камня;
-    // трибунал — мрамор.
-    b.decor([inner.x0, 0.0, inner.z0], [inner.x1, 0.03, inner.z1], Mat::Marble);
-    let m = b.mesh(Mat::DarkStone);
+    // --- Полы: крупные плиты проконнесского мрамора вперевязку (свой материал из Blender),
+    // кайма тёмного камня; трибунал — те же плиты. Пол — сетка вершин с контактной тенью:
+    // у стен, под скамьями, у ножек кресла, стола, стягов и светильников мрамор темнее.
+    let df = dais_front();
+    let step = crate::daily_life::CELL;
+    let seat = Vec3::new(ac.x, DAIS_H, ac.z - 1.0);
+    let table = Rect::new(cx + 1.2, ac.z - 1.3, cx + 2.2, ac.z - 0.6);
+    let (desk, _) = secretary_desk();
+    let desk_r = Rect::new(desk.x + 0.4, desk.z - 0.55, desk.x + 1.0, desk.z + 0.55);
+    let chest_r = Rect::new(inner.x0 + 0.25, df - 0.05, inner.x0 + 0.85, df + 0.95);
+    let benches: Vec<Rect> = [inner.x0 + 0.6, inner.x1 - 0.6]
+        .iter()
+        .flat_map(|x| (0..2).map(move |k| Rect::new(x - 0.22, df + 2.0 + k as f32 * 3.6, x + 0.22, df + 4.8 + k as f32 * 3.6)))
+        .collect();
+    let lights_floor = [-1.0f32, 1.0].map(|s| Vec3::new(cx + s * 3.0, 0.0, df + 1.3));
+    let light_dais = Vec3::new(cx - 1.8, DAIS_H, ac.z - 1.0);
+    let cols = [-1.0f32, 1.0].map(|s| Vec2::new(cx + s * 3.9, h.z0 + t + 0.45));
+    let dais = Rect::new(cx - 3.6, h.z0 + t, cx + 3.6, df);
+    let steps = [Rect::new(cx - 2.4, df, cx + 2.4, df + step), Rect::new(cx - 2.4, df + step, cx + 2.4, df + 2.0 * step)];
+    let mut floor_occ = vec![
+        Occ::Walls(inner, 0.55, 1.0),
+        Occ::Rect(dais, 0.45, 0.35),
+        Occ::Rect(steps[1], 0.3, 0.22),
+        Occ::Rect(chest_r, 0.75, 0.4),
+        Occ::Rect(desk_r, 0.5, 0.45),
+    ];
+    floor_occ.extend(benches.iter().map(|r| Occ::Rect(*r, 0.55, 0.42)));
+    floor_occ.extend(lights_floor.iter().map(|p| Occ::Disc(Vec2::new(p.x, p.z), 0.2, 0.6, 0.32)));
+    floor_occ.extend(cols.iter().map(|c| Occ::Disc(*c, 0.3, 0.55, 0.45)));
+    // Стража у дверей и проситель стоят на своих местах подолгу — под ногами чуть темнее.
+    floor_occ.push(Occ::Disc(Vec2::new(petitioner_spot().x, petitioner_spot().z), 0.1, 0.25, 0.3));
+    floor_occ.push(Occ::Disc(Vec2::new(desk.x, desk.z), 0.12, 0.3, 0.3));
+    floor_grid(b, Mat::HallFloor, inner, 0.02, 0.2, |_| 1.0, &floor_occ);
+    let mut band = Mb::default();
     for (lo, hi) in [
         ([inner.x0, 0.0, inner.z0], [inner.x1, 0.035, inner.z0 + 0.5]),
         ([inner.x0, 0.0, inner.z1 - 0.5], [inner.x1, 0.035, inner.z1]),
         ([inner.x0, 0.0, inner.z0], [inner.x0 + 0.5, 0.035, inner.z1]),
         ([inner.x1 - 0.5, 0.0, inner.z0], [inner.x1, 0.035, inner.z1]),
     ] {
-        m.cuboid(Vec3::from(lo), Vec3::from(hi));
+        band.cuboid(Vec3::from(lo), Vec3::from(hi));
     }
+    // Кайма и так тёмная: полная тень у стены делала её чёрной щелью.
+    band.occlude_from(0, |p| 0.45 * occlusion(p, &floor_occ));
+    b.mesh(Mat::DarkStone).append(band);
     // Ковровая дорожка от двери к ступеням.
     super::interior::rug(b, Rect::new(cx - 0.9, dais_front() + 1.1, cx + 0.9, inner.z1 - 0.7), Mat::Rug);
 
     // --- Трибунал: полукруг в апсиде, проход под аркой и передняя часть в зале; две ступени.
-    let df = dais_front();
     let marble = Mat::Marble;
-    b.mesh(marble).lathe_arc(ac, &[(0.0, DAIS_H), (APSE_R, DAIS_H)], PI, TAU, 16, false);
+    let slabs = Mat::HallFloor;
     // Коробки трибунала (они же пол для ходьбы).
     let steps_r = [(3.0, 1.2), (2.65, 1.9), (2.0, 2.5), (1.1, 2.9)];
     for (hw, back) in steps_r {
-        b.solid([cx - hw, 0.0, ac.z - back], [cx + hw, DAIS_H, ac.z], marble);
+        b.solid([cx - hw, 0.0, ac.z - back], [cx + hw, DAIS_H, ac.z], slabs);
     }
-    b.solid([cx - 2.9, 0.0, ac.z], [cx + 2.9, DAIS_H, h.z0 + t], marble);
-    b.solid([cx - 3.6, 0.0, h.z0 + t], [cx + 3.6, DAIS_H, df], marble);
+    b.solid([cx - 2.9, 0.0, ac.z], [cx + 2.9, DAIS_H, h.z0 + t], slabs);
+    b.solid([cx - 3.6, 0.0, h.z0 + t], [cx + 3.6, DAIS_H, df], slabs);
     // Две ступени по 13 см с проступью в клетку сетки (0,5 м).
-    let step = crate::daily_life::CELL;
-    b.solid([cx - 2.4, 0.0, df], [cx + 2.4, DAIS_H * 2.0 / 3.0, df + step], marble);
-    b.solid([cx - 2.4, 0.0, df + step], [cx + 2.4, DAIS_H / 3.0, df + 2.0 * step], marble);
+    b.solid([cx - 2.4, 0.0, df], [cx + 2.4, DAIS_H * 2.0 / 3.0, df + step], slabs);
+    b.solid([cx - 2.4, 0.0, df + step], [cx + 2.4, DAIS_H / 3.0, df + 2.0 * step], slabs);
+    // Верх трибунала — сетка плит с контактной тенью поверх коробок (они под ней невидимы):
+    // полукруг апсиды, проход и передняя часть.
+    let top_shape = |p: Vec3| -> f32 {
+        let q = Vec2::new(p.x, p.z);
+        let apse = ((q - Vec2::new(ac.x, ac.z)).length() - APSE_R).max(q.y - ac.z);
+        let pass = rect_sdf(q, Rect::new(cx - 2.9, ac.z - 0.01, cx + 2.9, h.z0 + t + 0.01));
+        -apse.min(pass).min(rect_sdf(q, dais))
+    };
+    let thr = throne_footprint(seat);
+    let mut dais_occ = vec![
+        Occ::Ring(Vec2::new(ac.x, ac.z), APSE_R, 0.55, 0.6),
+        Occ::Rect(Rect::new(inner.x0, h.z0, cx - 2.9, h.z0 + t), 0.5, 0.6),
+        Occ::Rect(Rect::new(cx + 2.9, h.z0, inner.x1, h.z0 + t), 0.5, 0.6),
+        Occ::Rect(thr.0, 0.8, 0.55),
+        Occ::Rect(thr.1, 0.7, 0.32),
+        Occ::Rect(table, 0.8, 0.5),
+        Occ::Disc(Vec2::new(light_dais.x, light_dais.z), 0.2, 0.6, 0.32),
+    ];
+    dais_occ.extend([-1.0f32, 1.0].map(|s| Occ::Disc(Vec2::new(cx + s * 1.25, ac.z - 2.3), 0.2, 0.6, 0.35)));
+    dais_occ.extend(throne_guards().map(|g| Occ::Disc(Vec2::new(g.x, g.z), 0.12, 0.4, 0.35)));
+    dais_occ.extend(cols.iter().map(|c| Occ::Disc(*c, 0.3, 0.55, 0.45)));
+    for s in [-1.0f32, 1.0] {
+        dais_occ.push(Occ::Rect(Rect::new(cx + s * 3.0 - 0.03, h.z0 + t + 0.22, cx + s * 3.0 + 0.03, h.z0 + t + 1.42), 0.35, 0.15));
+    }
+    floor_grid(b, slabs, Rect::new(cx - APSE_R - 0.6, ac.z - APSE_R, cx + 3.6, df), DAIS_H + 0.003, 0.15, top_shape, &dais_occ);
+    // Проступи ступеней: у подступенка выше — тень в углу.
+    floor_grid(b, slabs, steps[0], DAIS_H * 2.0 / 3.0 + 0.003, 0.125, |_| 1.0, &[Occ::Rect(dais, 0.4, 0.18)]);
+    floor_grid(b, slabs, steps[1], DAIS_H / 3.0 + 0.003, 0.125, |_| 1.0, &[Occ::Rect(steps[0], 0.4, 0.18)]);
     // Профилированный край помоста (полка) и тонкий бронзовый барьер по бокам ступеней.
     b.mesh(marble).cuboid(Vec3::new(cx - 3.65, DAIS_H - 0.06, df - 0.02), Vec3::new(cx + 3.65, DAIS_H, df + 0.05));
     for s in [-1.0f32, 1.0] {
@@ -180,50 +239,30 @@ pub fn hall(b: &mut Builder) {
     }
 
     // --- Кресло комита (кафедра судьи) с подножием и подушкой, позади — завеса.
-    throne(b, Vec3::new(ac.x, DAIS_H, ac.z - 1.0));
-    // Завеса (вела) по стене апсиды за креслом: шерсть, крашенная мареной, на бронзовом пруте.
-    let rod_y = 3.4;
-    let curtain: Vec<Vec3> = (0..=10).map(|k| {
-        let a = PI + 0.35 + (PI - 0.7) * k as f32 / 10.0;
-        ac + Vec3::new(a.cos() * (APSE_R - 0.12), rod_y, a.sin() * (APSE_R - 0.12))
-    }).collect();
-    b.mesh(Mat::Bronze).beam_path(&curtain, 0.018, 0.018, Vec3::Y);
-    for w in curtain.windows(2) {
-        let (p, q) = (w[0], w[1]);
-        let mid = (p + q) / 2.0;
-        let n = Vec3::new(ac.x - mid.x, 0.0, ac.z - mid.z).normalize() * 0.06;
-        // Складки: середина пролёта чуть отступает от стены.
-        let top = [p, mid + n, q];
-        let m = b.mesh(Mat::Rug);
-        for k in 0..2 {
-            let (a, c) = (top[k], top[k + 1]);
-            let (a0, c0) = (Vec3::new(a.x, DAIS_H + 0.02, a.z), Vec3::new(c.x, DAIS_H + 0.02, c.z));
-            m.quad([a0, c0, c, a], Vec3::new(ac.x - (a.x + c.x) / 2.0, 0.0, ac.z - (a.z + c.z) / 2.0));
-        }
-    }
+    throne(b, seat);
+    // Завеса (velum) по всей стене апсиды от откоса до откоса: шерсть, крашенная мареной, с
+    // медальонами; висит складками на кольцах бронзового прута, над ним — мраморный карниз.
+    apse_curtain(b, ac);
     // Знамёна гарнизона по сторонам трибунала.
     for s in [-1.0f32, 1.0] {
         vexillum(b, Vec3::new(cx + s * 1.25, DAIS_H, ac.z - 2.3));
     }
-    // Стол с кодициллами под красным покровом и подсвечниками — справа от кресла.
-    insignia_table(b, Rect::new(cx + 1.2, ac.z - 1.3, cx + 2.2, ac.z - 0.6));
+    // Стол с кодициллами под покровом и подсвечниками — справа от кресла.
+    insignia_table(b, table);
     // Конторка секретаря у края трибунала.
-    let (desk, _) = secretary_desk();
-    super::interior::desk_codex(b, Rect::new(desk.x + 0.4, desk.z - 0.55, desk.x + 1.0, desk.z + 0.55));
+    super::interior::desk_codex(b, desk_r);
     b.loot(crate::items::LootTableId::Library);
-    super::interior::chest(b, Rect::new(inner.x0 + 0.25, df - 0.05, inner.x0 + 0.85, df + 0.95), "Ларь с прошениями");
+    super::interior::chest(b, chest_r, "Ларь с прошениями");
 
     // --- Скамьи просителей вдоль стен, светильники, поликандила.
-    for x in [inner.x0 + 0.6, inner.x1 - 0.6] {
-        for k in 0..2 {
-            let z0 = df + 2.0 + k as f32 * 3.6;
-            kit::bench(b, Rect::new(x - 0.22, z0, x + 0.22, z0 + 2.8));
-        }
+    for r in &benches {
+        kit::bench(b, *r);
     }
-    for s in [-1.0f32, 1.0] {
-        super::interior::lampstand(b, Vec3::new(cx + s * 3.0, 0.0, df + 1.3), true);
+    // Бронзовые канделябры: два у ступеней, один на трибунале слева от кресла.
+    for p in lights_floor {
+        candelabrum(b, p, 1.75, true);
     }
-    super::interior::lampstand(b, Vec3::new(cx - 1.8, DAIS_H, ac.z - 1.0), false);
+    candelabrum(b, light_dais, 1.5, true);
     super::public::polycandelon(b, Vec3::new(cx, 4.6, h.cz() + 0.4), HALL_H - 0.4);
     super::public::polycandelon(b, Vec3::new(cx, 4.9, h.cz() + 4.0), HALL_H - 0.4);
     b.lamp(Vec3::new(ac.x, 3.2, ac.z - 1.6), Color::srgb(1.0, 0.74, 0.45), 14_000.0, 8.0);
@@ -264,6 +303,276 @@ pub fn hall(b: &mut Builder) {
     }
     let (desk, yaw) = secretary_desk();
     b.resident(desk, yaw, Role::Secretary);
+}
+
+/// Что заслоняет пол от рассеянного света (для контактной тени, см. [`occlusion`]): форма,
+/// сила тени под самим предметом (0..1) и ширина полутени вокруг, м.
+#[derive(Clone, Copy)]
+enum Occ {
+    /// Предмет с прямоугольным следом (скамья, ларь, кресло, ступень выше).
+    Rect(Rect, f32, f32),
+    /// Круглый след: центр, радиус.
+    Disc(Vec2, f32, f32, f32),
+    /// Стены вокруг прямоугольника пола: тень у их подножия.
+    Walls(Rect, f32, f32),
+    /// Стена апсиды изнутри (центр, радиус) — только в полукруге к северу от центра.
+    Ring(Vec2, f32, f32, f32),
+}
+
+/// Расстояние от точки до прямоугольника (внутри — отрицательное).
+fn rect_sdf(q: Vec2, r: Rect) -> f32 {
+    let c = Vec2::new(r.cx(), r.cz());
+    let d = (q - c).abs() - Vec2::new(r.w() / 2.0, r.d() / 2.0);
+    d.max(Vec2::ZERO).length() + d.x.max(d.y).min(0.0)
+}
+
+/// Контактная тень в точке пола: 0 — открыто, 1 — тёмный угол.
+fn occlusion(p: Vec3, occ: &[Occ]) -> f32 {
+    let q = Vec2::new(p.x, p.z);
+    let mut open = 1.0f32;
+    for o in occ {
+        let (d, k, f) = match *o {
+            Occ::Rect(r, k, f) => (rect_sdf(q, r).max(0.0), k, f),
+            Occ::Disc(c, r, k, f) => (((q - c).length() - r).max(0.0), k, f),
+            Occ::Walls(r, k, f) => ((q.x - r.x0).min(r.x1 - q.x).min(q.y - r.z0).min(r.z1 - q.y).max(0.0), k, f),
+            Occ::Ring(c, r, k, f) => {
+                if q.y > c.y {
+                    continue;
+                }
+                ((r - (q - c).length()).max(0.0), k, f)
+            }
+        };
+        let g = 1.0 - (d / f).clamp(0.0, 1.0);
+        open *= 1.0 - k * g * g * (3.0 - 2.0 * g);
+    }
+    1.0 - open
+}
+
+/// Плиточный пол сеткой вершин (шаг `cell`) на высоте `y` в пределах `r`, обрезанный по
+/// `keep(p) >= 0`, с контактной тенью от `occ`.
+fn floor_grid(b: &mut Builder, mat: Mat, r: Rect, y: f32, cell: f32, keep: impl Fn(Vec3) -> f32, occ: &[Occ]) {
+    let (nx, nz) = ((r.w() / cell).ceil().max(1.0) as usize, (r.d() / cell).ceil().max(1.0) as usize);
+    let mut g = Mb::default();
+    for i in 0..nx {
+        for j in 0..nz {
+            let x0 = r.x0 + r.w() * i as f32 / nx as f32;
+            let x1 = r.x0 + r.w() * (i + 1) as f32 / nx as f32;
+            let z0 = r.z0 + r.d() * j as f32 / nz as f32;
+            let z1 = r.z0 + r.d() * (j + 1) as f32 / nz as f32;
+            g.quad([Vec3::new(x0, y, z0), Vec3::new(x1, y, z0), Vec3::new(x1, y, z1), Vec3::new(x0, y, z1)], Vec3::Y);
+        }
+    }
+    let mut g = g.clipped(keep);
+    g.occlude_from(0, |p| occlusion(p, occ));
+    b.mesh(mat).append(g);
+}
+
+/// След кресла и подножия на полу трибунала (для теней).
+fn throne_footprint(p: Vec3) -> (Rect, Rect) {
+    let (hw, hd) = (0.36, 0.3);
+    let fz = p.z + hd + 0.25;
+    (Rect::new(p.x - hw, p.z - hd - 0.06, p.x + hw, p.z + hd + 0.04), Rect::new(p.x - 0.32, fz - 0.17, p.x + 0.32, fz + 0.17))
+}
+
+/// Глубина складки 0..1 вдоль полотна длиной `len` в точке `s` (м): ровно `n` складок, на
+/// концах — 0 (полотно касается откоса), глубина складок чуть разная.
+fn fold(s: f32, len: f32, n: f32) -> f32 {
+    let f = 0.5 - 0.5 * (s / len * n * TAU).cos();
+    f * (0.85 + 0.2 * (s * 2.1 + 0.7).sin() + 0.08 * (s * 5.3).sin())
+}
+
+/// Завеса апсиды: одно полотно по полукругу от откоса до откоса, вертикальные складки (к низу
+/// глубже), кольца на бронзовом пруте с кронштейнами, над прутом — мраморный карниз.
+/// Развёртка ткани: u — вдоль полотна, v — вниз, в метрах (медальоны 0,6 м не растянуты).
+fn apse_curtain(b: &mut Builder, ac: Vec3) {
+    let rc = APSE_R - 0.1;
+    let (y0, y1) = (DAIS_H + 0.015, 3.43);
+    let rod_y = 3.46;
+    let len = PI * rc;
+    let n_folds = (len / 0.3).round();
+    let cols = (n_folds * 8.0) as usize;
+    let rows = 14usize;
+    let depth = |y: f32| 0.055 + 0.035 * (1.0 - (y - y0) / (y1 - y0));
+    let at = |s: f32, y: f32| -> Vec3 {
+        let th = PI + s / rc;
+        let r = rc - depth(y) * fold(s, len, n_folds);
+        ac + Vec3::new(th.cos() * r, y, th.sin() * r)
+    };
+    let mut m = Mb::default();
+    let mut idx = Vec::with_capacity((cols + 1) * (rows + 1));
+    for i in 0..=cols {
+        let s = len * i as f32 / cols as f32;
+        for j in 0..=rows {
+            let y = y0 + (y1 - y0) * j as f32 / rows as f32;
+            let p = at(s, y);
+            let (e, ey) = (0.004, 0.01);
+            let ds = at((s + e).min(len), y) - at((s - e).max(0.0), y);
+            let dy = at(s, (y + ey).min(y1)) - at(s, (y - ey).max(y0));
+            let mut n = ds.cross(dy).normalize_or_zero();
+            let inward = Vec3::new(ac.x - p.x, 0.0, ac.z - p.z);
+            if n.dot(inward) < 0.0 {
+                n = -n;
+            }
+            idx.push(m.vert(p, n, Vec2::new(s, y1 - y)));
+        }
+    }
+    for i in 0..cols {
+        for j in 0..rows {
+            let a = idx[i * (rows + 1) + j];
+            let c = idx[(i + 1) * (rows + 1) + j];
+            let a1 = idx[i * (rows + 1) + j + 1];
+            let c1 = idx[(i + 1) * (rows + 1) + j + 1];
+            // Лицом к оси апсиды (в зал).
+            m.index_tri(a, c, a1);
+            m.index_tri(c, c1, a1);
+        }
+    }
+    // Ложбины складок у стены темнее гребней, у самого пола — тоже.
+    let center = Vec2::new(ac.x, ac.z);
+    m.occlude_from(0, |p| {
+        let r = (Vec2::new(p.x, p.z) - center).length();
+        let crest = ((rc - r) / 0.07).clamp(0.0, 1.0);
+        0.35 * (1.0 - crest) + 0.25 * (1.0 - ((p.y - y0) / 0.4).clamp(0.0, 1.0))
+    });
+    b.mesh(Mat::Velum).append(m);
+
+    // Прут, кольца в ложбинах складок, кронштейны из стены.
+    let rod: Vec<Vec3> = (0..=32).map(|k| {
+        let th = PI + PI * k as f32 / 32.0;
+        ac + Vec3::new(th.cos() * rc, rod_y, th.sin() * rc)
+    }).collect();
+    let bronze = b.mesh(Mat::Bronze);
+    bronze.beam_path(&rod, 0.016, 0.016, Vec3::Y);
+    for k in 0..=n_folds as usize {
+        let th = PI + (len * k as f32 / n_folds) / rc;
+        let out = Vec3::new(th.cos(), 0.0, th.sin());
+        let c = ac + out * rc + Vec3::Y * rod_y;
+        let ring: Vec<Vec3> = (0..=8).map(|q| {
+            let a = q as f32 / 8.0 * TAU;
+            c + (out * a.cos() + Vec3::Y * a.sin()) * 0.03
+        }).collect();
+        bronze.beam_path(&ring, 0.005, 0.005, Vec3::new(-out.z, 0.0, out.x));
+    }
+    for k in 1..6 {
+        let th = PI + PI * k as f32 / 6.0;
+        let out = Vec3::new(th.cos(), 0.0, th.sin());
+        let wall = ac + out * APSE_R + Vec3::Y * (rod_y + 0.06);
+        bronze.beam(wall, ac + out * (rc - 0.01) + Vec3::Y * (rod_y + 0.02), 0.012, 0.012, Vec3::Y);
+        bronze.cuboid(wall - Vec3::new(0.04, 0.08, 0.04), wall + Vec3::new(0.04, 0.03, 0.04));
+    }
+    // Мраморный карниз над прутом — граница завесы и конхи, упирается в откосы арки.
+    b.mesh(Mat::Marble).lathe_arc(
+        ac,
+        &[(APSE_R, 3.55), (APSE_R - 0.04, 3.58), (APSE_R - 0.07, 3.64), (APSE_R - 0.1, 3.7), (APSE_R - 0.1, 3.76), (APSE_R, 3.76)],
+        PI,
+        TAU,
+        32,
+        true,
+    );
+}
+
+/// Ткань, свисающая отвесно складками от `a` до `b` (по горизонтали) на высоте от `y0` до `y1`,
+/// складки выступают в сторону `out`.
+fn draped_strip(m: &mut Mb, a: Vec3, b: Vec3, out: Vec3, y0: f32, y1: f32) {
+    let len = (b - a).length();
+    let n = (len / 0.13).round().max(1.0);
+    let cols = (n * 6.0) as usize;
+    let dir = (b - a) / len;
+    let at = |s: f32, y: f32| {
+        let k = 0.012 + 0.012 * ((y1 - y) / (y1 - y0)).clamp(0.0, 1.0);
+        a + dir * s + out * (k * (0.5 - 0.5 * (s / len * n * TAU).cos())) + Vec3::Y * (y - a.y)
+    };
+    let mut prev: Option<(u32, u32)> = None;
+    for i in 0..=cols {
+        let s = len * i as f32 / cols as f32;
+        let e = 0.003;
+        let ds = at((s + e).min(len), y0) - at((s - e).max(0.0), y0);
+        let mut nn = ds.cross(Vec3::Y).normalize_or_zero();
+        if nn.dot(out) < 0.0 {
+            nn = -nn;
+        }
+        let lo = m.vert(at(s, y0), nn, Vec2::new(s, y1 - y0));
+        let hi = m.vert(at(s, y1), nn, Vec2::new(s, 0.0));
+        if let Some((plo, phi)) = prev {
+            // Порядок обхода — лицом наружу (`out`).
+            let (pa, pb) = (at(s, y0) - at(s - len / cols as f32, y0), Vec3::Y);
+            if pa.cross(pb).dot(out) > 0.0 {
+                m.index_tri(plo, lo, hi);
+                m.index_tri(plo, hi, phi);
+            } else {
+                m.index_tri(plo, hi, lo);
+                m.index_tri(plo, phi, hi);
+            }
+        }
+        prev = Some((lo, hi));
+    }
+}
+
+/// Покров стола: верх и четыре свисающих до пола полотнища со складками, золотая кайма.
+fn draped_cover(b: &mut Builder, r: Rect, y: f32, top: f32) {
+    let o = 0.03;
+    let m = b.mesh(Mat::Velum);
+    m.cuboid(Vec3::new(r.x0 - o, top - 0.02, r.z0 - o), Vec3::new(r.x1 + o, top, r.z1 + o));
+    let (y0, y1) = (y + 0.004, top - 0.02);
+    let c = [Vec3::new(r.x0 - o, y1, r.z1 + o), Vec3::new(r.x1 + o, y1, r.z1 + o), Vec3::new(r.x1 + o, y1, r.z0 - o), Vec3::new(r.x0 - o, y1, r.z0 - o)];
+    let outs = [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X];
+    let mut skirt = Mb::default();
+    for k in 0..4 {
+        draped_strip(&mut skirt, c[k], c[(k + 1) % 4], outs[k], y0, y1);
+    }
+    b.mesh(Mat::Velum).append(skirt);
+    let g = b.mesh(Mat::Gold);
+    let (e, lo, hi) = (o + 0.012, top - 0.06, top - 0.025);
+    g.cuboid(Vec3::new(r.x0 - e, lo, r.z1 + o), Vec3::new(r.x1 + e, hi, r.z1 + e));
+    g.cuboid(Vec3::new(r.x0 - e, lo, r.z0 - e), Vec3::new(r.x1 + e, hi, r.z0 - o));
+    g.cuboid(Vec3::new(r.x0 - e, lo, r.z0 - o), Vec3::new(r.x0 - o, hi, r.z1 + o));
+    g.cuboid(Vec3::new(r.x1 + o, lo, r.z0 - o), Vec3::new(r.x1 + e, hi, r.z1 + o));
+}
+
+/// Бронзовый канделябр (λυχνία) высотой `h`: три львиные лапы, ваза-втулка, ствол с
+/// позолоченными перехватами, капитель-чаша и двухрожковый светильник с огнём.
+fn candelabrum(b: &mut Builder, p: Vec3, h: f32, light: bool) {
+    let m = b.mesh(Mat::Bronze);
+    for k in 0..3 {
+        let a = k as f32 * TAU / 3.0 + 0.5;
+        let d = Vec3::new(a.cos(), 0.0, a.sin());
+        let leg = [p + Vec3::Y * 0.3 + d * 0.03, p + Vec3::Y * 0.25 + d * 0.11, p + Vec3::Y * 0.13 + d * 0.19, p + Vec3::Y * 0.06 + d * 0.23];
+        m.beam_path(&leg, 0.013, 0.017, Vec3::Y);
+        // Лапа: подушечка и когти.
+        m.lathe(p + d * 0.24, &[(0.0, 0.0), (0.034, 0.003), (0.04, 0.025), (0.028, 0.055), (0.016, 0.07), (0.0, 0.075)], 10);
+        for c in [-0.35f32, 0.0, 0.35] {
+            let cd = Vec3::new((a + c).cos(), 0.0, (a + c).sin());
+            m.beam(p + d * 0.24 + cd * 0.025 + Vec3::Y * 0.012, p + d * 0.24 + cd * 0.05 + Vec3::Y * 0.004, 0.007, 0.006, Vec3::Y);
+        }
+    }
+    m.lathe(p + Vec3::Y * 0.2, &[(0.0, 0.0), (0.05, 0.0), (0.075, 0.05), (0.065, 0.12), (0.035, 0.17), (0.026, 0.21)], 14);
+    let shaft = h - 0.62;
+    m.lathe(p + Vec3::Y * 0.4, &[(0.026, 0.0), (0.02, shaft * 0.5), (0.024, shaft)], 12);
+    let gold = b.mesh(Mat::Gold);
+    for f in [0.05f32, 0.38, 0.7, 1.0] {
+        let y = 0.4 + shaft * f;
+        gold.lathe(p + Vec3::Y * (y - 0.025), &[(0.022, 0.0), (0.038, 0.012), (0.045, 0.025), (0.038, 0.038), (0.022, 0.05)], 14);
+    }
+    // Капитель (опрокинутый колокол) и чаша-поддон.
+    let cap = p + Vec3::Y * (h - 0.2);
+    b.mesh(Mat::Bronze).lathe(cap, &[(0.024, 0.0), (0.04, 0.05), (0.08, 0.1), (0.13, 0.14), (0.15, 0.15), (0.15, 0.17), (0.0, 0.18)], 18);
+    // Светильник на чаше: тулово, два рожка, ручка-кольцо, огоньки.
+    let top = cap + Vec3::Y * 0.18;
+    let m = b.mesh(Mat::Bronze);
+    m.lathe(top, &[(0.0, 0.0), (0.06, 0.0), (0.08, 0.025), (0.07, 0.05), (0.03, 0.06), (0.025, 0.07), (0.0, 0.07)], 14);
+    for s in [-1.0f32, 1.0] {
+        b.mesh(Mat::Bronze).beam(top + Vec3::new(s * 0.06, 0.03, 0.0), top + Vec3::new(s * 0.15, 0.04, 0.0), 0.02, 0.013, Vec3::Y);
+        b.mesh(Mat::Coals).lathe(top + Vec3::new(s * 0.15, 0.052, 0.0), &[(0.0, 0.0), (0.012, 0.012), (0.0, 0.05)], 6);
+    }
+    let ring: Vec<Vec3> = (0..=10).map(|q| {
+        let a = q as f32 / 10.0 * TAU;
+        top + Vec3::new(0.0, 0.1 + a.sin() * 0.035, -0.07 + a.cos() * 0.035)
+    }).collect();
+    b.mesh(Mat::Bronze).beam_path(&ring, 0.006, 0.006, Vec3::X);
+    if light {
+        b.lamp(top + Vec3::Y * 0.25, Color::srgb(1.0, 0.68, 0.38), 2_800.0, 6.0);
+    }
+    kit::hidden(b, p - Vec3::new(0.16, 0.0, 0.16), p + Vec3::new(0.16, h, 0.16));
 }
 
 /// Кресло судьи: высокая спинка с позолоченными навершиями, подлокотники, точёные ножки,
@@ -353,10 +662,9 @@ fn vexillum(b: &mut Builder, foot: Vec3) {
 fn insignia_table(b: &mut Builder, r: Rect) {
     let y = DAIS_H;
     let top = y + 0.82;
-    b.solid([r.x0, y, r.z0], [r.x1, top - 0.02, r.z1], Mat::Rug);
-    // Покров свисает и ложится складками у пола.
-    let m = b.mesh(Mat::Rug);
-    m.cuboid(Vec3::new(r.x0 - 0.03, top - 0.02, r.z0 - 0.03), Vec3::new(r.x1 + 0.03, top, r.z1 + 0.03));
+    kit::hidden(b, Vec3::new(r.x0, y, r.z0), Vec3::new(r.x1, top - 0.02, r.z1));
+    // Покров из той же тканой шерсти, что и завеса: свисает до пола мягкими складками.
+    draped_cover(b, r, y, top);
     let gold = b.mesh(Mat::Gold);
     gold.cuboid(Vec3::new(r.x0 - 0.035, top - 0.16, r.z1 + 0.025), Vec3::new(r.x1 + 0.035, top - 0.12, r.z1 + 0.04));
     gold.cuboid(Vec3::new(r.x0 - 0.035, y + 0.05, r.z1 + 0.025), Vec3::new(r.x1 + 0.035, y + 0.09, r.z1 + 0.04));
@@ -374,4 +682,34 @@ fn insignia_table(b: &mut Builder, r: Rect) {
         b.mesh(Mat::Coals).lathe(q + Vec3::Y * 0.36, &[(0.0, 0.0), (0.008, 0.01), (0.0, 0.035)], 4);
     }
     b.lamp(c + Vec3::new(0.0, 0.4, 0.0), Color::srgb(1.0, 0.7, 0.4), 1_500.0, 3.5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hall_floor_has_contact_shadow() {
+        let layout = crate::level::city::city_layout();
+        let seat = Vec3::new(apse_center().x, DAIS_H, apse_center().z - 1.0);
+        let (_, stool) = throne_footprint(seat);
+        let mut near = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if *mat != Mat::HallFloor {
+                continue;
+            }
+            let mesh = mb.clone().build();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { continue };
+            let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1) else { panic!("у пола нет второго набора UV") };
+            for (p, o) in pos.iter().zip(uv) {
+                let q = Vec2::new(p[0], p[2]);
+                if (p[1] - DAIS_H).abs() < 0.02 && rect_sdf(q, stool).abs() < 0.05 {
+                    near.push(o[1]);
+                }
+            }
+        }
+        assert!(!near.is_empty(), "нет вершин пола у подножия");
+        let mean = near.iter().sum::<f32>() / near.len() as f32;
+        assert!(mean > 0.3, "тень у подножия слабая: {mean}");
+    }
 }

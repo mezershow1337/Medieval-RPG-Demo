@@ -88,6 +88,10 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "wood_b", source: "weathered_planks", meters: 4.00, mean: [0.4729, 0.3092, 0.1390] },
     // 38 — доски, вариант 3: старые, с сучками (фотоскан Poly Haven)
     Layer { name: "wood_c", source: "old_planks_02", meters: 4.00, mean: [0.4729, 0.3091, 0.1390] },
+    // 39 — пол зала комита: плиты проконнесского мрамора вперевязку со швами (blender_hall_floor.py)
+    Layer { name: "hallfloor", source: "MrpgHallFloor", meters: 3.60, mean: [0.3763, 0.3756, 0.3663] },
+    // 40 — завеса апсиды: шерсть, крашенная мареной, медальоны в жемчужной кайме (blender_velum.py)
+    Layer { name: "velum", source: "MrpgVelum", meters: 0.60, mean: [0.1770, 0.0475, 0.0312] },
 ];
 
 pub const L_ASHLAR: u32 = 0;
@@ -129,3 +133,5 @@ pub const L_LIMEWASH_B: u32 = 35;
 pub const L_LIMEWASH_C: u32 = 36;
 pub const L_WOOD_B: u32 = 37;
 pub const L_WOOD_C: u32 = 38;
+pub const L_HALLFLOOR: u32 = 39;
+pub const L_VELUM: u32 = 40;

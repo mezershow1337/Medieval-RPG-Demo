@@ -101,6 +101,7 @@ fn layer_depth(layer: i32) -> f32 {
         case 4 { return 0.018; }          // доски
         case 5 { return 0.012; }          // брус
         case 2 { return 0.008; }          // штукатурка
+        case 39 { return 0.006; }         // мраморные плиты зала комита: швы
         default { return 0.0; }
     }
 }
@@ -203,7 +204,7 @@ fn photo_plane(layer: i32, uv0: vec2<f32>, t: vec3<f32>, b: vec3<f32>, n: vec3<f
 // копия поверх них даёт косые «призрачные» швы и камни другого размера, поэтому для них
 // вторую выборку не подмешиваем. Номера — из surface_layers.rs.
 fn layer_has_grid(layer: i32) -> bool {
-    return layer == 0 || layer == 1 || layer == 4 || layer == 5 || layer == 10 || layer == 11 || layer == 13 || layer == 14;
+    return layer == 0 || layer == 1 || layer == 4 || layer == 5 || layer == 10 || layer == 11 || layer == 13 || layer == 14 || layer == 39;
 }
 
 // Сверху — две выборки: обычная и повёрнутая на ~37° крупнее, смешанные по мягкому шуму,
@@ -726,8 +727,11 @@ fn fragment(
     // Вариант текстуры постройки: 0..8, у кровли считается остаток от деления на 3, у стен и
     // дерева — частное, так что черепица и кладка меняются независимо.
     var vsel = 0;
+    // Контактная тень от вершин (MeshBuilder::occlude_from): пол под троном, у ножек скамей, у стен.
+    var contact = 0.0;
     @if(VERTEX_UVS_B) {
         vsel = i32(in.uv_b.x + 0.5);
+        contact = clamp(in.uv_b.y, 0.0, 1.0);
     }
     let vk = select(vsel / 3, vsel % 3, kind == 12 || kind == 20);
     swap_from_a = i32(surface.photo.x + 0.5);
@@ -753,7 +757,7 @@ fn fragment(
     }
 }
 
-    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 {
+    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 22 {
         // Узоры, завязанные на UV или особые.
         var uv = vec2<f32>(0.0);
         @if(VERTEX_UVS_A) {
@@ -859,6 +863,23 @@ fn fragment(
                 let tt = normalize(cross(n, vec3<f32>(0.0, 1.0, 0.0)) + vec3<f32>(1e-4, 0.0, 0.0));
                 let bb = cross(tt, n);
                 N = perturb(N, (tt * hu + bb * hv) / e, bump);
+            }
+            case 22: {
+                // Завеса (velum): тканое фото по развёртке — u вдоль полотна, v вниз (м).
+                // Складки — в самой геометрии, тут только ткань и неровный прокрас.
+                let fr = uv_frame(n, dp_x, dp_y, duv_x, duv_y);
+                if surface.photo.x >= 0.0 {
+                    let ph = photo_plane(i32(surface.photo.x + 0.5), uv * inv_top, fr.t, fr.b, n, surface.photo_mean_b.w, inv_top);
+                    color = retint(ph.albedo, surface.photo_mean.rgb, base_a, surface.photo_mean.w);
+                    // Полотнища сшиты из кусков разных крашений, у пола ткань темнее от пыли.
+                    color *= 0.9 + 0.2 * fbm(vec2<f32>(uv.x * 0.35, uv.y * 0.2) + wp.xz * 0.03);
+                    color *= 1.0 - 0.25 * (1.0 - smoothstep(0.0, 0.9, wp.y));
+                    rough = clamp(ph.rough, 0.6, 1.0);
+                    N = normalize(ph.n);
+                    break;
+                }
+                color = base_a * (0.85 + 0.3 * fbm(uv * 4.0));
+                rough = 0.95;
             }
             case 21: {
                 // Круглый лес: u — вдоль бревна (м), v — по окружности (м). Волокна фото идут
@@ -1295,6 +1316,8 @@ fn fragment(
         N = normalize(mix(N, n, puddle * 0.92 + wet * up * 0.25));
     }
 
+    // Контактная тень гасит и цвет (прямой свет у ножки мебели тоже не доходит), и рассеянный.
+    color *= 1.0 - 0.72 * contact;
     pbr_input.material.base_color = vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
     pbr_input.material.perceptual_roughness = rough;
     pbr_input.N = N;
@@ -1311,7 +1334,7 @@ fn fragment(
 @if(PREPASS_PIPELINE) {
     out = deferred_output(in, pbr_input);
 } @else {
-    pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill);
+    pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill) * (1.0 - 0.8 * contact);
     out.color = apply_pbr_lighting(pbr_input);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }
