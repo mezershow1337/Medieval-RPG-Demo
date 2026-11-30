@@ -278,7 +278,7 @@ def build_cells():
     def wormwood(fl):
         # Полынь горькая: дважды-перисторассечённый лист, доли узкие, тупые, серебристые.
         rnd = random.Random(2)
-        fl.line(axis_points(0.9, 14), 0.03, 0.012, 0.0, (104, 120, 96), (120, 132, 108))
+        fl.line(axis_points(0.9, 14), 0.045, 0.022, 0.0, (100, 116, 94), (116, 128, 104))
         for k in range(5):
             t = 0.22 + k * 0.16
             for sgn in (-1, 1):
@@ -286,7 +286,7 @@ def build_cells():
                 y0 = -0.47 + t * 0.9
                 l1 = 0.42 * (1.0 - 0.55 * t)
                 pts = [(math.sin(ang) * l1 * s, y0 + math.cos(ang) * l1 * s) for s in (q / 6 for q in range(7))]
-                fl.line(pts, 0.035, 0.026, 0.001, (110, 126, 100), (124, 138, 112))
+                fl.line(pts, 0.055, 0.042, 0.001, (104, 120, 96), (122, 136, 110))
                 # Вторичные доли.
                 for q in range(1, 4):
                     s = q / 4
@@ -295,9 +295,9 @@ def build_cells():
                         a2 = ang + sg2 * 0.8
                         l2 = l1 * 0.32
                         p2 = [(bx + math.sin(a2) * l2 * u, by + math.cos(a2) * l2 * u) for u in (0, 0.5, 1.0)]
-                        fl.line(p2, 0.028, 0.022, 0.0015, (108, 124, 98), (126, 140, 114))
+                        fl.line(p2, 0.046, 0.036, 0.0015, (106, 122, 96), (126, 140, 114))
                 tip = pts[-1]
-                fl.disc(tip, 0.016, 0.002, (124, 138, 112), 8)
+                fl.disc(tip, 0.026, 0.002, (124, 138, 112), 8)
 
     def yarrow(fl):
         # Тысячелистник: узкий лист, рассечённый на множество крошечных долек («перо»).
@@ -1070,20 +1070,34 @@ def m_hyoscyamus(rnd):
 
 
 def m_artemisia(rnd):
-    # Полынь горькая ~0.8 м: густой серебристый куст из многих стеблей, листья дважды-перисторассечённые,
-    # вверху — метёлки мелких поникших корзинок.
+    # Полынь горькая ~0.8 м: плотный серебристо-серый куст из многих облиственных стеблей,
+    # листья дважды-перисторассечённые, вверху — рыхлые метёлки из коротких веточек с поникшими
+    # корзинками. Метёлки собраны из веточек с мелкими карточками в разные стороны: крупные
+    # скрещённые карточки выглядели плоскими полупрозрачными «призраками».
     H = 0.8
     p = Plant(H)
     leaf, stem = rect_of("wormwood"), stem_rect("wormwood")
-    rosette(p, leaf, rnd, rnd.random(), 8, 0.13, 0.11, up=0.35)
-    for i in range(rnd.randint(12, 16)):
-        h = rnd.uniform(0.5, 0.75)
-        pts, d = stem_path((rnd.uniform(-0.06, 0.06), rnd.uniform(-0.06, 0.06), 0), h, rnd.uniform(0.08, 0.25), 0.12, rnd)
+    pan = rect_of("sp_wormwood")
+    rosette(p, leaf, rnd, rnd.random(), 12, 0.15, 0.13, up=0.4, droop=0.5, r0=0.03)
+    for i in range(rnd.randint(16, 20)):
+        h = rnd.uniform(0.45, 0.78)
+        pts, d = stem_path((rnd.uniform(-0.09, 0.09), rnd.uniform(-0.09, 0.09), 0), h, rnd.uniform(0.08, 0.3), 0.1, rnd)
         ph = rnd.random()
-        p.tube(pts, 0.005, 0.0025, stem, ph)
-        alternate_leaves(p, pts, leaf, rnd, ph, 10, 0.09, 0.075, 0.06, 0.62, droop=0.35, up=0.35, shrink=0.5)
-        c, dd = along(pts, 0.62)
-        p.cross(c, h * 0.34, 0.1, rect_of("sp_wormwood"), ph, rnd.uniform(0, 3), lean=(dd.x * 0.5, dd.y * 0.5, 1.0))
+        p.tube(pts, 0.006, 0.003, stem, ph)
+        alternate_leaves(p, pts, leaf, rnd, ph, 12, 0.12, 0.11, 0.04, 0.7, droop=0.45, up=0.3, shrink=0.55)
+        # Метёлка: веточки по верхней трети стебля, на каждой 2–3 пучка корзинок.
+        for k in range(7):
+            t = 0.64 + 0.36 * k / 6
+            c, dd = along(pts, t)
+            a = rnd.uniform(0, math.tau)
+            L = 0.1 * (1.15 - 0.6 * (t - 0.64) / 0.36)
+            tip = c + horiz(a, 0.9) * L
+            p.tube([c, (c + tip) * 0.5 + Vector((0, 0, 0.01)), tip], 0.0022, 0.0012, stem, ph, sides=3)
+            for q in range(3):
+                u = 0.35 + 0.32 * q
+                bc = c + (tip - c) * u
+                b2 = rnd.uniform(0, math.tau)
+                p.card(bc + Vector((0, 0, -0.012)), horiz(b2), Vector((rnd.uniform(-0.3, 0.3), rnd.uniform(-0.3, 0.3), 1.0)), 0.05, 0.065, pan, ph, 0.95)
     return p, H
 
 
