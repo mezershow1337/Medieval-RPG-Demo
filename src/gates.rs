@@ -166,7 +166,8 @@ fn tick_gates(
         gw.last.resize(civil.people.len(), Vec3::NAN);
         for (i, p) in civil.people.iter().enumerate() {
             let prev = std::mem::replace(&mut gw.last[i], p.pos);
-            let guard = matches!(p.role, Some(crate::level::Role::Soldier | crate::level::Role::Officer));
+            // Щитоносцы комита — тоже стража (ходят за ним по городу и через ворота).
+            let guard = matches!(p.role, Some(crate::level::Role::Soldier | crate::level::Role::Officer | crate::level::Role::Guardsman));
             if guard && p.alive() && !matches!(p.act, crate::daily_life::Act::Sleep | crate::daily_life::Act::Away) {
                 guards.push((p.pos, prev));
             }
