@@ -237,6 +237,9 @@ fn spawn_sea_life(
     commands.remove_resource::<FishModels>();
 }
 
+/// Выше этого рыбы не поднимаются (м, мир).
+const TOP: f32 = WATER_Y - 1.2;
+
 /// Случайная точка в воде рядом с `near` на подходящей виду глубине (или None).
 fn water_spot(r: &mut Rng, near: Vec3, radius: f32, kind: FishKind) -> Option<Vec3> {
     for i in 0..14 {
@@ -263,7 +266,8 @@ fn water_spot(r: &mut Rng, near: Vec3, radius: f32, kind: FishKind) -> Option<Ve
             FishKind::Wrasse => r.range(0.4, 1.4).min((depth - 0.7).max(0.4)),
             _ => r.range(0.6, (depth - 0.7).max(0.7)),
         };
-        return Some(Vec3::new(p.x, (ground + above).min(WATER_Y - 0.6), p.y));
+        // Под самой поверхностью рыбы сверху блестят на солнце, как обрывки бумаги: держатся глубже.
+        return Some(Vec3::new(p.x, (ground + above).min(TOP), p.y));
     }
     None
 }
@@ -280,15 +284,18 @@ fn swim_schools(
     if dt <= 0.0 {
         return;
     }
-    let Some(cam) = cams.iter().find(|(_, c)| c.is_active).or_else(|| cams.iter().next()).map(|(t, _)| t.translation()) else { return };
+    let Some((cam, cam_fwd)) = cams.iter().find(|(_, c)| c.is_active).or_else(|| cams.iter().next()).map(|(t, _)| (t.translation(), t.forward().as_vec3())) else { return };
     // Камера далеко от моря — рыбы спят.
     let near_sea = crate::water::is_water(cam.x, cam.z) || (cam.y < 25.0 && [(12.0, 0.0), (-12.0, 0.0), (0.0, 12.0), (0.0, -12.0), (30.0, 0.0), (-30.0, 0.0), (0.0, 30.0), (0.0, -30.0)].iter().any(|(dx, dz)| crate::water::is_water(cam.x + dx, cam.z + dz)));
-    let player = swimmers.iter().next().map(|t| t.translation + Vec3::Y * 1.0);
+    // На съёмке камера летает отдельно от игрока: его не пугаемся (иначе стая у камеры
+    // разбегается, едва появившись).
+    let player = swimmers.iter().next().map(|t| t.translation + Vec3::Y * 1.0).filter(|_| std::env::var_os("MRPG_FAUNA_SHOT").is_none());
     let t = time.elapsed_secs();
     let mut centers: std::collections::HashMap<Entity, (Vec3, f32, f32, bool, FishKind)> = default();
     for (e, mut s) in &mut schools {
         let mut r = Rng(s.seed.wrapping_mul(6364136223846793005).wrapping_add((t * 0.37) as u64) | 1);
-        let far = s.center.distance(cam) > SCHOOL_RANGE || s.center.y < -500.0;
+        let shot_far = std::env::var_os("MRPG_FAUNA_SHOT").is_some() && cam.y < WATER_Y && s.center.distance(cam) > 10.0;
+        let far = s.center.distance(cam) > SCHOOL_RANGE || s.center.y < -500.0 || shot_far;
         if !near_sea {
             s.center.y = -1000.0;
             centers.insert(e, (s.center, s.heading, s.fright, false, s.kind));
@@ -296,15 +303,33 @@ fn swim_schools(
         }
         if far {
             // Новая стайка появляется в стороне, вне прямой видимости через густую воду.
-            // Для съёмки (MRPG_FAUNA_SHOT) стайки появляются ближе.
-            let (radius, min) = if std::env::var_os("MRPG_FAUNA_SHOT").is_some() { (14.0, 5.0) } else { (SCHOOL_RANGE * 0.8, 18.0) };
-            if let Some(p) = water_spot(&mut r, cam, radius, s.kind).filter(|p| p.distance(cam) > min) {
-                s.center = p;
+            // Для съёмки (MRPG_FAUNA_SHOT) стайки появляются перед камерой, в нескольких метрах.
+            let shot = std::env::var_os("MRPG_FAUNA_SHOT").is_some() && cam.y < WATER_Y;
+            let flat = Vec3::new(cam_fwd.x, 0.0, cam_fwd.z).normalize_or(Vec3::NEG_Z);
+            let (near, radius, min) = if shot { (cam + cam_fwd * 4.5, 2.0, 2.5) } else { (cam, SCHOOL_RANGE * 0.8, 18.0) };
+            if let Some(mut p) = water_spot(&mut r, near, radius, s.kind).filter(|p| p.distance(cam) > min) {
                 s.goal = p;
+                if shot && !matches!(s.kind, FishKind::Goby | FishKind::RedMullet) {
+                    // В кадре стайка идёт на уровне взгляда и поперёк него.
+                    let ground = crate::level::ground_y(p.x, p.z);
+                    p.y = near.y.clamp(ground + 0.5, TOP);
+                    let side = Vec3::new(-flat.z, 0.0, flat.x) * if r.f() < 0.5 { 5.0 } else { -5.0 };
+                    s.goal = p + side;
+                }
+                s.center = p;
             }
         }
         if s.center.distance(s.goal) < 1.5 || r.f() < dt * 0.05 {
             if let Some(g) = water_spot(&mut r, s.center, 14.0, s.kind) {
+                s.goal = g;
+            }
+        }
+        // На съёмке стайки кружат перед камерой, в паре метров от точки взгляда.
+        if std::env::var_os("MRPG_FAUNA_SHOT").is_some() && cam.y < WATER_Y && !matches!(s.kind, FishKind::Goby | FishKind::RedMullet) {
+            let a = t * 0.25 + s.seed as f32 * 1.7;
+            let c = cam + cam_fwd * 4.5;
+            let g = Vec3::new(c.x + a.cos() * 2.2, s.center.y, c.z + a.sin() * 2.2);
+            if crate::water::is_water(g.x, g.z) {
                 s.goal = g;
             }
         }
@@ -337,7 +362,7 @@ fn swim_schools(
             s.goal = s.center - fwd * 6.0;
             next = s.center;
         }
-        next.y = next.y.min(WATER_Y - 0.5).max((ground + 0.25).min(WATER_Y - 0.5));
+        next.y = next.y.min(TOP).max((ground + 0.25).min(TOP));
         s.center = next;
         centers.insert(e, (s.center, s.heading, s.fright, true, s.kind));
     }

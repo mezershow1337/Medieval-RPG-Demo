@@ -304,9 +304,9 @@ fn fbm(p: vec2<f32>) -> f32 {
 fn seabed_mix(p: vec2<f32>, depth: f32, slope: f32) -> vec2<f32> {
     let rn = fbm(p * 0.045 + vec2<f32>(3.1, 7.7)) + (fbm(p * 0.31) - 0.5) * 0.18;
     let shallow = (1.0 - smoothstep(0.5, 2.5, depth)) * 0.06;
-    let rock = smoothstep(0.55, 0.63, rn + slope * 1.1 + shallow);
+    let rock = smoothstep(0.53, 0.66, rn + slope * 1.1 + shallow);
     let sn = fbm(p * 0.028 + vec2<f32>(11.3, 2.9)) + (fbm(p * 0.5) - 0.5) * 0.1;
-    let sand = smoothstep(0.44, 0.52, sn + smoothstep(1.5, 6.0, depth) * 0.16 - slope * 1.5) * (1.0 - rock);
+    let sand = smoothstep(0.4, 0.58, sn + smoothstep(1.5, 6.0, depth) * 0.16 - slope * 1.5) * (1.0 - rock);
     return vec2<f32>(rock, sand);
 }
 
@@ -1197,11 +1197,20 @@ fn fragment(
                 let sand_n = normalize(vec3<f32>(-rdir.x * slope_r * 0.35 * raa, 1.0, -rdir.y * slope_r * 0.35 * raa));
                 let grain = fbm(wp.xz * 11.0 + vec2<f32>(wp.y, 3.0));
                 let sv = voronoi(wp.xz * 6.5 + vec2<f32>(1.3, 8.8));
-                let shell = (1.0 - smoothstep(0.03, 0.09, sv.x)) * step(0.78, sv.z) * raa;
-                var sand_c = vec3<f32>(0.4, 0.36, 0.27) * (0.84 + 0.3 * grain) * (0.9 + 0.16 * crest * raa);
+                let shell = (1.0 - smoothstep(0.03, 0.1, sv.x)) * step(0.7, sv.z) * raa;
+                // Песок не белый: серо-охристый, пятнами светлее и темнее (крупный тон), с
+                // тёмными наносами органики и битой ракушей.
+                let tone = 0.78 + 0.34 * fbm(wp.xz * 0.16 + vec2<f32>(7.7, 2.1));
+                var sand_c = vec3<f32>(0.3, 0.275, 0.21) * tone * (0.84 + 0.3 * grain) * (0.9 + 0.16 * crest * raa);
                 // Ложбинки ряби темнее: в них оседает органика.
-                sand_c = sand_c * mix(1.0, 0.82, (1.0 - crest) * raa * 0.6);
-                sand_c = mix(sand_c, vec3<f32>(0.74, 0.7, 0.62), shell * 0.75);
+                sand_c = sand_c * mix(1.0, 0.8, (1.0 - crest) * raa * 0.6);
+                let detritus = smoothstep(0.58, 0.74, fbm(wp.xz * 0.7 + vec2<f32>(1.9, 5.5)) + (grain - 0.5) * 0.2);
+                sand_c = mix(sand_c, vec3<f32>(0.17, 0.16, 0.11), detritus * 0.55);
+                // Битая ракуша и мелкие камешки — гуще ближе к скале и гальке.
+                let near_rock = 1.0 - smoothstep(0.55, 0.95, sb.y);
+                sand_c = mix(sand_c, vec3<f32>(0.62, 0.58, 0.5), shell * (0.45 + 0.4 * near_rock));
+                let grit = (1.0 - smoothstep(0.05, 0.16, voronoi(wp.xz * 14.0 + vec2<f32>(5.1, 0.3)).x)) * near_rock * raa;
+                sand_c = mix(sand_c, gravel.albedo * vec3<f32>(0.7, 0.72, 0.62), grit * 0.6);
                 // Галька в зеленоватом налёте.
                 let peb_c = gravel.albedo * vec3<f32>(0.74, 0.78, 0.64);
                 // Скала дна: светлый известняк под бурой плёнкой, в трещинах — щётки мидий.
@@ -1410,7 +1419,10 @@ fn fragment(
 @if(PREPASS_PIPELINE) {
     out = deferred_output(in, pbr_input);
 } @else {
-    pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill);
+    // Под водой свет рассеян толщей: тени на дне мягче и светлее, чем на суше (иначе тень
+    // тучи лежит на мелководье чёрным пятном, особенно если смотреть сверху сквозь воду).
+    let sea_fill = select(0.0, smoothstep(0.2, 1.5, SEA_Y - wp.y), !water);
+    pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill + 1.3 * sea_fill);
     out.color = apply_pbr_lighting(pbr_input);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }

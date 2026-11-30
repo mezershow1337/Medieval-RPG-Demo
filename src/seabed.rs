@@ -80,10 +80,10 @@ pub fn ground_mix(x: f32, z: f32, depth: f32, slope: f32) -> Ground {
     // (валунные поля под обрывами).
     let rn = fbm(p * 0.045 + Vec2::new(3.1, 7.7)) + (fbm(p * 0.31) - 0.5) * 0.18;
     let shallow = (1.0 - smoothstep(0.5, 2.5, depth)) * 0.06;
-    let rock = smoothstep(0.55, 0.63, rn + slope * 1.1 + shallow);
+    let rock = smoothstep(0.53, 0.66, rn + slope * 1.1 + shallow);
     // Песок: поляны в бухтах и глубже, где волна не выносит его к берегу.
     let sn = fbm(p * 0.028 + Vec2::new(11.3, 2.9)) + (fbm(p * 0.5) - 0.5) * 0.1;
-    let sand = smoothstep(0.44, 0.52, sn + smoothstep(1.5, 6.0, depth) * 0.16 - slope * 1.5) * (1.0 - rock);
+    let sand = smoothstep(0.4, 0.58, sn + smoothstep(1.5, 6.0, depth) * 0.16 - slope * 1.5) * (1.0 - rock);
     Ground { rock, sand }
 }
 
@@ -114,20 +114,22 @@ pub enum Weed {
     Phyllophora = 3,
 }
 
-/// Что растёт в точке (с поправкой на случай `roll` 0..1): вид и густота. `patch` — крупные
-/// пятна зарослей (десятки метров), `clump` — куртины внутри пятна (метр-два): между ними
-/// видно голый камень, а не сплошной ковёр.
-pub fn weed_at(g: Ground, depth: f32, patch: f32, clump: f32, roll: f32) -> Option<Weed> {
+/// Что растёт в точке (с поправкой на случай `roll` 0..1): вид и густота (0..1). `patch` —
+/// крупные пятна зарослей (десятки метров), `clump` — куртины внутри пятна (два-четыре метра):
+/// в середине куртины гуще и выше, к краю реже и ниже, между куртинами голый грунт.
+pub fn weed_at(g: Ground, depth: f32, patch: f32, clump: f32, roll: f32) -> Option<(Weed, f32)> {
     if depth < 0.6 {
         return None;
     }
     let pebble = (1.0 - g.rock - g.sand).max(0.0);
-    // Луга зостеры густые, но пятнами и с прогалинами; на скале — куртины цистозиры.
-    let zostera = g.sand * smoothstep(1.2, 2.2, depth) * (1.0 - smoothstep(9.0, 12.0, depth)) * smoothstep(0.42, 0.52, patch) * (0.5 + 0.45 * smoothstep(0.32, 0.5, clump));
-    let bush = smoothstep(0.47, 0.62, clump);
-    let cysto = (g.rock * 0.8 + pebble * 0.1) * (1.0 - smoothstep(9.0, 13.0, depth)) * smoothstep(0.36, 0.5, patch) * bush;
+    // Зостера: луга куртинами с плавными краями (поляны песка между ними).
+    let meadow = smoothstep(0.44, 0.66, clump * 0.75 + patch * 0.45);
+    let zostera = g.sand * smoothstep(1.2, 2.2, depth) * (1.0 - smoothstep(9.0, 12.0, depth)) * meadow;
+    // Цистозира: кусты кучками на камне, в центре кучки — крупные.
+    let bush = smoothstep(0.45, 0.66, clump);
+    let cysto = (g.rock * 0.85 + pebble * 0.1) * (1.0 - smoothstep(9.0, 13.0, depth)) * smoothstep(0.36, 0.5, patch) * bush;
     let ulva = (g.rock * 0.45 + pebble * 0.25) * (1.0 - smoothstep(1.8, 3.2, depth)) * smoothstep(0.4, 0.6, patch) * smoothstep(0.35, 0.6, 1.0 - clump);
-    let phyllo = (g.rock * 0.5 + pebble * 0.3) * smoothstep(4.5, 7.0, depth) * smoothstep(0.6, 0.7, 1.0 - clump);
+    let phyllo = (g.rock * 0.5 + pebble * 0.3) * smoothstep(4.5, 7.0, depth) * smoothstep(0.6, 0.72, 1.0 - clump);
     let total = zostera + cysto + ulva + phyllo;
     if total <= 0.0 || roll > total.min(0.95) {
         return None;
@@ -135,7 +137,7 @@ pub fn weed_at(g: Ground, depth: f32, patch: f32, clump: f32, roll: f32) -> Opti
     let mut r = roll / total.min(0.95) * total;
     for (w, k) in [(Weed::Zostera, zostera), (Weed::Cystoseira, cysto), (Weed::Ulva, ulva), (Weed::Phyllophora, phyllo)] {
         if r < k {
-            return Some(w);
+            return Some((w, k.min(1.0)));
         }
         r -= k;
     }
@@ -183,6 +185,11 @@ fn size_of(w: Weed, a: f32, b: f32) -> (f32, f32) {
 }
 
 /// Меш зарослей на куске дна: скрещённые карточки, низ — по нарисованному дну.
+/// Куртины: шум в два-четыре метра.
+fn clump_at(x: f32, z: f32) -> f32 {
+    fbm(Vec2::new(x, z) * 0.32 + Vec2::new(17.9, 4.2)) * 0.7 + fbm(Vec2::new(x, z) * 0.9 + Vec2::new(3.3, 8.1)) * 0.3
+}
+
 pub fn weed_chunk(k: (i32, i32)) -> Option<Mesh> {
     let x0 = k.0 as f32 * CHUNK;
     let z0 = k.1 as f32 * CHUNK;
@@ -192,20 +199,33 @@ pub fn weed_chunk(k: (i32, i32)) -> Option<Mesh> {
         for ix in 0..n {
             let gx = (x0 / STEP) as i32 + ix;
             let gz = (z0 / STEP) as i32 + iz;
-            let x = x0 + (ix as f32 + hash2(gx, gz, 1)) * STEP;
-            let z = z0 + (iz as f32 + hash2(gx, gz, 2)) * STEP;
+            // Сдвиг шире клетки: иначе растения стоят по сетке ровными рядами.
+            let x = x0 + (ix as f32 + hash2(gx, gz, 1) * 1.8 - 0.4) * STEP;
+            let z = z0 + (iz as f32 + hash2(gx, gz, 2) * 1.8 - 0.4) * STEP;
             let Some((g, depth)) = ground_at(x, z) else { continue };
             let patch = fbm(Vec2::new(x, z) * 0.12 + Vec2::new(5.3, 1.1));
-            let clump = fbm(Vec2::new(x, z) * 0.75 + Vec2::new(17.9, 4.2));
-            let Some(w) = weed_at(g, depth, patch, clump, hash2(gx, gz, 3)) else { continue };
+            let clump = clump_at(x, z);
+            let Some((w, dens)) = weed_at(g, depth, patch, clump, hash2(gx, gz, 3)) else { continue };
+            // На краю луга зостера не рассыпана поодиночке, а редеет кучками.
+            if w == Weed::Zostera && dens < 0.75 && fbm(Vec2::new(x, z) * 1.5 + Vec2::new(9.4, 2.2)) < 0.62 - dens * 0.55 {
+                continue;
+            }
             let (mut wd, mut h) = size_of(w, hash2(gx, gz, 6), hash2(gx, gz, 7));
-            // На краю пятна заросль ниже.
-            let edge = smoothstep(0.3, 0.55, patch);
-            h *= 0.6 + 0.4 * edge;
-            wd *= 0.75 + 0.25 * edge;
+            // В середине куртины растения выше и пышнее, к краю — мельче.
+            let core = smoothstep(0.1, 0.8, dens);
+            h *= 0.45 + 0.85 * core;
+            wd *= 0.7 + 0.45 * core;
             let cell = w as usize;
             let (cu, cv) = ((cell % 2) as f32 * 0.5, (cell / 2) as f32 * 0.5);
-            let quads = if w == Weed::Cystoseira { 3 } else { 2 };
+            let quads = if w == Weed::Cystoseira || (w == Weed::Zostera && hash2(gx, gz, 13) < 0.4) { 3 } else { 2 };
+            // Наклон всего растения: по течению (общий снос) и чуть в свою сторону.
+            let la = hash2(gx, gz, 14) * std::f32::consts::TAU;
+            let lean_amt = match w {
+                Weed::Zostera => 0.12 + 0.4 * hash2(gx, gz, 15),
+                Weed::Cystoseira => 0.05 + 0.2 * hash2(gx, gz, 15),
+                _ => 0.04 + 0.1 * hash2(gx, gz, 15),
+            };
+            let tilt = (Vec3::new(la.cos(), 0.0, la.sin()) * 0.6 + Vec3::new(0.78, 0.0, 0.62) * 0.4) * lean_amt * h;
             let phase = hash2(gx, gz, 5);
             let yaw0 = hash2(gx, gz, 8) * std::f32::consts::TAU;
             let shade = 0.8 + hash2(gx, gz, 9) * 0.4;
@@ -234,8 +254,8 @@ pub fn weed_chunk(k: (i32, i32)) -> Option<Mesh> {
                 for row in 0..=ROWS {
                     let t = row as f32 / ROWS as f32;
                     for (s, u) in [(-0.5f32, 0.0f32), (0.5, 1.0)] {
-                        let px = x + dir.x * s * wd + back.x * t * t;
-                        let pz = z + dir.z * s * wd + back.z * t * t;
+                        let px = x + dir.x * s * wd + (back.x + tilt.x) * t * t;
+                        let pz = z + dir.z * s * wd + (back.z + tilt.z) * t * t;
                         let gy = crate::level::mesh_y(px, pz);
                         pos.push([px, gy - 0.03 + h * t, pz]);
                         let nn = (Vec3::Y * 0.6 + side_n * if q % 2 == 0 { 0.4 } else { -0.4 }).normalize();
@@ -387,9 +407,9 @@ mod tests {
                         grounds.2 += 1;
                     }
                     let patch = fbm(Vec2::new(x, z) * 0.12 + Vec2::new(5.3, 1.1));
-                    let clump = fbm(Vec2::new(x, z) * 0.75 + Vec2::new(17.9, 4.2));
+                    let clump = clump_at(x, z);
                     for roll in [0.05, 0.25, 0.5, 0.75] {
-                        if let Some(w) = weed_at(g, depth, patch, clump, roll) {
+                        if let Some((w, _)) = weed_at(g, depth, patch, clump, roll) {
                             *seen.entry(w).or_default() += 1;
                         }
                     }
@@ -440,3 +460,4 @@ mod spots {
         }
     }
 }
+

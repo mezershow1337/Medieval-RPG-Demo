@@ -133,8 +133,10 @@ pub fn water_material(m: &Mood, map: Option<Handle<Image>>, full: bool) -> Water
         extension: WaterExt {
             water: WaterUniform {
                 sky: m.sky_uniform(),
-                // w у deep — плотность воды: 1.7 даёт тёмную, глубокую на вид воду уже в метре от берега.
-                deep: Vec4::new(0.019, 0.036, 0.024, 1.7),
+                // w у deep — плотность воды. Вода у Херсонеса прозрачная: на мелководье (2–5 м)
+                // сверху видно дно, заросли и камни, а глубже 15–20 м — уже тёмная толща.
+                // При 1,7 дно гасло уже в метре от берега и мелководье сверху выходило чёрным.
+                deep: Vec4::new(0.019, 0.036, 0.024, 0.6),
                 shallow: Vec4::new(0.035, 0.085, 0.08, 1.0),
                 params: Vec4::new(if m.day { 2.0 } else { 3.0 }, 1.0, 1.0, if full { 0.0 } else { 1.0 }),
                 waves: Vec4::new(1.0, crate::level::WATER_Y, 1.0, 0.0),
