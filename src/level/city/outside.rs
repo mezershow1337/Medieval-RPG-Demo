@@ -184,11 +184,85 @@ fn terrace(b: &mut Builder, r: Rect, mat: Mat) -> f32 {
     let (lo, y) = terrace_levels(r);
     b.at(r.cx(), r.cz());
     b.solid([r.x0, lo - 0.8, r.z0], [r.x1, y, r.z1], mat);
-    // Ступени вокруг, чтобы на террасу можно было подняться с любой стороны.
-    let levels = (((y - lo) / 0.4).ceil() as usize).saturating_sub(1).min(5);
-    for i in 1..=levels {
-        let e = 0.6 * i as f32;
-        b.solid([r.x0 - e, lo - 0.8, r.z0 - e], [r.x1 + e, y - 0.4 * i as f32, r.z1 + e], mat);
+    // Площадка — утоптанная земля, а не каменный пол.
+    b.decor([r.x0 + 0.02, y - 0.05, r.z0 + 0.02], [r.x1 - 0.02, y + 0.012, r.z1 - 0.02], Mat::Earth);
+    // Склон вокруг — земляная насыпь откосом (как подсыпают двор на склоне), под кромкой —
+    // полоса бутовой кладки в ладонь. Раньше вокруг шли каменные ступени уступами, и дом на
+    // склоне стоял на пирамиде. Для ходьбы — мелкие невидимые ступени по линии откоса.
+    const LIP: f32 = 0.15;
+    const SLOPE: f32 = 0.67;
+    let n = ((y - LIP - lo) / 0.1).ceil().clamp(0.0, 40.0) as usize;
+    for i in 1..=n {
+        let e = 0.15 * i as f32;
+        b.invisible.push(Aabb::new(Vec3::new(r.x0 - e, lo - 0.8, r.z0 - e), Vec3::new(r.x1 + e, y - LIP - 0.1 * (i - 1) as f32, r.z1 + e)));
+    }
+    // Кольцо по краю площадки: точка на кромке и наружная нормаль; на углах нормаль
+    // поворачивается веером, и откос обходит угол конусом.
+    let mut ring: Vec<(Vec3, Vec3)> = Vec::new();
+    let corners = [(Vec2::new(r.x0, r.z0), -FRAC_PI_2 - FRAC_PI_2), (Vec2::new(r.x1, r.z0), -FRAC_PI_2), (Vec2::new(r.x1, r.z1), 0.0), (Vec2::new(r.x0, r.z1), FRAC_PI_2)];
+    for k in 0..4 {
+        let (c, a0) = corners[k];
+        for j in 0..=4 {
+            let a = a0 + FRAC_PI_2 * j as f32 / 4.0;
+            ring.push((Vec3::new(c.x, y - LIP, c.y), Vec3::new(a.cos(), 0.0, a.sin())));
+        }
+        let (c1, _) = corners[(k + 1) % 4];
+        let len = c.distance(c1);
+        let steps = (len / 0.6).ceil().max(1.0) as usize;
+        let dir = Vec3::new(c1.x - c.x, 0.0, c1.y - c.y) / len;
+        let out = Vec3::new(dir.z, 0.0, -dir.x);
+        for j in 1..steps {
+            let q = Vec3::new(c.x, y - LIP, c.y) + dir * (len * j as f32 / steps as f32);
+            ring.push((q, out));
+        }
+    }
+    // Нижний край откоса — там, где его линия уходит в землю.
+    let foot = |p: Vec3, n: Vec3| -> Vec3 {
+        let mut e = 0.0;
+        while e < 4.0 {
+            let q = p + n * e;
+            let line = p.y - e * SLOPE;
+            if line <= ground_y(q.x, q.z) - 0.04 {
+                return Vec3::new(q.x, ground_y(q.x, q.z) - 0.04, q.z);
+            }
+            e += 0.15;
+        }
+        let q = p + n * 4.0;
+        Vec3::new(q.x, ground_y(q.x, q.z) - 0.04, q.z)
+    };
+    let rows: Vec<(Vec3, Vec3, Vec3)> = ring.iter().map(|&(p, n)| { let f = foot(p, n); (p, Vec3::new(f.x, f.y.min(p.y), f.z), n) }).collect();
+    let m = b.mesh(Mat::Terrain);
+    let count = rows.len();
+    for i in 0..count {
+        let (a0, a1, na) = rows[i];
+        let (b0, b1, nb) = rows[(i + 1) % count];
+        // Где земля и так у кромки (верх по склону), откоса нет.
+        if a0.y - a1.y < 0.03 && b0.y - b1.y < 0.03 {
+            continue;
+        }
+        let up_a = (Vec3::Y + na * SLOPE).normalize();
+        let up_b = (Vec3::Y + nb * SLOPE).normalize();
+        let ids = [
+            m.vert(a0, up_a, Vec2::new(a0.x, a0.z)),
+            m.vert(b0, up_b, Vec2::new(b0.x, b0.z)),
+            m.vert(b1, up_b.lerp(Vec3::Y, 0.5).normalize(), Vec2::new(b1.x, b1.z)),
+            m.vert(a1, up_a.lerp(Vec3::Y, 0.5).normalize(), Vec2::new(a1.x, a1.z)),
+        ];
+        // Обход — против часовой, если смотреть сверху-снаружи (на углах верхние точки совпадают —
+        // один из треугольников вырожден, другой даёт конус).
+        let pos = [a0, b0, b1, a1];
+        let out = na + nb + Vec3::Y;
+        for [i0, i1, i2] in [[0usize, 1, 2], [0, 2, 3]] {
+            let face = (pos[i1] - pos[i0]).cross(pos[i2] - pos[i0]);
+            if face.length_squared() < 1e-8 {
+                continue;
+            }
+            if face.dot(out) > 0.0 {
+                m.index_tri(ids[i0], ids[i1], ids[i2]);
+            } else {
+                m.index_tri(ids[i0], ids[i2], ids[i1]);
+            }
+        }
     }
     y
 }
@@ -262,7 +336,7 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
     });
     // Жерди-прижимы поперёк конька (каждые ~1.1 м) и стропила под свесом.
     {
-        let m = b.mesh(Mat::Wood);
+        let m = b.mesh(Mat::Timber);
         let len = if ridge_x { ro.w() } else { ro.d() };
         let n = (len / 1.1).round().max(2.0) as usize;
         let slope = Vec2::new(half + over, top - e).normalize();
@@ -279,22 +353,76 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
                     let z = ro.z0 + 0.15 + (len - 0.3) * t;
                     (Vec3::new(r.cx(), y0, z), Vec3::new(r.cx() + sgn * slope.x * 0.75, y1, z))
                 };
-                m.beam(a, c, 0.025, 0.025, Vec3::Y);
+                m.beam_along(a, c, 0.025, 0.025, Vec3::Y);
             }
         }
     }
-    // Фронтон доходит до нижней кромки пласта (низа кровли), а не до её верха: без свеса торец
-    // пласта стоит в той же плоскости, и выше он перекрывал фронтон — мерцало.
-    let (eave, top) = (eave - th, top - th);
+    // Фронтоны: толстый щит (кладка или доски) от верха стен до конька — с лица, с изнанки
+    // (раньше был один лист наружу, и изнутри в треугольнике было небо) и по скатам сверху.
+    // Верх щита — внутри пласта камыша (на 6–20 см ниже его лица): кладка не проступает
+    // полосой по кровле.
     let m = b.mesh(gable);
+    let t = 0.3;
+    let sink = |d: f32| 0.06 + 0.14 * (1.0 - d / half).max(0.0);
+    let slope_y = |d: f32| eave + rise * (1.0 - d / half).max(0.0) - sink(d);
+    let apex = top - sink(0.0);
+    let base = eave - 0.06;
     if ridge_x {
         for (x, s) in [(r.x0, -1.0f32), (r.x1, 1.0)] {
-            m.tri(Vec3::new(x, eave, r.z0), Vec3::new(x, eave, r.z1), Vec3::new(x, top, r.cz()), Vec3::X * s);
+            let xi = x - s * t;
+            m.tri(Vec3::new(x, base, r.z0), Vec3::new(x, base, r.z1), Vec3::new(x, apex, r.cz()), Vec3::X * s);
+            m.tri(Vec3::new(xi, base, r.z1), Vec3::new(xi, base, r.z0), Vec3::new(xi, apex, r.cz()), -Vec3::X * s);
+            for z in [r.z0, r.z1] {
+                m.quad([Vec3::new(x, slope_y(half), z), Vec3::new(x, apex, r.cz()), Vec3::new(xi, apex, r.cz()), Vec3::new(xi, slope_y(half), z)], Vec3::Y);
+            }
         }
     } else {
         for (z, s) in [(r.z0, -1.0f32), (r.z1, 1.0)] {
-            m.tri(Vec3::new(r.x0, eave, z), Vec3::new(r.x1, eave, z), Vec3::new(r.cx(), top, z), Vec3::Z * s);
+            let zi = z - s * t;
+            m.tri(Vec3::new(r.x0, base, z), Vec3::new(r.x1, base, z), Vec3::new(r.cx(), apex, z), Vec3::Z * s);
+            m.tri(Vec3::new(r.x1, base, zi), Vec3::new(r.x0, base, zi), Vec3::new(r.cx(), apex, zi), -Vec3::Z * s);
+            for x in [r.x0, r.x1] {
+                m.quad([Vec3::new(x, slope_y(half), z), Vec3::new(r.cx(), apex, z), Vec3::new(r.cx(), apex, zi), Vec3::new(x, slope_y(half), zi)], Vec3::Y);
+            }
         }
+    }
+    // Изнутри — стропила-жерди под пластом камыша (через ~0,9 м) и конёк-прогон: без них
+    // потолок читался гладкой доской.
+    let len = if ridge_x { r.w() } else { r.d() };
+    let nraf = ((len - 0.8) / 0.9).round().max(1.0) as usize;
+    let under_y = |d: f32| top - 0.25 - rise * d / half;
+    for i in 0..=nraf {
+        let a = if ridge_x { r.x0 } else { r.z0 } + 0.4 + (len - 0.8) * i as f32 / nraf as f32;
+        for sgn in [-1.0f32, 1.0] {
+            let (d0, d1) = (half - 0.35, 0.05);
+            let at = |d: f32| {
+                let y = under_y(d) - 0.06;
+                if ridge_x { Vec3::new(a, y, r.cz() + sgn * d) } else { Vec3::new(r.cx() + sgn * d, y, a) }
+            };
+            kit::pole(b, at(d0), at(d1), 0.055);
+        }
+    }
+    // Обрешётка: тонкие жерди поперёк стропил через ~0,32 м — к ним привязан камыш. Снизу
+    // видны ряды жердей и между ними — комли снопов, а не сплошной гладкий пласт.
+    let span = if ridge_x { (r.x0 + 0.12, r.x1 - 0.12) } else { (r.z0 + 0.12, r.z1 - 0.12) };
+    let nlath = ((half - 0.35) / 0.32).floor().max(1.0) as usize;
+    for i in 0..=nlath {
+        let d = 0.2 + (half - 0.55) * i as f32 / nlath as f32;
+        for sgn in [-1.0f32, 1.0] {
+            let y = under_y(d) - 0.025;
+            let (a, c) = if ridge_x {
+                (Vec3::new(span.0, y, r.cz() + sgn * d), Vec3::new(span.1, y, r.cz() + sgn * d))
+            } else {
+                (Vec3::new(r.cx() + sgn * d, y, span.0), Vec3::new(r.cx() + sgn * d, y, span.1))
+            };
+            kit::pole(b, a, c, 0.022);
+        }
+    }
+    let ry = top - 0.25 - 0.11;
+    if ridge_x {
+        kit::pole(b, Vec3::new(r.x0 + 0.1, ry, r.cz()), Vec3::new(r.x1 - 0.1, ry, r.cz()), 0.09);
+    } else {
+        kit::pole(b, Vec3::new(r.cx(), ry, r.z0 + 0.1), Vec3::new(r.cx(), ry, r.z1 - 0.1), 0.09);
     }
 }
 
@@ -628,19 +756,13 @@ fn goth_house(b: &mut Builder, p: Vec2, front: kit::Side, k: usize, rng: &mut Rn
     let seed = rng.int(1000) as u32;
     b.placed(Vec3::new(p.x, y, p.y), move |t| {
         let mut rng = Rng::new(seed);
-        let r = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
-        let h = 2.3;
-        let wt = 0.65;
-        let door = [Op::Door { s: 0.0, w: 1.1, h: 1.9 }];
-        let none: [Op; 0] = [];
-        let ops = |s: kit::Side| -> &[Op] { if s == front { &door } else { &none } };
-        kit::wall_x(t, r.x0, r.x1, r.z0 + wt / 2.0, wt, h, ops(kit::Side::N), Mat::Rubble);
-        kit::wall_x(t, r.x0, r.x1, r.z1 - wt / 2.0, wt, h, ops(kit::Side::S), Mat::Rubble);
-        kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x0 + wt / 2.0, wt, h, ops(kit::Side::W), Mat::Rubble);
-        kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x1 - wt / 2.0, wt, h, ops(kit::Side::E), Mat::Rubble);
-        // Конёк — вдоль длинной стороны.
-        thatch_roof(t, r, h, 1.9, along_x, 0.6, Mat::Rubble);
-        t.decor([r.x0 + wt, 0.0, r.z0 + wt], [r.x1 - wt, 0.03, r.z1 - wt], Mat::Earth);
+        // Пресет мазанки: дверь на улицу, конёк вдоль длинной стороны; у каждого двора — оконце
+        // со своей стороны (сбоку от двери или в задней стене).
+        let rear = match front { kit::Side::N => kit::Side::S, kit::Side::S => kit::Side::N, kit::Side::W => kit::Side::E, kit::Side::E => kit::Side::W };
+        let win = if seed % 2 == 0 { (front, 1.6) } else { (rear, -0.6) };
+        let c = super::presets::Cottage { wt: 0.65, ridge_x: along_x, over: 0.6, door: (front, 0.0, 1.1), windows: [Some(win), None, None], ..super::presets::Cottage::new(w, d) };
+        super::presets::stone_cottage(t, &c);
+        let (r, h, wt) = (c.rect(), c.wall_h, c.wt);
         // Внутри: очаг в центре, лежанка у дальней стены, пифос, ткацкий станок или жернов.
         let back = -front.out() * (if along_x { d } else { w } / 2.0 - wt - 0.6);
         kit::hearth(t, Vec3::new(0.0, 0.0, 0.0) + front.out() * 0.3);
@@ -701,40 +823,231 @@ fn steppe_camp(b: &mut Builder) {
 }
 
 /// Юрта: решётчатая стена и купол из войлока на жердях, дверной проём на `door_yaw`.
+/// Войлок не гладкий цилиндр: стенные полотнища перетянуты волосяными арканами (между ними
+/// войлок выпирает), низ подогнут по земле и придавлен; купол провисает между жердями-уни,
+/// сверху крест-накрест идут арканы от тюндюка, дымовой клапан откинут. Внутри видны решётка
+/// стены (косые рейки), жерди купола и кольцо тюндюка, у двери — скатанный войлочный полог.
 fn yurt(b: &mut Builder, p: Vec2, r: f32, door_yaw: f32, rng: &mut Rng) {
     let y = [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)].iter().map(|(dx, dz)| ground_y(p.x + dx, p.y + dz)).fold(f32::MIN, f32::max);
     let base = Vec3::new(p.x, y, p.y);
     b.at(p.x, p.y);
     let wall_h = 1.6;
     let door_w = 0.55;
-    // Войлочная стена — дугой, с разрывом под дверь.
     let gap = door_w / r;
-    let wall = [(r, -0.6), (r, wall_h)];
-    b.mesh(Mat::Felt).lathe_arc(base, &wall, door_yaw + gap, door_yaw + TAU - gap, 18, false);
-    b.mesh(Mat::Felt).lathe_arc(base, &[(r - 0.08, -0.6), (r - 0.08, wall_h)], door_yaw + gap, door_yaw + TAU - gap, 18, true);
-    // Купол и дымовое кольцо (тюндюк).
-    let roof: Vec<(f32, f32)> = (0..=6).map(|k| {
-        let t = k as f32 / 6.0;
-        (r + 0.1 - t * (r - 0.45), wall_h + (1.0 - (1.0 - t).powi(2)) * r * 0.55)
-    }).collect();
-    b.roof(Mat::Felt, |m| m.lathe(base, &roof, 18));
-    b.mesh(Mat::Wood).lathe(base + Vec3::Y * (roof[6].1 - 0.05), &[(0.5, 0.0), (0.5, 0.15), (0.38, 0.15), (0.38, 0.0)], 10);
-    // Обвязка волосяными арканами.
-    for hh in [0.6, 1.3] {
-        b.mesh(Mat::Canvas).lathe_arc(base, &[(r + 0.03, hh), (r + 0.03, hh + 0.06)], door_yaw + gap, door_yaw + TAU - gap, 18, false);
+    let (a0, a1) = (door_yaw + gap, door_yaw + TAU - gap);
+    // Решётка: головок по кругу (на каждую опирается жердь купола).
+    let heads = ((TAU * r / 0.42).round() as usize).max(24);
+    let ph = rng.range(0.0, TAU);
+    let bands = [0.42f32, 1.02, 1.5];
+    // Радиус стены на угле `a` и высоте `h` (над основанием): арканы перетягивают, между ними
+    // войлок выпирает; у головок решётки чуть бугрится; полотнища немного разные.
+    let wall_r = move |a: f32, h: f32| -> f32 {
+        let mut pull = 0.0f32;
+        for bh in bands {
+            pull += (-((h - bh) / 0.12).powi(2)).exp();
+        }
+        let bulge = 0.022 * (1.0 - pull.min(1.0));
+        let lattice = 0.006 * (a * heads as f32 + ph).cos().abs();
+        let sheet = 0.012 * (a * 2.0 + ph * 1.7).sin() * (h / wall_h).min(1.0);
+        r + bulge + lattice + sheet - 0.012 * pull.min(1.0)
+    };
+    // Земля под стеной на угле `a` (относительно основания): низ войлока ложится на неё.
+    let ground_at = |a: f32, rr: f32| ground_y(p.x + a.cos() * rr, p.y + a.sin() * rr) - y;
+    let na = heads * 2;
+    let ang = move |i: usize| a0 + (a1 - a0) * i as f32 / na as f32;
+    // Стена снаружи: от земли (с подгибом войлока) до верха решётки.
+    let rows = [0.0f32, 0.04, 0.12, 0.3, 0.42, 0.56, 0.78, 1.02, 1.18, 1.36, 1.5, 1.6];
+    let low: Vec<f32> = (0..=na).map(|i| ground_at(ang(i), r).min(0.0)).collect();
+    {
+        let low = low.clone();
+        let m = b.mesh(Mat::Felt);
+        kit::grid_shell(
+            m,
+            na,
+            rows.len() - 1,
+            false,
+            &|i, j| {
+                let a = ang(i);
+                let h = rows[j];
+                // Низ: войлок подогнут и прижат к земле — край отходит наружу и ложится на неё.
+                let (hh, flare) = if j == 0 { (low[i] - 0.03, 0.07) } else if j == 1 { (low[i].max(-0.3) + 0.05, 0.035) } else { (h, 0.0) };
+                let rr = wall_r(a, h.max(0.05)) + flare;
+                base + Vec3::new(a.cos() * rr, hh, a.sin() * rr)
+            },
+            &|i, j| Vec2::new(ang(i) * r, wall_h - rows[j]),
+        );
     }
-    // Дверная рама.
+    // Изнанка стены — войлок за решёткой.
+    b.mesh(Mat::Felt).lathe_arc(base, &[(r - 0.07, -0.05), (r - 0.07, wall_h)], a0, a1, 36, true);
+    // Купол: от верха стены до тюндюка, провисает между жердями (жерди на чётных столбцах).
+    let crown_r = 0.5;
+    let crown_y = wall_h + r * 0.55;
+    let dome = move |a: f32, t: f32| -> Vec3 {
+        let rr = r + 0.09 - t * (r + 0.09 - crown_r);
+        let yy = wall_h - 0.04 + (1.0 - (1.0 - t).powf(1.6)) * (crown_y - wall_h + 0.04);
+        let sag = 0.035 * (a * heads as f32 * 0.5 + ph).sin().powi(2) * (t * (1.0 - t) * 4.0).min(1.0);
+        let n = Vec3::new(a.cos() * (crown_y - wall_h) / r, 1.0, a.sin() * (crown_y - wall_h) / r).normalize();
+        Vec3::new(a.cos() * rr, yy, a.sin() * rr) - n * sag
+    };
+    let nt = 8;
+    // Нижние полотнища купола — светлый войлок, верхнее у тюндюка — закопчённое дымом, бурое.
+    let soot_from = 6;
+    let dome_uv = move |i: usize, j: usize| {
+        let a = TAU * i as f32 / (heads * 2) as f32;
+        Vec2::new(a * r, (1.0 - j as f32 / nt as f32) * r * 0.9)
+    };
+    b.roof(Mat::Felt, |m| {
+        kit::grid_shell(m, heads * 2, soot_from, false, &|i, j| base + dome(TAU * i as f32 / (heads * 2) as f32, j as f32 / nt as f32), &dome_uv);
+    });
+    b.roof(Mat::Sacking, |m| {
+        kit::grid_shell(m, heads * 2, nt - soot_from, false, &|i, j| base + dome(TAU * i as f32 / (heads * 2) as f32, (j + soot_from) as f32 / nt as f32) * Vec3::new(1.0, 1.0, 1.0) + Vec3::Y * 0.004, &|i, j| dome_uv(i, j + soot_from));
+    });
+    // Край верхнего полотнища лежит внахлёст на нижнем.
+    {
+        let pts: Vec<Vec3> = (0..=heads * 2).map(|i| {
+            let a = TAU * i as f32 / (heads * 2) as f32;
+            let q = dome(a, soot_from as f32 / nt as f32);
+            base + q + Vec3::new(q.x, 0.0, q.z).normalize_or_zero() * 0.01 + Vec3::Y * 0.008
+        }).collect();
+        b.mesh(Mat::Sacking).beam_path(&pts, 0.03, 0.008, Vec3::Y);
+    }
+    // Узорная тканая лента по верху стены (как у кочевников — шерстяной пояс поверх войлока).
+    {
+        let (h0, h1) = (wall_h - 0.34, wall_h - 0.08);
+        let na = heads * 2;
+        let band = |i: usize, j: usize| {
+            let a = a0 + (a1 - a0) * i as f32 / na as f32;
+            let h = if j == 0 { h0 } else { h1 };
+            let rr = wall_r(a, h).max(wall_r(a, (h0 + h1) * 0.5)) + 0.014;
+            base + Vec3::new(a.cos() * rr, h, a.sin() * rr)
+        };
+        kit::grid_shell(b.mesh(Mat::Rug), na, 1, false, &band, &|i, j| Vec2::new(i as f32 * 0.2, j as f32 * 0.26));
+    }
+    // Изнанка купола (видна изнутри) — закопчённый войлок.
+    b.mesh(Mat::Felt).lathe(base, &[(crown_r + 0.55, crown_y - 0.06 - 0.55 * (crown_y - wall_h) / (r - crown_r)), (r - 0.05, wall_h - 0.05)], 24);
+    b.mesh(Mat::Felt).lathe(base, &[(crown_r + 0.02, crown_y - 0.06), (crown_r + 0.57, crown_y - 0.065 - 0.57 * (crown_y - wall_h) / (r - crown_r))], 24);
+    // Край нижнего полотнища купола: свисает на стену складкой.
+    b.mesh(Mat::Felt).lathe_arc(base, &[(r + 0.1, wall_h - 0.02), (r + 0.075, wall_h - 0.2)], 0.0, TAU, 48, false);
+    // Тюндюк — деревянное кольцо со спицами крест-накрест; поверх — откинутый клапан.
+    let crown = base + Vec3::Y * crown_y;
+    b.mesh(Mat::Timber).lathe(crown - Vec3::Y * 0.06, &[(crown_r + 0.04, 0.0), (crown_r + 0.04, 0.1), (crown_r - 0.05, 0.1), (crown_r - 0.05, 0.0), (crown_r + 0.04, 0.0)], 20);
+    for k in 0..3 {
+        let a = ph + k as f32 * PI / 3.0;
+        let d = Vec3::new(a.cos(), 0.0, a.sin()) * (crown_r - 0.04);
+        kit::rod(b, Mat::Timber, crown - d + Vec3::Y * 0.06, crown + d + Vec3::Y * 0.06, 0.025, 6);
+    }
+    // Дымовой клапан (урх) откинут на подветренную сторону: войлочный лоскут с провисом.
+    {
+        let a = ph + 0.9;
+        let (f, s) = (Vec3::new(a.cos(), 0.0, a.sin()), Vec3::new(-a.sin(), 0.0, a.cos()));
+        let hinge = crown + f * (crown_r + 0.05) + Vec3::Y * 0.04;
+        let m = b.mesh(Mat::Felt);
+        let w = crown_r + 0.2;
+        let pts = |u: f32, v: f32| hinge + s * (u * w) + f * (v * 0.75) - Vec3::Y * (v * v * 0.28 + 0.03 * (1.0 - u * u) * v);
+        let n = 4;
+        for i in 0..n {
+            for j in 0..3 {
+                let (u0, u1) = (-1.0 + 2.0 * i as f32 / n as f32, -1.0 + 2.0 * (i + 1) as f32 / n as f32);
+                let (v0, v1) = (j as f32 / 3.0, (j + 1) as f32 / 3.0);
+                m.quad([pts(u0, v0), pts(u1, v0), pts(u1, v1), pts(u0, v1)], Vec3::Y);
+                m.quad([pts(u0, v0) - Vec3::Y * 0.015, pts(u0, v1) - Vec3::Y * 0.015, pts(u1, v1) - Vec3::Y * 0.015, pts(u1, v0) - Vec3::Y * 0.015], -Vec3::Y);
+            }
+        }
+    }
+    // Волосяные арканы: три пояса по стене и восемь от тюндюка по куполу вниз (тёмные).
+    for (k, bh) in bands.into_iter().enumerate() {
+        let n = heads * 2;
+        let pts: Vec<Vec3> = (0..=n)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                let rr = wall_r(a, bh) + 0.012;
+                base + Vec3::new(a.cos() * rr, bh + 0.01 * (k as f32 - 1.0), a.sin() * rr)
+            })
+            .collect();
+        b.mesh(Mat::Leather).beam_path(&pts, 0.018, 0.014, Vec3::Y);
+    }
+    for k in 0..8 {
+        let a = ph + 0.2 + k as f32 * TAU / 8.0;
+        let pts: Vec<Vec3> = (0..=nt)
+            .map(|j| {
+                let t = j as f32 / nt as f32;
+                let q = dome(a, t);
+                let n = Vec3::new(q.x, 0.0, q.z).normalize_or_zero() * 0.3 + Vec3::Y;
+                base + q + n.normalize() * 0.012
+            })
+            .collect();
+        b.mesh(Mat::Leather).beam_path(&pts, 0.016, 0.012, Vec3::Y);
+    }
+    // Внутри: решётка-хана из косых реек и жерди-уни от каждой головки к тюндюку.
+    {
+        let ri = r - 0.11;
+        let step = (a1 - a0) / heads as f32;
+        for i in 0..heads {
+            let a = a0 + step * i as f32;
+            for (da, h0, h1) in [(step * 2.0, 0.02, wall_h - 0.05), (-step * 2.0, 0.02, wall_h - 0.05)] {
+                let ae = a + da;
+                if ae < a0 - 1e-3 || ae > a1 + 1e-3 {
+                    continue;
+                }
+                let lo = base + Vec3::new(a.cos() * ri, h0, a.sin() * ri);
+                let hi = base + Vec3::new(ae.cos() * ri, h1, ae.sin() * ri);
+                // Рейка идёт по дуге стены (иначе срезала бы угол внутрь).
+                let mid_a = (a + ae) * 0.5;
+                let mid = base + Vec3::new(mid_a.cos() * ri, (h0 + h1) * 0.5, mid_a.sin() * ri);
+                b.mesh(Mat::Wood).beam_path(&[lo, mid, hi], 0.014, 0.008, Vec3::new(mid_a.cos(), 0.0, mid_a.sin()));
+            }
+        }
+        for i in 0..heads {
+            let a = TAU * i as f32 / heads as f32 + ph * 0.0;
+            let a = a + step * 0.0;
+            let foot = base + Vec3::new(a.cos() * (r - 0.1), wall_h - 0.08, a.sin() * (r - 0.1));
+            let top = crown + Vec3::new(a.cos() * (crown_r - 0.02), -0.07, a.sin() * (crown_r - 0.02));
+            kit::rod(b, Mat::Timber, foot, top, 0.022, 5);
+        }
+    }
+    // Дверная рама и порог; над проёмом скатан войлочный полог, подвязанный арканами.
     let dir = Vec3::new(door_yaw.cos(), 0.0, door_yaw.sin());
     let side = Vec3::new(-dir.z, 0.0, dir.x);
     let dp = base + dir * r;
-    let m = b.mesh(Mat::Wood);
+    let door_h = 1.42;
     for s in [-1.0f32, 1.0] {
-        m.beam(dp + side * s * door_w - Vec3::Y * 0.6, dp + side * s * door_w + Vec3::Y * 1.5, 0.05, 0.05, dir);
+        kit::rod(b, Mat::Timber, dp + side * s * door_w - Vec3::Y * 0.3, dp + side * s * door_w + Vec3::Y * (door_h + 0.08), 0.045, 6);
     }
-    m.beam(dp - side * (door_w + 0.05) + Vec3::Y * 1.5, dp + side * (door_w + 0.05) + Vec3::Y * 1.5, 0.05, 0.07, Vec3::Y);
-    // Пол — войлочные кошмы; очаг в центре.
-    b.mesh(Mat::Felt).disc(base + Vec3::Y * 0.04, r - 0.1, 14, true);
+    b.mesh(Mat::Timber).beam_along(dp - side * (door_w + 0.08) + Vec3::Y * door_h, dp + side * (door_w + 0.08) + Vec3::Y * door_h, 0.05, 0.06, Vec3::Y);
+    b.mesh(Mat::Timber).beam_along(dp - side * (door_w + 0.06) + Vec3::Y * 0.04, dp + side * (door_w + 0.06) + Vec3::Y * 0.04, 0.06, 0.05, Vec3::Y);
+    // Стена над дверью до верха решётки.
+    b.mesh(Mat::Felt).obox(dp + Vec3::Y * ((door_h + wall_h) * 0.5 + 0.03), Vec3::new(0.035, (wall_h - door_h) * 0.5, door_w + 0.1), door_yaw);
+    let roll_c = dp + dir * 0.07 + Vec3::Y * (door_h + 0.14);
+    kit::rod(b, Mat::Felt, roll_c - side * (door_w + 0.12), roll_c + side * (door_w + 0.12), 0.085, 10);
+    // Узорный войлочный полог, подвёрнутый наполовину: висит из-под скатки до пояса.
+    {
+        let top = dp + dir * 0.1 + Vec3::Y * (door_h + 0.06);
+        let pt = |i: usize, j: usize| {
+            let (u, v) = (i as f32 / 6.0, j as f32 / 3.0);
+            top + side * ((u - 0.5) * 2.0 * (door_w + 0.06)) - Vec3::Y * (v * 0.55) + dir * (0.03 * v + 0.015 * (u * 9.0).sin() * v)
+        };
+        let uvp = |i: usize, j: usize| Vec2::new(i as f32 * 0.2, j as f32 * 0.18);
+        kit::grid_shell(b.mesh(Mat::Rug), 6, 3, false, &pt, &uvp);
+        kit::grid_shell(b.mesh(Mat::Rug), 6, 3, true, &pt, &uvp);
+    }
+    for s in [-0.6f32, 0.6] {
+        let q = roll_c + side * (s * door_w);
+        b.mesh(Mat::Rope).beam_path(&[q + Vec3::Y * 0.1 - dir * 0.05, q + dir * 0.09, q - Vec3::Y * 0.09 + dir * 0.02, q - dir * 0.08 - Vec3::Y * 0.02], 0.01, 0.01, side);
+    }
+    // Пол — кошмы внахлёст (войлок и узорные ковры); очаг в центре прямо на полу.
+    b.mesh(Mat::Felt).disc(base + Vec3::Y * 0.015, r - 0.08, 24, true);
+    for k in 0..4 {
+        let a = door_yaw + PI + (k as f32 - 1.5) * 0.95;
+        let c = base + Vec3::new(a.cos(), 0.0, a.sin()) * (r * 0.55) + Vec3::Y * (0.03 + 0.004 * k as f32);
+        let mat = if k % 2 == 0 { Mat::Felt } else { Mat::Rug };
+        b.mesh(mat).obox(c, Vec3::new(0.75, 0.008, 0.5), a + FRAC_PI_2);
+    }
+    let was_local = b.local;
+    b.local = true;
     kit::hearth(b, base + Vec3::Y * 0.02);
+    b.local = was_local;
+    // Огонь в очаге: дым уходит в тюндюк, свет — на решётку и жерди.
+    b.fire(base + Vec3::Y * 0.08, 0.2);
     if rng.chance(0.5) {
         b.loot(L::Household);
         kit::chest(b, base - dir * (r - 0.7), true);
@@ -805,23 +1118,15 @@ fn wagon(b: &mut Builder, p: Vec2, yaw: f32, covered: bool) {
 
 /// Костёр: кольцо камней, угли, огонь и свет.
 fn campfire(b: &mut Builder, p: Vec3) {
-    b.at(p.x, p.z);
-    kit::hearth(b, p);
-    let m = b.mesh(Mat::Wood);
-    for k in 0..4 {
-        let a = k as f32 / 4.0 * TAU + 0.4;
-        let d = Vec3::new(a.cos(), 0.0, a.sin());
-        m.beam(p + d * 0.45 + Vec3::Y * 0.1, p + d * 0.05 + Vec3::Y * 0.35, 0.05, 0.05, Vec3::Y);
-    }
-    b.torch(p.x, p.y + 0.55, p.z, Vec3::ZERO);
-    b.lamp(p + Vec3::Y * 1.0, Color::srgb(1.0, 0.6, 0.3), 30_000.0, 14.0);
-    // Сиденья-брёвна.
-    for k in 0..3 {
-        let a = k as f32 / 3.0 * TAU + 1.0;
+    kit::campfire(b, p, 0.85);
+    // Сиденья — брёвна с корой, на земле (концы по рельефу).
+    for k in 0..3u32 {
+        let a = k as f32 / 3.0 * TAU + 2.0;
         let c = p + Vec3::new(a.cos(), 0.0, a.sin()) * 2.6;
         let t = Vec3::new(-a.sin(), 0.0, a.cos()) * 0.9;
         let (ya, yc) = (ground_y((c - t).x, (c - t).z), ground_y((c + t).x, (c + t).z));
-        b.mesh(Mat::Wood).beam(Vec3::new((c - t).x, ya + 0.2, (c - t).z), Vec3::new((c + t).x, yc + 0.2, (c + t).z), 0.2, 0.2, Vec3::Y);
+        kit::log(b, Vec3::new((c - t).x, ya + 0.15, (c - t).z), Vec3::new((c + t).x, yc + 0.15, (c + t).z), 0.19, 0.17, (7400 + k).wrapping_add(p.x as i32 as u32));
+        kit::hidden(b, Vec3::new(c.x - 0.6, ya.min(yc), c.z - 0.6), Vec3::new(c.x + 0.6, ya.max(yc) + 0.34, c.z + 0.6));
     }
 }
 
@@ -833,11 +1138,11 @@ fn tether_line(b: &mut Builder, a: Vec2, c: Vec2) {
     for k in 0..=n {
         let p = a + (c - a) * (k as f32 / n as f32);
         let q = g(p.x, p.y);
-        b.mesh(Mat::Wood).beam(q - Vec3::Y * 0.3, q + Vec3::Y * 1.3, 0.07, 0.07, Vec3::X);
+        kit::pole(b, q - Vec3::Y * 0.3, q + Vec3::Y * 1.3, 0.07);
         kit::hidden(b, q - Vec3::new(0.1, 0.3, 0.1), q + Vec3::new(0.1, 1.3, 0.1));
         tops.push(q + Vec3::Y * 1.2);
     }
-    b.mesh(Mat::Canvas).beam_path(&tops, 0.015, 0.015, Vec3::Y);
+    b.mesh(Mat::Rope).beam_path(&tops, 0.015, 0.015, Vec3::Y);
 }
 
 // ---------------- аланы ----------------
@@ -874,10 +1179,10 @@ fn cone_tent(b: &mut Builder, p: Vec2, r: f32, door_yaw: f32) {
     // Покрышка — и крыша, и стена: внутри тесно ровно настолько, насколько она клонится.
     b.roof(Mat::Felt, |m| m.lathe_arc(base - Vec3::Y * 0.4, &[(r * 1.08, 0.0), (r, 0.4), (0.12, h)], door_yaw + gap, door_yaw + TAU - gap, 14, false));
     b.mesh(Mat::Felt).lathe_arc(base - Vec3::Y * 0.4, &[(r * 1.08 - 0.06, 0.0), (r - 0.06, 0.4), (0.06, h - 0.1)], door_yaw + gap, door_yaw + TAU - gap, 14, true);
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for k in 0..7 {
         let a = k as f32 / 7.0 * TAU;
-        m.beam(base + Vec3::new(a.cos() * r, 0.0, a.sin() * r), base + Vec3::Y * (h + 0.4) - Vec3::new(a.cos() * 0.1, 0.0, a.sin() * 0.1), 0.03, 0.03, Vec3::Y);
+        m.beam_along(base + Vec3::new(a.cos() * r, 0.0, a.sin() * r), base + Vec3::Y * (h + 0.4) - Vec3::new(a.cos() * 0.1, 0.0, a.sin() * 0.1), 0.03, 0.03, Vec3::Y);
     }
     kit::hearth(b, base);
     let n = 10;
@@ -901,10 +1206,10 @@ fn brigand_camps(b: &mut Builder) {
         b.at(p.x, p.z);
         // Шалаш: наклонные жерди на коньковой перекладине, сверху ветки.
         let (l, w) = (3.0, 1.6);
-        let m = b.mesh(Mat::Wood);
-        m.beam(p + Vec3::new(-l / 2.0, 1.6, 0.0), p + Vec3::new(l / 2.0, 1.6, 0.0), 0.05, 0.05, Vec3::Y);
+        let m = b.mesh(Mat::Timber);
+        m.beam_along(p + Vec3::new(-l / 2.0, 1.6, 0.0), p + Vec3::new(l / 2.0, 1.6, 0.0), 0.05, 0.05, Vec3::Y);
         for s in [-1.0f32, 1.0] {
-            m.beam(p + Vec3::new(s * l / 2.0, -0.2, -0.3), p + Vec3::new(s * l / 2.0, 1.7, 0.0), 0.05, 0.05, Vec3::X);
+            m.beam_along(p + Vec3::new(s * l / 2.0, -0.2, -0.3), p + Vec3::new(s * l / 2.0, 1.7, 0.0), 0.05, 0.05, Vec3::X);
         }
         let leaves = b.mesh(Mat::Conifer);
         leaves.quad([p + Vec3::new(-l / 2.0, 0.0, w), p + Vec3::new(l / 2.0, 0.0, w), p + Vec3::new(l / 2.0, 1.65, 0.0), p + Vec3::new(-l / 2.0, 1.65, 0.0)], Vec3::new(0.0, 1.0, 1.0));
@@ -1418,3 +1723,24 @@ fn camp_forge(b: &mut Builder, r: Rect, name: &'static str) {
     });
 }
 
+#[cfg(test)]
+mod floor_probe {
+    use super::*;
+
+    /// Высоты полов хижин на террасах (для снимков изнутри).
+    #[test]
+    #[ignore]
+    fn print_hut_floors() {
+        let c = highlands::sites().camp;
+        let hut = Rect::new(c.x - 6.5, c.y - 12.0, c.x + 0.5, c.y - 6.5);
+        println!("shep hut {:?} floor {:.2} ground {:.2}", hut, terrace_levels(hut.inset(-1.0)).1, ground_y(hut.cx(), hut.cz()));
+        let r = fishing::HUT;
+        println!("fish hut {:?} floor {:.2} ground {:.2}", r, terrace_levels(r.inset(-0.8)).1, ground_y(r.cx(), r.cz()));
+        let g = GOTH_VILLAGE;
+        for (dx, dz) in [(-15.0f32, -11.0f32), (2.0, -17.0)] {
+            let p = Vec2::new(g.x + dx, g.z + dz);
+            let r = Rect::new(p.x - 3.7, p.y - 3.7, p.x + 3.7, p.y + 3.7);
+            println!("goth {p:?} floor {:.2} ground {:.2}", terrace_levels(r.inset(-1.2)).1, ground_y(p.x, p.y));
+        }
+    }
+}

@@ -422,16 +422,10 @@ fn camp(b: &mut Builder) {
     let hut = Rect::new(c.x - 6.5, c.y - 12.0, c.x + 0.5, c.y - 6.5);
     let y = terrace(b, hut.inset(-1.0), Mat::Rubble);
     b.placed(Vec3::new(hut.cx(), y, hut.cz()), |t| {
-        let r = Rect::new(-hut.w() / 2.0, -hut.d() / 2.0, hut.w() / 2.0, hut.d() / 2.0);
-        let (h, wt) = (2.0, 0.6);
-        let door = [Op::Door { s: 0.0, w: 1.0, h: 1.75 }];
-        let none: [Op; 0] = [];
-        kit::wall_x(t, r.x0, r.x1, r.z0 + wt / 2.0, wt, h, &none, Mat::Rubble);
-        kit::wall_x(t, r.x0, r.x1, r.z1 - wt / 2.0, wt, h, &door, Mat::Rubble);
-        kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x0 + wt / 2.0, wt, h, &none, Mat::Rubble);
-        kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x1 - wt / 2.0, wt, h, &none, Mat::Rubble);
-        thatch_roof(t, r, h, 1.6, true, 0.5, Mat::Rubble);
-        t.decor([r.x0 + wt, 0.0, r.z0 + wt], [r.x1 - wt, 0.03, r.z1 - wt], Mat::Earth);
+        // Пресет мазанки: дверь на юг, оконце на восток (к загону).
+        let c = super::super::presets::Cottage { door: (kit::Side::S, 0.0, 1.05), windows: [Some((kit::Side::E, 0.0)), None, None], over: 0.5, ridge_x: true, ..super::super::presets::Cottage::new(hut.w(), hut.d()) };
+        super::super::presets::stone_cottage(t, &c);
+        let (r, wt) = (c.rect(), c.wt);
         // Внутри: очаг, лежанки на нарах, ларь, кадка для брынзы, сыр сушится на полке.
         kit::hearth(t, Vec3::new(0.4, 0.0, 0.2));
         let mut rr = Rng::new(7302);
@@ -469,22 +463,16 @@ fn camp(b: &mut Builder) {
     // Кострище с брёвнами-сиденьями, поленница, котёл на треноге.
     let fire = g(c.x - 2.0, c.y + 3.0);
     campfire(b, fire);
-    let tri = fire;
-    {
-        let m = b.mesh(Mat::Wood);
-        for k in 0..3 {
-            let a = k as f32 / 3.0 * TAU + 0.3;
-            m.beam(tri + Vec3::new(a.cos() * 0.9, -0.05, a.sin() * 0.9), tri + Vec3::Y * 1.7, 0.03, 0.03, Vec3::Y);
-        }
-    }
-    b.mesh(Mat::Iron).lathe(tri + Vec3::Y * 0.65, &[(0.0, 0.0), (0.22, 0.02), (0.3, 0.2), (0.28, 0.42), (0.26, 0.44)], 12);
+    kit::tripod_cauldron(b, fire);
+    // Поленница на склоне — по нижнему углу: от середины её угол висел на треть метра.
     let wp = g(c.x - 9.0, c.y - 4.0);
+    let wp = Vec3::new(wp.x, [(-1.3f32, -0.4f32), (1.3, -0.4), (-1.3, 0.4), (1.3, 0.4)].iter().map(|&(dx, dz)| ground_y(wp.x + dx, wp.z + dz)).fold(wp.y, f32::min) - 0.02, wp.z);
     b.placed(wp, |t| kit::woodpile(t, Rect::new(-1.3, -0.4, 1.3, 0.4), 0.85));
     // Пастушьи посохи у стены хижины.
     let staff = g(hut.x1 + 0.3, hut.z1 - 0.8);
     for k in 0..2 {
         let f = staff + Vec3::new(0.0, 0.0, k as f32 * 0.35);
-        b.mesh(Mat::Wood).beam(f, f + Vec3::new(0.25, 1.5, 0.0), 0.022, 0.022, Vec3::X);
+        kit::pole(b, f, f + Vec3::new(0.25, 1.5, 0.0), 0.022);
     }
     // Камни-сиденья и редкие валуны по краю поляны.
     for _ in 0..7 {

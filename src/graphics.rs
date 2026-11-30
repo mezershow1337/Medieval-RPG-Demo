@@ -541,6 +541,14 @@ const P_THATCH: f32 = 20.0;
 const P_LOG: f32 = 21.0;
 const P_VELUM: f32 = 22.0;
 const P_PLAIN: f32 = 30.0;
+/// Полотно навесов: фото льна + полосы сшитых кусков, выгоревший верх, пятна.
+const P_CANVAS: f32 = 31.0;
+/// Гончарная посуда: фото глины + кольца гончарного круга, облака обжига, тон сосуда.
+const P_CERAMIC: f32 = 32.0;
+/// Икона: картина из слоя фото по UV 0..1, без тайлинга и перекраски.
+const P_ICON: f32 = 33.0;
+/// Тканый ковёр: фото переплетения + узор килима (каймы, зигзаг, ромбы), см. surface.wesl.
+const P_RUG: f32 = 34.0;
 
 fn lin(c: Color) -> Vec4 {
     let l = c.to_linear();
@@ -563,6 +571,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Trim => (Color::srgb(0.62, 0.58, 0.52), Color::srgb(0.30, 0.28, 0.25), P_ASHLAR, 1.6, 0.15, 0.5, 0.8, 0.0, 0.3, 0.4, 0.0),
         Mat::Roof => (Color::srgb(0.20, 0.22, 0.27), Color::srgb(0.08, 0.09, 0.11), P_SLATE, 1.0, 0.3, 1.0, 0.6, 0.0, 0.25, 0.0, 0.0),
         Mat::Iron => (Color::srgb(0.22, 0.21, 0.20), Color::srgb(0.35, 0.20, 0.12), P_METAL, 1.0, 0.3, 0.3, 0.45, 0.9, 0.0, 0.0, 0.0),
+        Mat::Lead => (Color::srgb(0.36, 0.35, 0.34), Color::srgb(0.3, 0.29, 0.28), P_METAL, 1.0, 0.25, 0.3, 0.75, 0.1, 0.0, 0.0, 0.0),
         Mat::Coals => (Color::srgb(0.08, 0.05, 0.04), Color::srgb(1.0, 0.35, 0.08), P_COALS, 1.0, 0.5, 0.5, 0.9, 0.0, 0.0, 0.0, 6.0),
         Mat::Water => (Color::srgb(0.06, 0.13, 0.16), Color::srgb(0.10, 0.2, 0.22), P_WATER, 1.0, 0.0, 0.3, 0.05, 0.0, 0.0, 0.0, 0.0),
         Mat::Leaves => (Color::srgb(0.07, 0.15, 0.07), Color::srgb(0.16, 0.24, 0.09), P_LEAVES, 1.0, 0.4, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0),
@@ -579,16 +588,20 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Velum => (Color::srgb(0.46, 0.24, 0.19), Color::srgb(0.3, 0.1, 0.07), P_VELUM, 1.0, 0.15, 0.3, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Mosaic => (Color::srgb(0.85, 0.80, 0.70), Color::srgb(0.58, 0.18, 0.12), P_MOSAIC, 1.0, 0.1, 0.4, 0.55, 0.0, 0.0, 0.0, 0.0),
         Mat::Earth => (Color::srgb(0.48, 0.41, 0.32), Color::srgb(0.66, 0.62, 0.55), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Tilled => (Color::srgb(0.22, 0.16, 0.11), Color::srgb(0.36, 0.29, 0.21), P_PLAIN, 1.0, 0.35, 0.9, 0.97, 0.0, 0.0, 0.0, 0.0),
         Mat::Terrain => (Color::srgb(0.26, 0.31, 0.215), Color::srgb(0.60, 0.57, 0.50), P_TERRAIN, 1.0, 0.3, 0.8, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Signinum => (Color::srgb(0.68, 0.45, 0.38), Color::srgb(0.50, 0.33, 0.28), P_PLASTER, 1.6, 0.25, 0.4, 0.8, 0.0, 0.1, 0.6, 0.0),
-        Mat::Canvas => (Color::srgb(0.78, 0.72, 0.60), Color::srgb(0.6, 0.55, 0.45), P_PLAIN, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
-        Mat::Felt => (Color::srgb(0.62, 0.56, 0.47), Color::srgb(0.4, 0.34, 0.28), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
+        Mat::Canvas => (Color::srgb(0.5, 0.44, 0.34), Color::srgb(0.44, 0.39, 0.3), P_CANVAS, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Sacking => (Color::srgb(0.5, 0.4, 0.27), Color::srgb(0.32, 0.25, 0.16), P_PLAIN, 1.0, 0.2, 0.35, 1.0, 0.0, 0.0, 0.45, 0.0),
+        Mat::Rope => (Color::srgb(0.46, 0.38, 0.26), Color::srgb(0.3, 0.24, 0.15), P_PLAIN, 1.0, 0.25, 0.5, 1.0, 0.0, 0.0, 0.3, 0.0),
+        Mat::Icon => (Color::srgb(0.5, 0.36, 0.22), Color::srgb(0.3, 0.2, 0.12), P_ICON, 1.0, 0.0, 0.3, 0.55, 0.0, 0.0, 0.0, 0.0),
+        Mat::Felt => (Color::srgb(0.52, 0.47, 0.4), Color::srgb(0.36, 0.31, 0.26), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
         // Шерсть, крашенная мареной (ковры, покрывала) и вайдой (покрывала, занавеси).
-        Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_PLAIN, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
-        Mat::Cloth => (Color::srgb(0.24, 0.3, 0.46), Color::srgb(0.14, 0.18, 0.3), P_PLAIN, 1.0, 0.25, 0.3, 1.0, 0.0, 0.0, 0.2, 0.0),
+        Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_RUG, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
+        Mat::Cloth => (Color::srgb(0.27, 0.31, 0.41), Color::srgb(0.16, 0.19, 0.27), P_PLAIN, 1.0, 0.25, 0.3, 1.0, 0.0, 0.0, 0.2, 0.0),
         // Солома и камыш: стебли по развёртке вниз по скату (раньше — узор досок, кровли выглядели дощатыми).
-        Mat::Thatch => (Color::srgb(0.6, 0.5, 0.31), Color::srgb(0.3, 0.24, 0.14), P_THATCH, 1.0, 0.4, 1.0, 1.0, 0.0, 0.3, 0.0, 0.0),
-        Mat::Ceramic => (Color::srgb(0.66, 0.40, 0.26), Color::srgb(0.5, 0.3, 0.2), P_PLAIN, 1.0, 0.2, 0.15, 0.75, 0.0, 0.0, 0.3, 0.0),
+        Mat::Thatch => (Color::srgb(0.5, 0.43, 0.31), Color::srgb(0.3, 0.24, 0.14), P_THATCH, 1.0, 0.4, 1.0, 1.0, 0.0, 0.3, 0.0, 0.0),
+        Mat::Ceramic => (Color::srgb(0.63, 0.43, 0.31), Color::srgb(0.5, 0.32, 0.22), P_CERAMIC, 1.0, 0.2, 0.15, 0.85, 0.0, 0.0, 0.3, 0.0),
         Mat::Bronze => (Color::srgb(0.55, 0.40, 0.22), Color::srgb(0.25, 0.42, 0.33), P_METAL, 1.0, 0.25, 0.3, 0.4, 0.9, 0.0, 0.0, 0.0),
         Mat::Conifer => (Color::srgb(0.08, 0.15, 0.10), Color::srgb(0.12, 0.2, 0.12), P_LEAVES, 1.6, 0.35, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0),
         Mat::HerbGreen => (Color::srgb(0.16, 0.30, 0.10), Color::srgb(0.25, 0.36, 0.14), P_LEAVES, 3.0, 0.35, 0.6, 0.85, 0.0, 0.0, 0.0, 0.0),
@@ -608,7 +621,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Soot => (Color::srgb(0.075, 0.068, 0.062), Color::srgb(0.03, 0.03, 0.03), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Shingle => (Color::srgb(0.52, 0.48, 0.4), Color::srgb(0.4, 0.37, 0.31), P_EARTH, 1.0, 0.3, 0.8, 0.9, 0.0, 0.0, 0.0, 0.0),
         // Окорённое бревно: серо-бурое, обветренное; второй цвет — светлый торец.
-        Mat::Timber => (Color::srgb(0.36, 0.27, 0.19), Color::srgb(0.62, 0.5, 0.36), P_LOG, 1.0, 0.35, 0.8, 0.85, 0.0, 0.0, 0.0, 0.0),
+        Mat::Timber => (Color::srgb(0.4, 0.34, 0.27), Color::srgb(0.5, 0.42, 0.31), P_LOG, 1.0, 0.35, 0.8, 0.85, 0.0, 0.0, 0.0, 0.0),
         Mat::Wicker => (Color::srgb(0.5, 0.39, 0.24), Color::srgb(0.3, 0.22, 0.13), P_PLAIN, 1.0, 0.3, 0.9, 0.9, 0.0, 0.0, 0.2, 0.0),
         Mat::Limewash => (Color::srgb(0.9, 0.88, 0.82), Color::srgb(0.7, 0.66, 0.58), P_PLASTER, 1.0, 0.14, 0.3, 0.9, 0.0, 0.03, 0.7, 0.0),
         Mat::PlasterOchre => (Color::srgb(0.8, 0.68, 0.48), Color::srgb(0.62, 0.5, 0.32), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.03, 0.75, 0.0),
@@ -657,7 +670,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
 fn wet_capacity(mat: Mat) -> f32 {
     match mat {
         Mat::Paving | Mat::Cobble => 1.0,
-        Mat::Earth => 0.9,
+        Mat::Earth | Mat::Tilled => 0.9,
         Mat::Tile | Mat::Roof => 0.8,
         Mat::Terrain => 0.7,
         Mat::Marble => 0.6,
@@ -675,8 +688,8 @@ fn wet_capacity(mat: Mat) -> f32 {
 pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
         // Полотно навесов и мешков — поверх крашеной ткани (они лежали в одной плоскости).
-        Mat::Canvas => 17,
-        Mat::Rug | Mat::Banner | Mat::Velum => 16,
+        Mat::Canvas | Mat::Sacking => 17,
+        Mat::Rug | Mat::Banner | Mat::Velum | Mat::Icon => 16,
         // Войлок на ткани, ткань на остальном.
         Mat::Felt => 15,
         Mat::Cloth => 14,
@@ -720,12 +733,32 @@ pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
         return;
     }
     let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned() else { return };
-    if let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-        for (k, (p, n)) in pos.iter_mut().zip(&normals).enumerate() {
-            let d = dist + variants.as_ref().map_or(0.0, |v| v[k] * VARIANT_STEP);
-            for i in 0..3 {
-                p[i] += n[i] * d;
-            }
+    let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) else { return };
+    // Сдвиг каждой вершины по своей нормали раздвигал грани коробки на углах: по рёбрам
+    // шкафов, ящиков, станка светились щели в 1 см (видно стену за ними). В точке, где сходятся
+    // грани с разными нормалями, вершины сдвигаются на сумму этих нормалей: каждая грань уходит
+    // на `dist` вдоль своей нормали, а углы остаются сшитыми.
+    let key = |p: &[f32; 3]| [(p[0] * 2000.0).round() as i32, (p[1] * 2000.0).round() as i32, (p[2] * 2000.0).round() as i32];
+    let mut at: std::collections::HashMap<[i32; 3], Vec<Vec3>> = std::collections::HashMap::with_capacity(pos.len() / 2);
+    for (p, n) in pos.iter().zip(&normals) {
+        let n = Vec3::from_array(*n);
+        let list = at.entry(key(p)).or_default();
+        if list.len() < 6 && !list.iter().any(|m| m.dot(n) > 0.995) {
+            list.push(n);
+        }
+    }
+    for (k, (p, n)) in pos.iter_mut().zip(&normals).enumerate() {
+        let list = &at[&key(p)];
+        // Сумма разных нормалей — для углов коробки; гладкая поверхность (одна нормаль) и
+        // встречные грани (нормали гасят друг друга) сдвигаются по своей нормали.
+        // Направление — сумма нормалей, длина — чтобы каждая грань ушла не меньше чем на `dist`
+        // (у угла коробки это ровно (1,1,1)). Острые вершины (конусы, встречные грани) — как раньше.
+        let dir = list.iter().copied().sum::<Vec3>().normalize_or_zero();
+        let min_dot = list.iter().map(|m| m.dot(dir)).fold(f32::MAX, f32::min);
+        let off = if list.len() > 1 && min_dot > 0.55 { dir / min_dot } else { Vec3::from_array(*n) };
+        let v = variants.as_ref().map_or(0.0, |v| v[k] * VARIANT_STEP);
+        for i in 0..3 {
+            p[i] += off[i] * dist + n[i] * v;
         }
     }
 }
@@ -760,6 +793,7 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::HallFloor => (L_HALLFLOOR, L_HALLFLOOR, 0.3, 1.0),
         Mat::Velum => (L_VELUM, L_VELUM, 0.0, 0.9),
         Mat::Earth => (L_EARTH, L_EARTH, 0.6, 0.9),
+        Mat::Tilled => (L_SOIL, L_SOIL, 0.8, 1.0),
         Mat::Terrain => (L_GRASS, L_ROCK, 0.5, 1.0),
         Mat::Wood => (L_WOOD, L_WOOD, 0.85, 0.9),
         // Створки ворот (своя текстура из Blender: доски, гвозди, ржавчина) — тон уже нужный.
@@ -767,14 +801,20 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         // Своя черепица (запечена в Blender) уже нужного тона — перекрашиваем слегка.
         Mat::Tile => (L_ROOF, L_ROOF, 0.15, 1.0),
         // Своя солома (тоже из Blender): пучки разного оттенка, перекрашиваем умеренно.
-        Mat::Thatch => (L_THATCH, L_THATCH, 0.35, 1.0),
-        Mat::Iron => (L_IRON, L_IRON, 0.9, 0.6),
+        // Солома под солнцем и дождями сереет: перекраска сильнее, к серо-бурому тону старой кровли.
+        Mat::Thatch => (L_THATCH, L_THATCH, 0.6, 1.0),
+        // Кованое железо: тёмное, но ржавчина и окалина со скана видны.
+        Mat::Iron => (L_IRON, L_IRON, 0.6, 0.8),
+        Mat::Lead => (L_IRON, L_IRON, 0.9, 0.6),
         Mat::Bronze => (L_BRONZE, L_BRONZE, 0.5, 0.6),
         Mat::Gold => (L_GOLD, L_GOLD, 0.4, 0.5),
         Mat::Cloth => (L_WOOL, L_WOOL, 1.0, 0.7),
         // Утварь и убранство: глина, кожа, лён, войлок, ковёр, плетёнка — свои фото.
         Mat::Canvas => (L_LINEN, L_LINEN, 1.0, 0.8),
         Mat::Felt => (L_FELT, L_FELT, 1.0, 0.8),
+        Mat::Sacking => (L_HESSIAN, L_HESSIAN, 0.6, 1.0),
+        Mat::Icon => (L_ICON, L_ICON, 0.0, 0.5),
+        Mat::Rope => (L_HESSIAN, L_HESSIAN, 1.0, 1.0),
         Mat::Rug => (L_RUG, L_RUG, 0.6, 0.8),
         Mat::Ceramic => (L_CERAMIC, L_CERAMIC, 0.75, 0.6),
         Mat::Bread => (L_CERAMIC, L_CERAMIC, 1.0, 0.5),
@@ -789,7 +829,7 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::Soot => (L_SOIL, L_SOIL, 0.95, 0.9),
         Mat::Shingle => (L_GRAVEL, L_GRAVEL, 0.45, 0.9),
         // Дерево без швов: волокна идут вдоль бревна (по развёртке, см. шейдер).
-        Mat::Timber => (L_BEAM, L_BEAM, 0.75, 1.0),
+        Mat::Timber => (L_BEAM, L_BEAM, 0.55, 1.0),
         _ => return None,
     })
 }
@@ -972,6 +1012,32 @@ pub fn spawn_flame(commands: &mut Commands, cup: Vec3, out: Vec3, phase: f32) {
     let head = cup + axis * crate::torch::HEAD_ABOVE_GRIP;
     let fire = crate::torch::TorchFire::new(crate::torch::FireKind::Wall, (phase * 1000.0) as u32).with_light_offset(out * 0.55 - Vec3::Y * 0.22).in_holder(axis);
     commands.spawn((Transform::from_translation(head), Visibility::default(), fire));
+}
+
+/// Костёр: несколько языков пламени разной высоты над углями (середина выше и ярче, по краям
+/// — короткие, у каждого своя фаза), один мерцающий свет. Одна карточка читалась плоским
+/// листом; языки-билборды, разнесённые по кругу, со всех сторон дают объём живого огня.
+/// `p` — середина углей, `r` — радиус огня (под котлом ~0,2: пламя лижет дно, не выше).
+pub fn spawn_fire(commands: &mut Commands, mesh: Handle<Mesh>, material: Handle<FlameMaterial>, p: Vec3, r: f32, phase: f32) {
+    // Карточка пламени 0,42 × 0,75 м с серединой в начале координат.
+    let tongue = |commands: &mut Commands, at: Vec3, s: Vec3| {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), Transform::from_translation(at + Vec3::Y * (0.75 * 0.5 * s.y - 0.04)).with_scale(s), Billboard, NotShadowCaster, NotShadowReceiver));
+    };
+    let k = (r / 0.3).clamp(0.5, 1.6);
+    tongue(commands, p, Vec3::new(1.45 * k, 1.15 * k, 1.0));
+    let n = 7;
+    for i in 0..n {
+        let a = std::f32::consts::TAU * i as f32 / n as f32 + phase * 0.37;
+        let d = r * (0.2 + 0.32 * ((i * 7 + 3) % 5) as f32 / 4.0);
+        let h = k * (0.45 + 0.5 * ((i * 3 + 1) % 4) as f32 / 3.0);
+        tongue(commands, p + Vec3::new(a.cos() * d, 0.0, a.sin() * d), Vec3::new(0.95 * k, h, 1.0));
+    }
+    let intensity = 60_000.0 * k;
+    commands.spawn((
+        PointLight { color: Color::srgb(1.0, 0.55, 0.25), intensity, range: 14.0, radius: r.max(0.15), shadow_maps_enabled: false, ..default() },
+        Transform::from_translation(p + Vec3::Y * (0.55 * k)),
+        Flicker { base: intensity, phase },
+    ));
 }
 
 /// Камера, которая сейчас рисует (для снимков `MRPG_CAM` камера игрока выключена — небо и

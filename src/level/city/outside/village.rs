@@ -271,7 +271,7 @@ fn square_and_well(b: &mut Builder, rng: &mut Rng) {
         m.beam(w + Vec3::new(1.2, 1.2, 0.0), w + Vec3::new(1.2, 1.2, 0.35), 0.03, 0.03, Vec3::Y);
         m.beam(w + Vec3::new(1.2, 1.2, 0.35), w + Vec3::new(1.4, 1.2, 0.35), 0.03, 0.03, Vec3::Y);
     }
-    b.mesh(Mat::Canvas).beam(w + Vec3::new(0.0, 1.15, 0.0), w + Vec3::new(0.0, 0.55, 0.0), 0.015, 0.015, Vec3::X);
+    b.mesh(Mat::Rope).beam(w + Vec3::new(0.0, 1.15, 0.0), w + Vec3::new(0.0, 0.55, 0.0), 0.015, 0.015, Vec3::X);
     kit::bucket(b, w + Vec3::new(0.0, 0.92, 0.0));
     for dx in [-1.1f32, 1.1] {
         kit::hidden(b, w + Vec3::new(dx - 0.1, 0.0, -0.1), w + Vec3::new(dx + 0.1, 2.1, 0.1));
@@ -357,7 +357,7 @@ fn tavern(b: &mut Builder, rng: &mut Rng) {
             t.solid([x - 0.1, 0.0, a.z0 - 0.1], [x + 0.1, 2.4, a.z0 + 0.1], Mat::Wood);
         }
         t.roof(Mat::Thatch, |m| m.lean_roof([Vec3::new(a.x0 - 0.2, 2.75, -4.0), Vec3::new(a.x1 + 0.2, 2.75, -4.0)], [Vec3::new(a.x0 - 0.2, 2.35, a.z0 - 0.3), Vec3::new(a.x1 + 0.2, 2.35, a.z0 - 0.3)]));
-        t.mesh(Mat::Wood).beam(Vec3::new(a.x0, 2.4, a.z0), Vec3::new(a.x1, 2.4, a.z0), 0.08, 0.08, Vec3::Y);
+        kit::pole(t, Vec3::new(a.x0, 2.4, a.z0), Vec3::new(a.x1, 2.4, a.z0), 0.08);
         kit::table(t, Rect::new(-5.6, -5.3, -3.6, -4.6), 0.78);
         kit::bench(t, Rect::new(-5.6, -5.9, -3.6, -5.6));
         kit::amphora(t, Vec3::new(2.2, 0.0, -4.4), 0.95, 1);
@@ -516,7 +516,7 @@ fn threshing_floor(b: &mut Builder) {
 fn haystack(b: &mut Builder, p: Vec3, r: f32) {
     b.at(p.x, p.z);
     b.roof(Mat::Thatch, |m| m.lathe(p - Vec3::Y * 0.2, &[(r, 0.0), (r * 1.08, r * 0.6), (r * 0.75, r * 1.3), (0.0, r * 1.75)], 12));
-    b.mesh(Mat::Wood).beam(p + Vec3::Y * (r * 1.5), p + Vec3::Y * (r * 2.1), 0.04, 0.04, Vec3::X);
+    kit::pole(b, p + Vec3::Y * (r * 1.5), p + Vec3::Y * (r * 2.1), 0.04);
     kit::hidden(b, p - Vec3::new(r * 0.8, 0.2, r * 0.8), p + Vec3::new(r * 0.8, r * 1.5, r * 0.8));
 }
 
@@ -551,7 +551,7 @@ fn gardens(b: &mut Builder, rng: &mut Rng) {
             // Грядка — вал земли; на нём кочаны или ботва.
             let a = g(r.x0 + 1.0, z);
             let c = g(r.x1 - 1.0, z);
-            ridge(b, a, c, 0.45, 0.14);
+            ridge_of(b, Mat::Tilled, a, c, 0.45, 0.14);
             let mut x = r.x0 + 1.4;
             while x < r.x1 - 1.2 {
                 let p = g(x, z) + Vec3::Y * 0.1;
@@ -572,13 +572,18 @@ fn gardens(b: &mut Builder, rng: &mut Rng) {
 
 /// Вал земли от `a` до `c` (грядка, борозда), по рельефу кусками.
 fn ridge(b: &mut Builder, a: Vec3, c: Vec3, half_w: f32, h: f32) {
+    ridge_of(b, Mat::Earth, a, c, half_w, h);
+}
+
+/// Вал из материала `mat`: на огородах — вскопанная тёмная земля.
+fn ridge_of(b: &mut Builder, mat: Mat, a: Vec3, c: Vec3, half_w: f32, h: f32) {
     let n = ((a.xz().distance(c.xz())) / 4.0).ceil().max(1.0) as usize;
     let mut pts = Vec::with_capacity(n + 1);
     for k in 0..=n {
         let p = a.lerp(c, k as f32 / n as f32);
         pts.push(Vec3::new(p.x, ground_y(p.x, p.z) + h * 0.4, p.z));
     }
-    b.mesh(Mat::Earth).beam_path(&pts, half_w, h * 0.6, Vec3::Y);
+    b.mesh(mat).beam_path(&pts, half_w, h * 0.6, Vec3::Y);
 }
 
 /// Пашня к югу от села: после жатвы — борозды под озимые и копны снопов на сжатых полосах.
@@ -647,7 +652,7 @@ fn sheep_fold(b: &mut Builder) {
             t.solid([x - 0.1, -0.2, 0.9], [x + 0.1, 1.9, 1.1], Mat::Wood);
         }
         t.roof(Mat::Thatch, |m| m.lean_roof([Vec3::new(-2.8, 2.2, -1.4), Vec3::new(2.8, 2.2, -1.4)], [Vec3::new(-2.8, 1.8, 1.3), Vec3::new(2.8, 1.8, 1.3)]));
-        t.mesh(Mat::Wood).beam(Vec3::new(-2.6, 1.9, 1.0), Vec3::new(2.6, 1.9, 1.0), 0.07, 0.07, Vec3::Y);
+        kit::pole(t, Vec3::new(-2.6, 1.9, 1.0), Vec3::new(2.6, 1.9, 1.0), 0.07);
     });
     haystack(b, g(pen.x0 + 3.0, pen.z1 - 3.0), 1.3);
 }

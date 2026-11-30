@@ -36,6 +36,7 @@ impl Plugin for TradeClientPlugin {
                 (receive_trade, trade_keys).chain().run_if(client_connected),
             )
             .add_systems(Update, (aim_merchants, idle_merchants, update_trade_hud))
+            .add_systems(Update, local_stalls.run_if(crate::settings::env_flag("MRPG_STALLS_LOCAL")))
             .add_systems(PostUpdate, free_cursor_while_trading);
     }
 }
@@ -127,96 +128,266 @@ pub fn outfit_for(info: &MerchantInfo) -> Outfit {
     }
 }
 
+/// Меши прилавка по материалам.
+#[derive(Default)]
+struct StallParts(std::collections::HashMap<crate::level::Mat, crate::level::MeshBuilder>);
+
+impl StallParts {
+    fn of(&mut self, mat: crate::level::Mat) -> &mut crate::level::MeshBuilder {
+        self.0.entry(mat).or_default()
+    }
+}
+
+/// Торговец с прилавком (то, что приходит с сервером при входе).
+fn spawn_merchant(commands: &mut Commands, i: usize, info: &MerchantInfo, meshes: &mut Assets<Mesh>, surfaces: &mut Assets<crate::graphics::SurfaceMaterial>) {
+    let pos: Vec3 = info.pos.into();
+    commands
+        .spawn((
+            MerchantNpc { id: info.id, phase: i as f32 * 1.7, hours: info.hours },
+            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(info.yaw)),
+            Visibility::default(),
+        ))
+        .with_children(|p| {
+            p.spawn((NeedsRig(outfit_for(info)), Transform::default(), Visibility::default()));
+            spawn_stall(p, meshes, surfaces, info);
+        });
+}
+
+/// Снимки без сети (`MRPG_STALLS_LOCAL=1`): торговцы и прилавки — там же, где их ставит сервер,
+/// но сразу, без подключения (на программном рендере в облаке связь рвётся раньше, чем
+/// приходит список торговцев).
+fn local_stalls(
+    mut commands: Commands,
+    level: Option<Res<crate::collision::LevelColliders>>,
+    npcs: Query<(), With<MerchantNpc>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>,
+    mut done: Local<bool>,
+) {
+    let Some(level) = level else { return };
+    if *done || !npcs.is_empty() {
+        return;
+    }
+    *done = true;
+    for (i, (pos, yaw, stall)) in crate::trade_server::merchant_spots(&level).into_iter().enumerate() {
+        let id = MerchantId(i as u16);
+        let def = id.def();
+        let info = MerchantInfo { id, name: def.name.into(), title: def.title.into(), faction: def.faction, pos: pos.into(), yaw, look: def.look, stall, hours: None };
+        spawn_merchant(&mut commands, i, &info, &mut meshes, &mut surfaces);
+    }
+}
+
 /// Прилавок: стол, навес на столбах и немного товара. За стенами — расстеленный войлок и тюки.
+///
+/// Всё строится тем же набором, что и уровень (`level::MeshBuilder`), и на тех же фотоматериалах:
+/// доски — дерево, жерди — окорённый кругляк, навес — некрашеный лён с подкраской под цвет
+/// одежды торговца. Ножки, передняя доска и жерди уходят до земли в каждой своей точке, так что
+/// на склоне прилавок не висит; жерди — разной высоты, ровно под наклон навеса.
 fn spawn_stall(
     p: &mut ChildSpawnerCommands,
     meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    surfaces: &mut Assets<crate::graphics::SurfaceMaterial>,
     info: &MerchantInfo,
 ) {
-    let wood = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.36, 0.25, 0.15),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    let tunic = info.look.tunic;
-    let cloth = materials.add(StandardMaterial {
-        base_color: Color::srgb(
-            tunic[0] * 0.8 + 0.15,
-            tunic[1] * 0.8 + 0.12,
-            tunic[2] * 0.8 + 0.1,
-        ),
-        perceptual_roughness: 1.0,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    let clay = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.66, 0.38, 0.24),
-        perceptual_roughness: 0.85,
-        ..default()
-    });
-    // Прилавок (торговец смотрит в −Z): те же столешницы, что у сервера, — на них лежит товар.
+    use crate::level::Mat;
     // Продавец лавки торгует с каменного прилавка — он часть дома, рисовать нечего.
     if info.stall.iter().any(|b| b.fixed) {
         return;
     }
+    let pos: Vec3 = info.pos.into();
+    let rot = Quat::from_rotation_y(info.yaw);
+    // Земля под точкой прилавка (в системе торговца): не выше его ног и не глубже полутора метров.
+    // В городе пол — мостовая, а не рельеф: там считаем ровным.
+    let foot = |x: f32, z: f32| -> f32 {
+        let w = pos + rot * Vec3::new(x, 0.0, z);
+        if crate::level::active() != crate::level::LevelKind::Chersonesus || crate::level::inside_city(w.x, w.z) {
+            return 0.0;
+        }
+        (crate::level::ground_y(w.x, w.z) - pos.y).clamp(-1.5, 0.0) - 0.06
+    };
+    let mut m = StallParts::default();
+    let seed = info.id.0 as u32;
     for b in &info.stall {
         let c = Vec3::from_array(b.center);
         let h = Vec3::from_array(b.half);
         if b.felt {
-            p.spawn((Mesh3d(meshes.add(Cuboid::new(h.x * 2.0, h.y * 2.0, h.z * 2.0))), MeshMaterial3d(cloth.clone()), Transform::from_translation(c)));
+            felt_spread(&mut m, c, h, seed);
             continue;
         }
-        // Столешница и ножки.
-        let top = 0.04;
-        p.spawn((
-            Mesh3d(meshes.add(Cuboid::new(h.x * 2.0, top, h.z * 2.0))),
-            MeshMaterial3d(wood.clone()),
-            Transform::from_translation(c + Vec3::Y * (h.y - top * 0.5)),
-        ));
-        // Передняя доска закрывает низ (как у настоящих лавок), сзади — ножки.
-        p.spawn((
-            Mesh3d(meshes.add(Cuboid::new(h.x * 2.0, h.y * 2.0 - top, 0.03))),
-            MeshMaterial3d(wood.clone()),
-            Transform::from_translation(c + Vec3::new(0.0, -top * 0.5, -h.z + 0.015)),
-        ));
-        for x in [-h.x + 0.05, h.x - 0.05] {
-            p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.06, h.y * 2.0 - top, 0.06))),
-                MeshMaterial3d(wood.clone()),
-                Transform::from_translation(c + Vec3::new(x, -top * 0.5, h.z - 0.05)),
-            ));
-        }
+        trestle_table(&mut m, c, h, &foot, seed);
     }
     if info.faction.outside_walls() {
-        // Тюки с остальным товаром — за спиной торговца.
+        // Тюки с остальным товаром — за спиной торговца: мешки и увязанные кипы шерсти.
         for (i, x) in [-0.6f32, 0.0, 0.6].into_iter().enumerate() {
-            let size = 0.32 + i as f32 * 0.05;
-            p.spawn((
-                Mesh3d(meshes.add(Cuboid::new(size, size * 0.7, size * 1.2))),
-                MeshMaterial3d(wood.clone()),
-                Transform::from_xyz(x, size * 0.35, 0.8),
-            ));
+            let y = foot(x, 0.8).max(-0.3);
+            let q = Vec3::new(x, y, 0.8);
+            if i == 1 {
+                let s = Vec3::new(0.34, 0.24, 0.42);
+                m.of(Mat::Felt).cuboid(q - Vec3::new(s.x, 0.0, s.z), q + Vec3::new(s.x, s.y * 2.0, s.z));
+                for dz in [-0.22f32, 0.22] {
+                    m.of(Mat::Leather).cuboid(q + Vec3::new(-s.x - 0.01, -0.005, dz - 0.02), q + Vec3::new(s.x + 0.01, s.y * 2.0 + 0.01, dz + 0.02));
+                }
+            } else {
+                let hh = 0.55 + i as f32 * 0.04;
+                m.of(Mat::Sacking).lathe(q, &[(0.0, 0.0), (0.2, 0.0), (0.27, hh * 0.4), (0.23, hh * 0.82), (0.1, hh * 0.97), (0.05, hh * 1.06), (0.0, hh * 1.08)], 10);
+            }
         }
-        let _ = clay;
-        return;
+    } else {
+        canopy(&mut m, &foot, seed);
     }
-    // Навес (жерди — те же, в которые упирается игрок: `trade::stall_solids`).
-    let h = crate::trade::STALL_POST_HEIGHT;
-    for (x, z) in crate::trade::STALL_POSTS {
-        p.spawn((
-            Mesh3d(meshes.add(Cylinder::new(0.05, h))),
-            MeshMaterial3d(wood.clone()),
-            Transform::from_xyz(x, h * 0.5, z),
-        ));
+    // Ткань навеса — в цвет одежды торговца (крашеный лён), остальное — как в уровне.
+    let tunic = info.look.tunic;
+    // Лён, подкрашенный под одежду торговца (в тёплых тонах — некрашеный лён желтоват, не бел).
+    let dyed = Color::srgb(tunic[0] * 0.6 + 0.12, tunic[1] * 0.6 + 0.1, tunic[2] * 0.6 + 0.06);
+    for (mat, mb) in m.0 {
+        if mb.is_empty() {
+            continue;
+        }
+        let mut s = crate::graphics::surface_material(mat);
+        if mat == Mat::Canvas && !info.faction.outside_walls() {
+            // Перекраска фото полностью: фото льна голубоватое, при неполной перекраске полотно
+            // выходило серо-голубым, «пластиковым».
+            s.base.base_color = dyed;
+        }
+        let mut mesh = mb.build();
+        crate::graphics::push_along_normals(&mut mesh, crate::graphics::depth_rank(mat));
+        p.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(surfaces.add(s)), Transform::IDENTITY));
     }
-    p.spawn((
-        Mesh3d(meshes.add(Cuboid::new(2.4, 0.03, 2.1))),
-        MeshMaterial3d(cloth),
-        Transform::from_xyz(0.0, 2.42, -0.45).with_rotation(Quat::from_rotation_x(-0.12)),
-    ));
-    let _ = clay;
+}
+
+/// Стол на козлах: столешница из досок с напуском, спереди — дощатый щит до земли (за ним товар
+/// под прилавком), сзади — ножки и проножка. `c`/`h` — коробка столешницы (верх — `c.y + h.y`).
+fn trestle_table(m: &mut StallParts, c: Vec3, h: Vec3, foot: &impl Fn(f32, f32) -> f32, seed: u32) {
+    use crate::level::Mat;
+    let top = c.y + h.y;
+    let th = 0.045;
+    // Столешница: три-четыре доски вдоль, с щелями и чуть разной толщиной.
+    let n = ((h.z * 2.0) / 0.24).round().max(2.0) as usize;
+    let bw = h.z * 2.0 / n as f32;
+    for k in 0..n {
+        let z0 = c.z - h.z + bw * k as f32 + 0.004;
+        let dy = ((seed.wrapping_mul(31).wrapping_add(k as u32 * 17) % 5) as f32) * 0.002;
+        m.of(Mat::Wood).cuboid(Vec3::new(c.x - h.x - 0.03, top - th - dy, z0), Vec3::new(c.x + h.x + 0.03, top - dy, z0 + bw - 0.008));
+    }
+    // Перекладины под столешницей.
+    for x in [c.x - h.x + 0.12, c.x + h.x - 0.12] {
+        m.of(Mat::Wood).cuboid(Vec3::new(x - 0.035, top - th - 0.07, c.z - h.z + 0.02), Vec3::new(x + 0.035, top - th, c.z + h.z - 0.02));
+    }
+    // Передний щит: вертикальные доски до земли у каждой своей точки.
+    let front = c.z - h.z + 0.02;
+    let nb = ((h.x * 2.0) / 0.2).round().max(3.0) as usize;
+    let w = h.x * 2.0 / nb as f32;
+    for k in 0..nb {
+        let x0 = c.x - h.x + w * k as f32;
+        let y0 = foot(x0 + w * 0.5, front).min(0.0);
+        let sag = ((seed.wrapping_add(k as u32 * 7) % 3) as f32) * 0.012;
+        m.of(Mat::Wood).cuboid(Vec3::new(x0 + 0.005, y0, front - 0.012), Vec3::new(x0 + w - 0.005, top - th - 0.02 - sag, front + 0.012));
+    }
+    // Ножки: передние — за щитом, задние — у продавца; между задними — проножка.
+    let legs = [(c.x - h.x + 0.06, front + 0.05), (c.x + h.x - 0.06, front + 0.05), (c.x - h.x + 0.06, c.z + h.z - 0.06), (c.x + h.x - 0.06, c.z + h.z - 0.06)];
+    for (x, z) in legs {
+        let y0 = foot(x, z);
+        m.of(Mat::Wood).cuboid(Vec3::new(x - 0.035, y0, z - 0.035), Vec3::new(x + 0.035, top - th, z + 0.035));
+    }
+    let zb = c.z + h.z - 0.06;
+    let yb = (foot(c.x - h.x, zb).max(foot(c.x + h.x, zb)) + 0.18).max(0.12);
+    m.of(Mat::Wood).cuboid(Vec3::new(c.x - h.x + 0.06, yb, zb - 0.025), Vec3::new(c.x + h.x - 0.06, yb + 0.06, zb + 0.025));
+}
+
+/// Навес над городским прилавком: четыре жерди из кругляка (передние ниже задних), по ним —
+/// поперечины и продольные слеги, сверху — полотно с подзором; от передних углов — оттяжки к
+/// колышкам в земле. Жерди стоят там же, где их коробки столкновений (`trade::STALL_POSTS`).
+fn canopy(m: &mut StallParts, foot: &impl Fn(f32, f32) -> f32, seed: u32) {
+    use crate::level::Mat;
+    let posts = crate::trade::STALL_POSTS;
+    let (zf, zb) = (posts[0].1, posts[2].1);
+    let (hf, hb) = (crate::trade::STALL_POST_HEIGHT - 0.2, crate::trade::STALL_POST_HEIGHT + 0.12);
+    let height = |z: f32| hf + (hb - hf) * (z - zf) / (zb - zf);
+    for (k, (x, z)) in posts.into_iter().enumerate() {
+        let y0 = foot(x, z) - 0.15;
+        let top = height(z) + 0.06;
+        // Кругляк сбегает к вершине; у каждой жерди своя толщина.
+        let r = 0.05 + ((seed + k as u32 * 3) % 5) as f32 * 0.003;
+        m.of(Mat::Timber).lathe(Vec3::new(x, y0, z), &[(0.0, 0.0), (r, 0.0), (r * 0.95, (top - y0) * 0.5), (r * 0.82, top - y0), (0.0, top - y0 + 0.01)], 9);
+    }
+    // Поперечины (по X) на вершинах жердей и продольные слеги (по Z) поверх них.
+    for z in [zf, zb] {
+        let y = height(z);
+        m.of(Mat::Timber).beam_along(Vec3::new(posts[0].0 - 0.22, y, z), Vec3::new(posts[1].0 + 0.22, y, z), 0.045, 0.045, Vec3::Y);
+    }
+    let over = 0.35;
+    let (za, zc) = (zf - over, zb + 0.2);
+    for x in [posts[0].0, 0.0, posts[1].0] {
+        m.of(Mat::Timber).beam_along(Vec3::new(x, height(za) + 0.075, za), Vec3::new(x, height(zc) + 0.075, zc), 0.03, 0.03, Vec3::Y);
+    }
+    // Полотно: лежит на слегах, между ними провисает, за крайними — свисает; с обеих сторон
+    // (видно и снизу). Не ровная доска, а ткань.
+    let (x0, x1) = (posts[0].0 - 0.3, posts[1].0 + 0.3);
+    let rails = [posts[0].0, 0.0, posts[1].0];
+    let sag = move |x: f32| -> f32 {
+        if x < rails[0] {
+            -0.1 * ((rails[0] - x) / 0.3)
+        } else if x > rails[2] {
+            -0.1 * ((x - rails[2]) / 0.3)
+        } else {
+            let (a, c) = if x < rails[1] { (rails[0], rails[1]) } else { (rails[1], rails[2]) };
+            -0.06 * (std::f32::consts::PI * (x - a) / (c - a)).sin()
+        }
+    };
+    let y = |z: f32| height(z) + 0.11;
+    let (nx, nz) = (16usize, 6usize);
+    let at = |i: usize, j: usize| {
+        let x = x0 + (x1 - x0) * i as f32 / nx as f32;
+        let z = za + (zc - za) * j as f32 / nz as f32;
+        let ripple = 0.012 * ((z * 9.0 + x * 2.0 + seed as f32).sin());
+        Vec3::new(x, y(z) + sag(x) + ripple, z)
+    };
+    let up = Vec3::new(0.0, 1.0, -(hb - hf) / (zb - zf));
+    for i in 0..nx {
+        for j in 0..nz {
+            let c = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            m.of(Mat::Canvas).quad(c, up);
+            m.of(Mat::Canvas).quad([c[1], c[0], c[3], c[2]], -up);
+        }
+    }
+    let q = [at(0, 0), at(nx, 0), at(nx, nz), at(0, nz)];
+    // Подзор спереди: полоса с «языками».
+    let drop = Vec3::Y * -0.22;
+    let n = 6;
+    for k in 0..n {
+        let (ia, ic) = (k * nx / n, (k + 1) * nx / n);
+        let (a, c) = (at(ia, 0), at(ic, 0));
+        let mid = (a + c) * 0.5 + drop * 1.3;
+        m.of(Mat::Canvas).quad([a, c, c + drop, a + drop], Vec3::NEG_Z);
+        m.of(Mat::Canvas).quad([c, a, a + drop, c + drop], Vec3::Z);
+        m.of(Mat::Canvas).tri(a + drop, c + drop, mid, Vec3::NEG_Z);
+        m.of(Mat::Canvas).tri(c + drop, a + drop, mid, Vec3::Z);
+    }
+    // Боковые края полотна свисают коротко.
+    for (x, s) in [(x0, -1.0f32), (x1, 1.0)] {
+        let (a, c) = if s < 0.0 { (q[0], q[3]) } else { (q[1], q[2]) };
+        let _ = x;
+        let d = Vec3::Y * -0.12;
+        m.of(Mat::Canvas).quad([a, c, c + d, a + d], Vec3::X * s);
+        m.of(Mat::Canvas).quad([c, a, a + d, c + d], -Vec3::X * s);
+    }
+    // Оттяжки от передних углов к колышкам.
+    for (x, s) in [(posts[0].0, -1.0f32), (posts[1].0, 1.0)] {
+        let t = Vec3::new(x, height(zf), zf);
+        let pz = zf - 0.15;
+        let peg = Vec3::new(x + s * 0.9, foot(x + s * 0.9, pz) + 0.12, pz);
+        // Верёвка — Mat::Rope: у ткани сдвиг против мерцания раздувал тонкую оттяжку в жердь.
+        m.of(Mat::Rope).beam(t, peg, 0.006, 0.006, Vec3::Y);
+        m.of(Mat::Wood).beam(peg - Vec3::Y * 0.2, peg + Vec3::Y * 0.04, 0.018, 0.018, Vec3::X);
+    }
+}
+
+/// Войлок, расстеленный на земле (за стенами): толстый ковёр с подвёрнутыми краями.
+fn felt_spread(m: &mut StallParts, c: Vec3, h: Vec3, seed: u32) {
+    use crate::level::Mat;
+    let _ = seed;
+    m.of(Mat::Rug).cuboid(c - Vec3::new(h.x, h.y, h.z), c + Vec3::new(h.x, h.y + 0.01, h.z));
+    m.of(Mat::Felt).cuboid(c - Vec3::new(h.x + 0.06, h.y, h.z + 0.06), c + Vec3::new(h.x + 0.06, h.y - 0.004, h.z + 0.06));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,7 +398,7 @@ fn receive_trade(
     mut loot: ResMut<LootState>,
     time: Res<Time>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>,
     npcs: Query<Entity, With<MerchantNpc>>,
     mut work: ResMut<crate::work_client::MyWork>,
     level: Option<ResMut<crate::collision::LevelColliders>>,
@@ -251,26 +422,7 @@ fn receive_trade(
                     level.set_extra(list.iter().flat_map(|i| crate::trade::stall_solids(i.pos.into(), i.yaw, &i.stall)).collect());
                 }
                 for (i, info) in list.iter().enumerate() {
-                    let pos: Vec3 = info.pos.into();
-                    commands
-                        .spawn((
-                            MerchantNpc {
-                                id: info.id,
-                                phase: i as f32 * 1.7,
-                                hours: info.hours,
-                            },
-                            Transform::from_translation(pos)
-                                .with_rotation(Quat::from_rotation_y(info.yaw)),
-                            Visibility::default(),
-                        ))
-                        .with_children(|p| {
-                            p.spawn((
-                                NeedsRig(outfit_for(info)),
-                                Transform::default(),
-                                Visibility::default(),
-                            ));
-                            spawn_stall(p, &mut meshes, &mut materials, info);
-                        });
+                    spawn_merchant(&mut commands, i, info, &mut meshes, &mut surfaces);
                 }
                 state.merchants = list;
             }

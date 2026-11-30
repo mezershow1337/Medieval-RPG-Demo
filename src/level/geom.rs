@@ -217,6 +217,37 @@ impl MeshBuilder {
         }
     }
 
+    /// Брус/жердь как [`MeshBuilder::beam`], но развёртка как у бревна: u — вдоль (м), v — по
+    /// обходу сечения (м), торцы — u = 1000 + доля (годичные кольца в шейдере кругляка). Для
+    /// `Mat::Timber`: волокна идут вдоль бруса, куда бы он ни был повёрнут.
+    pub fn beam_along(&mut self, a: Vec3, b: Vec3, half_w: f32, half_h: f32, up_hint: Vec3) {
+        let len = a.distance(b);
+        let dir = (b - a).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return;
+        }
+        let mut side = dir.cross(up_hint);
+        if side.length_squared() < 1e-6 {
+            side = dir.cross(Vec3::X);
+        }
+        let side = side.normalize() * half_w;
+        let up = side.normalize().cross(dir).normalize() * half_h;
+        let corners = |p: Vec3| [p - side - up, p + side - up, p + side + up, p - side + up];
+        let (ca, cb) = (corners(a), corners(b));
+        let mut v = 0.0;
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let e = ca[i].distance(ca[j]);
+            let mid = (ca[i] + ca[j]) / 2.0 - a;
+            self.quad_uv([ca[i], ca[j], cb[j], cb[i]], [Vec2::new(0.0, v), Vec2::new(0.0, v + e), Vec2::new(len, v + e), Vec2::new(len, v)], mid);
+            v += e;
+        }
+        let r = half_w.max(half_h);
+        let ends = [Vec2::new(1001.0, r), Vec2::new(1001.0, r), Vec2::new(1001.0, r), Vec2::new(1001.0, r)];
+        self.quad_uv(ca, ends, -dir);
+        self.quad_uv(cb, ends, dir);
+    }
+
     /// Нервюра или обрамление вдоль ломаной.
     pub fn beam_path(&mut self, pts: &[Vec3], half_w: f32, half_h: f32, up_hint: Vec3) {
         for (i, w) in pts.windows(2).enumerate() {

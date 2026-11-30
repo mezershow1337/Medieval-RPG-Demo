@@ -153,6 +153,17 @@ pub enum Mat {
     HallFloor,
     /// Завеса из шерсти, крашенной мареной, с вытканными медальонами (апсида зала комита).
     Velum,
+    /// Мешковина из пеньки: мешки с зерном, тюки.
+    Sacking,
+    /// Живопись иконы: картина по UV 0..1 на доске (слой фото «icon»).
+    Icon,
+    /// Верёвка, бечёвка, шнур, леска: пенька. Без сдвига против мерцания (у ткани он до 1,8 см и
+    /// раздувал тонкую верёвку в жердь).
+    Rope,
+    /// Вскопанная огородная земля: темнее и рыхлее утоптанной дворовой.
+    Tilled,
+    /// Свинец: скобы на треснувших пифосах, пломбы. Тусклый серый, не чёрное железо.
+    Lead,
 }
 
 impl Mat {
@@ -178,6 +189,9 @@ pub struct Torch {
     pub pos: Vec3,
     /// Направление от стены (куда смотрит факел). Ноль — факел на столбе.
     pub out: Vec3,
+    /// Костёр, а не факел: радиус огня (м), 0 — факел. Костёр горит без держателя,
+    /// несколькими языками разной высоты (см. [`crate::graphics::spawn_fire`]).
+    pub fire: f32,
 }
 
 /// Дополнительный источник света (люстры, горн).
@@ -827,6 +841,8 @@ struct Builder {
     /// прясла стены свой, поэтому у соседей черепица потёрта в разных местах, а камни в
     /// кладке выпирают по-разному. Какой слой фото за ним стоит — `graphics::variant_layers`.
     variant: u8,
+    /// Строится ли сейчас в своих координатах ([`Builder::placed`], пол на y = 0), а не в мировых.
+    local: bool,
 }
 
 /// Сколько вариантов текстур различает шейдер: три для кровли × три для стен и дерева.
@@ -866,6 +882,7 @@ impl Builder {
             house: None,
             wealth: 1,
             variant: 0,
+            local: false,
         }
     }
 
@@ -937,6 +954,7 @@ impl Builder {
         t.house = self.house;
         t.wealth = self.wealth;
         t.variant = self.variant;
+        t.local = true;
         t.keep_clear = keep_clear;
         f(&mut t);
         let pt = |p: Vec3| quarter(p, turn) + offset;
@@ -955,7 +973,7 @@ impl Builder {
         self.invisible.extend(t.invisible.into_iter().map(shift));
         self.roofs.extend(t.roofs.into_iter().map(|b| Block { aabb: shift(b.aabb), ..b }));
         self.windows.extend(t.windows.into_iter().map(shift));
-        self.torches.extend(t.torches.into_iter().map(|x| Torch { pos: pt(x.pos), out: dir(x.out) }));
+        self.torches.extend(t.torches.into_iter().map(|x| Torch { pos: pt(x.pos), out: dir(x.out), ..x }));
         self.lamps.extend(t.lamps.into_iter().map(|x| Lamp { pos: pt(x.pos), ..x }));
         self.hearths.extend(t.hearths.into_iter().map(pt));
         self.forges.extend(t.forges.into_iter().map(|f| ForgeSpec { fire: pt(f.fire), anvil: pt(f.anvil), trough: pt(f.trough), grind: pt(f.grind), ..f }));
@@ -1189,7 +1207,11 @@ impl Builder {
         }
     }
     fn torch(&mut self, x: f32, y: f32, z: f32, out: Vec3) {
-        self.torches.push(Torch { pos: Vec3::new(x, y, z), out });
+        self.torches.push(Torch { pos: Vec3::new(x, y, z), out, fire: 0.0 });
+    }
+    /// Открытый огонь костра (`p` — середина углей на земле, `r` — радиус огня).
+    fn fire(&mut self, p: Vec3, r: f32) {
+        self.torches.push(Torch { pos: p, out: Vec3::ZERO, fire: r });
     }
     fn lamp(&mut self, pos: Vec3, color: Color, intensity: f32, range: f32) {
         self.lamps.push(Lamp { pos, color, intensity, range });
@@ -1802,6 +1824,7 @@ pub fn spawn_level(
     mut meshes: ResMut<Assets<Mesh>>,
     mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>,
     mut glass_mats: ResMut<Assets<crate::graphics::GlassMaterial>>,
+    mut flame_mats: ResMut<Assets<crate::graphics::FlameMaterial>>,
     mut smoke_mats: ResMut<Assets<crate::smoke::SmokeMaterial>>,
     mut window_mats: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -1915,7 +1938,7 @@ pub fn spawn_level(
 
     // Факелы: железный держатель, пламя-билборд и мерцающий свет.
     let mut holders = MeshBuilder::default();
-    for t in &layout.torches {
+    for t in layout.torches.iter().filter(|t| t.fire == 0.0) {
         let base = t.pos - Vec3::Y * 0.35;
         if t.out != Vec3::ZERO {
             let wall = base - t.out * 0.35;
@@ -1928,7 +1951,14 @@ pub fn spawn_level(
     if !holders.is_empty() {
         commands.spawn((Mesh3d(meshes.add(holders.build())), MeshMaterial3d(surfaces.add(crate::graphics::surface_material(Mat::Iron)))));
     }
+    let flame_mesh = meshes.add(Rectangle::new(0.42, 0.75));
+    let flame = flame_mats.add(crate::graphics::FlameMaterial::default());
     for (i, t) in layout.torches.iter().enumerate() {
+        // Костры и очаги (realism-пресеты): языки пламени над углями, не факел.
+        if t.fire > 0.0 {
+            crate::graphics::spawn_fire(&mut commands, flame_mesh.clone(), flame.clone(), t.pos, t.fire, i as f32 * 1.7);
+            continue;
+        }
         // Чаша скобы — верх держателя (см. выше: основание на 0.35 ниже, чаша 0.02..0.14).
         crate::graphics::spawn_flame(&mut commands, t.pos - Vec3::Y * 0.27, t.out, i as f32 * 1.7);
     }
@@ -2141,5 +2171,154 @@ mod roof_tests {
         let n = layout.roofs.len();
         assert!(n > 5_000, "крыш почти нет: {n}");
         assert!(n < 40_000, "слишком много плит: {n}");
+    }
+}
+
+/// Проверки постройки «на глаз», которые раньше ловил только игрок: жерди, улетающие в небо,
+/// двери ниже человеческого роста.
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// Где лежит декор материала (для снимков): `MRPG_PROBE_MAT=Icon cargo test … print_mat -- --ignored`.
+    #[test]
+    #[ignore]
+    fn print_mat() {
+        keep_meshes();
+        let want = std::env::var("MRPG_PROBE_MAT").unwrap_or_else(|_| "Sacking".into());
+        let layout = shared_full();
+        let mut seen: Vec<Vec3> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if format!("{mat:?}") != want {
+                continue;
+            }
+            for tri in mb.triangles() {
+                let p = tri[0];
+                if !seen.iter().any(|q| q.distance(p) < 15.0) {
+                    seen.push(p);
+                }
+            }
+        }
+        for p in seen.iter().filter(|p| std::env::var("MRPG_PROBE_LOW").is_err() || p.y < -10.0).take(16) {
+            println!("{want} {p:?}");
+        }
+    }
+
+    /// Небольшие отдельные скопления материала (печи, сосуды) — для снимков:
+    /// `MRPG_PROBE_MAT=PlasterOchre cargo test --bin medieval_rpg print_lumps -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_lumps() {
+        keep_meshes();
+        let want = std::env::var("MRPG_PROBE_MAT").unwrap_or_else(|_| "PlasterOchre".into());
+        let layout = shared_full();
+        let mut lumps: Vec<(Vec3, Vec3)> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if format!("{mat:?}") != want {
+                continue;
+            }
+            for tri in mb.triangles() {
+                let m = (tri[0] + tri[1] + tri[2]) / 3.0;
+                if let Some(l) = lumps.iter_mut().find(|l| (l.0.min(m).distance(l.1.max(m))) < 3.0) {
+                    l.0 = l.0.min(m);
+                    l.1 = l.1.max(m);
+                } else {
+                    lumps.push((m, m));
+                }
+            }
+        }
+        for (lo, hi) in lumps.iter().filter(|(lo, hi)| (hi.y - lo.y) > 0.4 && (hi.x - lo.x) < 2.6 && (hi.z - lo.z) < 2.6).take(12) {
+            println!("{want} {lo:.2} .. {hi:.2}");
+        }
+    }
+
+    /// Что стоит у точек: `MRPG_PROBE_AT="x,y,z,r;…" cargo test … print_near -- --ignored` —
+    /// по каждому материалу декора и по блокам: габарит частей, попавших в шар.
+    #[test]
+    #[ignore]
+    fn print_near() {
+        keep_meshes();
+        let spec = std::env::var("MRPG_PROBE_AT").unwrap_or_else(|_| "0,0,0,5".into());
+        let layout = shared_full();
+        for pt in spec.split(';') {
+            let v: Vec<f32> = pt.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            let (c, r) = (Vec3::new(v[0], v[1], v[2]), v[3]);
+            println!("== {c:?} r {r}");
+            for ((mat, var), mb) in &layout.decor {
+                let mut lo = Vec3::splat(f32::MAX);
+                let mut hi = Vec3::splat(f32::MIN);
+                let mut n = 0;
+                for tri in mb.triangles() {
+                    let m = (tri[0] + tri[1] + tri[2]) / 3.0;
+                    if m.distance(c) < r {
+                        lo = lo.min(m);
+                        hi = hi.max(m);
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    println!("decor {mat:?}/{var:?} tris {n} {lo:.2} .. {hi:.2}");
+                }
+            }
+            for bl in layout.blocks.iter().chain(layout.roofs.iter()) {
+                let m = (bl.aabb.min + bl.aabb.max) * 0.5;
+                if m.distance(c) < r {
+                    println!("block {:?} {:.2} .. {:.2}", bl.mat, bl.aabb.min, bl.aabb.max);
+                }
+            }
+        }
+    }
+
+    /// Ни один кусок декора за стенами не висит высоко над землёй без опоры: такое бывало,
+    /// когда жерди навеса ставились от нулевой высоты мира, а земля у моря ниже нуля.
+    /// Высокие постройки (башни, маяк, горы, деревья — не декор) сюда не попадают: за стенами
+    /// нет ничего выше 14 м над землёй под ним.
+    #[test]
+    fn nothing_flies_above_the_ground_outside_the_walls() {
+        keep_meshes();
+        let layout = shared_full();
+        let mut bad: Vec<(Mat, Vec3, f32)> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if matches!(mat, Mat::Terrain | Mat::Water) {
+                continue;
+            }
+            for tri in mb.triangles() {
+                for p in tri {
+                    if city_wall_distance(p.x, p.z) < 40.0 || p.x.abs() > WORLD_HALF || p.z.abs() > WORLD_HALF {
+                        continue;
+                    }
+                    // Над водой — корабли с мачтами и мостки на сваях: там земля — дно.
+                    let ground = ground_y(p.x, p.z);
+                    if ground < WATER_Y + 0.5 {
+                        continue;
+                    }
+                    let up = p.y - ground;
+                    if up > 14.0 && !bad.iter().any(|b| b.1.distance(p) < 5.0) {
+                        bad.push((*mat, p, up));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "висит над землёй: {:?}", &bad[..bad.len().min(20)]);
+    }
+
+    /// Координаты мест для обхода со снимками: `cargo test print_spots -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_spots() {
+        for p in places() {
+            println!("SPOT {} {:.1} {:.1} {:.1}", p.id, p.pos.x, p.pos.y, p.pos.z);
+        }
+        for m in crate::trade::MERCHANTS {
+            println!("MERCHANT {} {}", m.name, m.place);
+        }
+    }
+
+    /// Двери в рост человека: не ниже 1,9 м (кроме лазов и погребов уже 1,0 м).
+    #[test]
+    fn doors_are_human_height() {
+        let layout = shared();
+        let low: Vec<_> = layout.doors.iter().filter(|d| d.width >= 0.8 && d.height < 1.9).map(|d| (d.center, d.height)).collect();
+        assert!(low.is_empty(), "низкие двери: {low:?}");
     }
 }

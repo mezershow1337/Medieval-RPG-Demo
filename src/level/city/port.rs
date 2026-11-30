@@ -104,7 +104,10 @@ fn quay(b: &mut Builder) {
             1 => {
                 for i in 0..4 {
                     let p = Vec3::new(x0 + i as f32 * 1.0, 0.0, z + rng.range(-0.3, 0.3));
-                    b.solid([p.x, 0.0, p.z - 0.45], [p.x + 0.9, 0.7, p.z + 0.45], Mat::Canvas);
+                    // Тюки шерсти и льна в мешковине, перетянутые верёвкой.
+                    let (lo, hi) = (Vec3::new(p.x, 0.0, p.z - 0.45), Vec3::new(p.x + 0.9, 0.7, p.z + 0.45));
+                    kit::bale(b, lo, hi, (i as u32) * 7 + rng.int(50) as u32);
+                    kit::hidden(b, lo, hi);
                 }
             }
             _ => {
@@ -403,11 +406,13 @@ fn customs(b: &mut Builder) {
     }
     // Безмен на треноге посреди двора.
     let s = peri.court.center(0.0);
-    let m = b.mesh(Mat::Wood);
+    // Тренога из жердей, связанных у вершины.
     for k in 0..3 {
         let a = k as f32 * 2.094;
-        m.beam(Vec3::new(s.x + a.cos() * 1.0, 0.0, s.z + a.sin() * 1.0), s + Vec3::Y * 2.6, 0.05, 0.05, Vec3::Y);
+        kit::pole(b, Vec3::new(s.x + a.cos() * 1.0, -0.05, s.z + a.sin() * 1.0), s + Vec3::Y * 2.65 - Vec3::new(a.cos(), 0.0, a.sin()) * 0.04, 0.045);
     }
+    let knot = s + Vec3::Y * 2.5;
+    b.mesh(Mat::Thatch).lathe(knot - Vec3::Y * 0.06, &[(0.0, 0.0), (0.075, 0.0), (0.08, 0.06), (0.075, 0.12), (0.0, 0.12)], 10);
     b.mesh(Mat::Bronze).beam(s + Vec3::new(-0.8, 2.2, 0.0), s + Vec3::new(1.0, 2.25, 0.0), 0.025, 0.025, Vec3::Y);
     b.mesh(Mat::Bronze).lathe(s + Vec3::new(0.9, 1.6, 0.0), &[(0.0, 0.0), (0.12, 0.05), (0.1, 0.25), (0.0, 0.3)], 8);
     // Безмен висит на крюке под вершиной треноги; гиря и чаша — на цепочках.
@@ -421,7 +426,9 @@ fn customs(b: &mut Builder) {
     kit::hidden(b, s - Vec3::new(0.3, 0.0, 0.3), s + Vec3::new(0.3, 2.5, 0.3));
     for k in 0..5 {
         let p = Vec3::new(peri.court.x0 + 1.0, 0.0, peri.court.z0 + 1.0 + k as f32 * 1.0);
-        b.solid([p.x, 0.0, p.z], [p.x + 0.9, 0.6 + rng.range(0.0, 0.4), p.z + 0.8], Mat::Canvas);
+        let (lo, hi) = (Vec3::new(p.x, 0.0, p.z), Vec3::new(p.x + 0.9, 0.6 + rng.range(0.0, 0.4), p.z + 0.8));
+        kit::bale(b, lo, hi, k as u32 * 13 + 5);
+        kit::hidden(b, lo, hi);
     }
 }
 
@@ -436,10 +443,43 @@ fn horrea(b: &mut Builder) {
         kit::wall_z(b, r.z0 + 0.8, r.z1 - 0.8, r.x0 + 0.4, 0.8, 5.0, &[Op::Window { s: r.cz() - 8.0, w: 0.6, sill: 3.4, top: 4.4 }, Op::Window { s: r.cz() + 8.0, w: 0.6, sill: 3.4, top: 4.4 }], Mat::Limestone);
         kit::wall_z(b, r.z0 + 0.8, r.z1 - 0.8, r.x1 - 0.4, 0.8, 5.0, &[Op::Window { s: r.cz() - 8.0, w: 0.6, sill: 3.4, top: 4.4 }, Op::Window { s: r.cz() + 8.0, w: 0.6, sill: 3.4, top: 4.4 }], Mat::Limestone);
         kit::gable_roof(b, r, 5.0, 3.0, false, 0.5, Mat::Limestone);
-        // Средний ряд столбов под коньковую балку.
+        // Стропильные фермы на среднем ряду столбов: затяжка от стены до стены лежит на столбе,
+        // бабка держит коньковый прогон, подкосы — стропильные ноги. Между фермами — стропила
+        // через 0,7 м под дощатым настилом. Раньше столбы обрывались в пустоте под чёрным
+        // потолком, а издали казались заваленными.
+        let (eave, rise) = (5.0, 3.0);
+        let half_w = r.w() / 2.0;
+        let roof_under = |x: f32| eave + rise * (1.0 - (x - r.cx()).abs() / half_w) - 0.11 - 0.06;
+        let ridge_y = roof_under(r.cx()) - 0.09;
+        let tm = Mat::Timber;
         for k in 0..5 {
             let z = r.z0 + 6.0 + k as f32 * (r.d() - 12.0) / 4.0;
-            column(b, Vec3::new(r.cx(), 0.0, z), 5.5, 0.22, Mat::Wood);
+            column(b, Vec3::new(r.cx(), 0.0, z), eave - 0.16, 0.22, Mat::Wood);
+            b.mesh(tm).beam(Vec3::new(r.x0 + 0.5, eave - 0.05, z), Vec3::new(r.x1 - 0.5, eave - 0.05, z), 0.11, 0.16, Vec3::Y);
+            b.mesh(tm).beam(Vec3::new(r.cx(), eave + 0.1, z), Vec3::new(r.cx(), ridge_y + 0.05, z), 0.1, 0.1, Vec3::X);
+            for s in [-1.0f32, 1.0] {
+                let wall_x = r.cx() + s * (half_w - 0.85);
+                b.mesh(tm).beam(Vec3::new(wall_x, eave + 0.08, z), Vec3::new(r.cx() + s * 0.12, roof_under(r.cx() + s * 0.12) - 0.04, z), 0.09, 0.11, Vec3::Z);
+                let mid = r.cx() + s * half_w * 0.45;
+                b.mesh(tm).beam(Vec3::new(r.cx() + s * 0.1, eave + 0.45, z), Vec3::new(mid, roof_under(mid) - 0.12, z), 0.06, 0.07, Vec3::Z);
+            }
+        }
+        b.mesh(tm).beam(Vec3::new(r.cx(), ridge_y, r.z0 + 0.6), Vec3::new(r.cx(), ridge_y, r.z1 - 0.6), 0.12, 0.13, Vec3::Y);
+        let mut zz = r.z0 + 1.1;
+        while zz < r.z1 - 1.0 {
+            for s in [-1.0f32, 1.0] {
+                let wall_x = r.cx() + s * (half_w - 0.82);
+                b.mesh(Mat::Wood).beam(Vec3::new(wall_x, roof_under(wall_x) - 0.03, zz), Vec3::new(r.cx() + s * 0.13, roof_under(r.cx() + s * 0.13) - 0.03, zz), 0.035, 0.05, Vec3::Y);
+            }
+            zz += 0.7;
+        }
+        // Дощатый настил по стропилам под черепицей: изнанка крыши смотрит нормалью вверх
+        // и снизу была чёрной, свет светильников её не освещал.
+        for s in [-1.0f32, 1.0] {
+            let (xa, xb) = (r.cx(), r.cx() + s * (half_w - 0.8));
+            let (ya, yb) = (roof_under(xa) + 0.0, roof_under(xb) + 0.0);
+            let (z0, z1) = (r.z0 + 0.8, r.z1 - 0.8);
+            b.mesh(Mat::Wood).quad([Vec3::new(xa, ya, z0), Vec3::new(xb, yb, z0), Vec3::new(xb, yb, z1), Vec3::new(xa, ya, z1)], Vec3::new(-s * rise / half_w, -1.0, 0.0).normalize());
         }
         // Пифосы и амфоры рядами вдоль стен, проход посередине.
         for k in 0..9 {
@@ -456,8 +496,22 @@ fn horrea(b: &mut Builder) {
                 }
             }
         }
-        b.lamp(r.center(3.5), Color::srgb(1.0, 0.72, 0.45), 4_000.0, 8.0);
+        // Светильники на затяжках вдоль прохода (и чтобы фермы под кровлей было видно).
+        for f in [0.22f32, 0.5, 0.78] {
+            b.lamp(Vec3::new(r.cx() + 1.2, 4.6, r.z0 + r.d() * f), Color::srgb(1.0, 0.72, 0.45), 14_000.0, 12.0);
+        }
         let roles: Vec<(Role, Vec3, Vec3)> = if i == 18 { vec![(Role::Servant, r.center(0.0) + Vec3::new(-1.0, 0.0, 3.0), r.center(0.0))] } else { vec![] };
         extras(b, r.inset(0.85), L::Storehouse, &["Ларь", "Корзина", "Ларь"], &roles, &mut rng);
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    /// Где таможенный двор на карте (для снимков тюков и безмена).
+    #[test]
+    #[ignore]
+    fn print_customs() {
+        let c = super::customs_rect().inset(6.5);
+        println!("customs court {:?} .. {:?}", super::on_map(bevy::prelude::Vec3::new(c.x0, 0.0, c.z0)), super::on_map(bevy::prelude::Vec3::new(c.x1, 0.0, c.z1)));
     }
 }

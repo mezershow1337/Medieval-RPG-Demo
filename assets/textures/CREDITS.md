@@ -20,7 +20,7 @@ https://polyhaven.com/license): можно использовать, менят�
 | plaster | [worn_mossy_plasterwall](https://polyhaven.com/a/worn_mossy_plasterwall) (Poly Haven, Amal Kumar) | старая известковая штукатурка в потёках |
 | roof | своя (Blender, `tools/textures/blender_byz_roof.py`; глина из [clay_roof_tiles_02](https://polyhaven.com/a/clay_roof_tiles_02), Amal Kumar) | черепица VI века: тегулы и калиптеры |
 | wood | [Planks039](https://ambientcg.com/view?id=Planks039) | грубые старые доски |
-| beam | [Wood060](https://ambientcg.com/view?id=Wood060) | тёмное дерево без швов |
+| beam | [wood_trunk_wall](https://polyhaven.com/a/wood_trunk_wall) (Poly Haven) | обветренное окорённое бревно |
 | earth | [Ground109](https://ambientcg.com/view?id=Ground109) | утоптанная сухая земля |
 | grass | [Grass004](https://ambientcg.com/view?id=Grass004) | трава |
 | soil | [Ground102](https://ambientcg.com/view?id=Ground102) | сухая степная почва |
@@ -30,14 +30,14 @@ https://polyhaven.com/license): можно использовать, менят�
 | marble | [Marble014](https://ambientcg.com/view?id=Marble014) | мрамор |
 | brick | [Bricks097](https://ambientcg.com/view?id=Bricks097) | старый кирпич (для плинфы) |
 | wool | [Fabric045](https://ambientcg.com/view?id=Fabric045) | грубая шерстяная ткань |
-| iron | [Metal052C](https://ambientcg.com/view?id=Metal052C) | кованое железо |
+| iron | [rust_coarse_01](https://polyhaven.com/a/rust_coarse_01) (Poly Haven) | кованое железо в ржавчине |
 | bronze | [Metal047B](https://ambientcg.com/view?id=Metal047B) | бронза/медь с патиной |
 | gold | [Metal048C](https://ambientcg.com/view?id=Metal048C) | золото |
 | gravel | [Gravel041](https://ambientcg.com/view?id=Gravel041) | береговая галька |
 | thatch | своя (Blender, `tools/textures/blender_thatch.py`) | солома и камыш: ряды пучков стеблей внахлёст |
 | ceramic | [Clay002](https://ambientcg.com/view?id=Clay002) | обожжённая глина: амфоры, пифосы, горшки |
 | leather | [Leather014](https://ambientcg.com/view?id=Leather014) | дублёная кожа |
-| linen | [Fabric061](https://ambientcg.com/view?id=Fabric061) | небелёный лён: навесы, паруса, мешки |
+| linen | [rough_linen](https://polyhaven.com/a/rough_linen) (Poly Haven) | небелёный лён грубого тканья |
 | felt | [Fabric034](https://ambientcg.com/view?id=Fabric034) | валяная шерсть: войлок, кошмы |
 | rug | [Carpet015](https://ambientcg.com/view?id=Carpet015) | тканый шерстяной ковёр |
 | wicker | [Wicker010B](https://ambientcg.com/view?id=Wicker010B) | плетёнка из лозы: корзины |

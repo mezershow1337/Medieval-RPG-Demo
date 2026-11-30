@@ -541,24 +541,72 @@ fn marble(p: vec2<f32>, top: bool) -> vec4<f32> {
 
 // Мозаичный пол: тессеры по 2,5 см, круги-«плетёнка» в квадратах 1,2 м и кайма.
 fn mosaic(p: vec2<f32>) -> vec4<f32> {
+    // Ранневизантийский напольный ковёр (как в базиликах Херсонеса): панели 2,4 м в кайме
+    // с плетёнкой-гильошем, поле — пересекающиеся круги: вокруг каждого узла четыре лепестка
+    // (красные и охристые в чёрном контуре), в середине ячейки — серо-синий крестик.
+    // Смальта 2,5 см, цвет берётся по середине камешка.
     let t = 0.025;
     let cell = floor(p / t);
     let f = fract(p / t);
     let e = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
     let joint = 1.0 - smoothstep(0.04, 0.14, e);
     let c = (cell + 0.5) * t;
-    let q = fract(c / 1.2) - 0.5;
-    let r = length(q);
-    let ring = step(abs(r - 0.36), 0.035) + step(abs(r - 0.22), 0.03);
-    let cross = step(abs(q.x), 0.03) * step(r, 0.18) + step(abs(q.y), 0.03) * step(r, 0.18);
-    let frame = step(0.47, max(abs(q.x), abs(q.y)));
-    // tone: 0 — белый фон, 0.5 — красный узор, 1 — тёмная кайма.
+    let P = 2.4;
+    let pp = c - floor(c / P) * P;
+    let bd = min(min(pp.x, P - pp.x), min(pp.y, P - pp.y));
+    // tone: 0 — белый, 0.25 — охра, 0.5 — красный, 0.75 — серо-синий, 1 — чёрный.
     var tone = 0.0;
-    if ring + cross > 0.5 {
-        tone = 0.5;
-    }
-    if frame > 0.5 {
+    if bd < 0.05 {
         tone = 1.0;
+    } else if bd < 0.23 {
+        // Гильош: две переплетённые ленты на тёмно-синем поле.
+        let along = select(pp.y, pp.x, min(pp.y, P - pp.y) < min(pp.x, P - pp.x));
+        let v = (bd - 0.05) / 0.18 - 0.5;
+        let w = 0.3 * sin(along * 6.2832 / 0.3);
+        let s1 = abs(v - w);
+        let s2 = abs(v + w);
+        tone = 0.75;
+        if s1 < 0.13 || s2 < 0.13 {
+            tone = select(0.25, 0.5, s1 < s2);
+            if abs(min(s1, s2) - 0.13) < 0.045 {
+                tone = 1.0;
+            }
+        }
+    } else if bd < 0.27 {
+        tone = 1.0;
+    } else {
+        let L = 0.48;
+        let q = pp - vec2<f32>(0.27);
+        let g = floor(q / L);
+        let fq = q - g * L;
+        let R = 0.62 * L;
+        var inside = 0;
+        var edge = 9.0;
+        var near_node = 9.0;
+        for (var k = 0; k < 4; k++) {
+            let o = vec2<f32>(f32(k % 2), f32(k / 2)) * L;
+            let d = length(fq - o);
+            if d < R {
+                inside++;
+            }
+            edge = min(edge, abs(d - R));
+            near_node = min(near_node, d);
+        }
+        let mid = length(fq - vec2<f32>(0.5 * L));
+        if inside >= 2 {
+            // Лепесток: вдоль X — красный, вдоль Y — охристый.
+            tone = select(0.25, 0.5, abs(fq.y - 0.5 * L) > abs(fq.x - 0.5 * L));
+        }
+        if edge < 0.016 && inside >= 1 {
+            tone = 1.0;
+        }
+        if near_node < 0.045 {
+            tone = 0.5;
+        }
+        let cr = abs(fq - vec2<f32>(0.5 * L));
+        if mid < 0.085 && (cr.x < 0.02 || cr.y < 0.02) {
+            tone = 0.75;
+        }
     }
     let id = hash21(cell);
     return vec4<f32>(1.0 - joint, tone, joint, id);
@@ -1060,7 +1108,7 @@ fn fragment(
     }
 }
 
-    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 22 {
+    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 22 || kind == 33 {
         // Узоры, завязанные на UV или особые.
         var uv = vec2<f32>(0.0);
         @if(VERTEX_UVS_A) {
@@ -1072,6 +1120,18 @@ fn fragment(
         let duv_x = dpdx(uv);
         let duv_y = dpdy(uv);
         switch kind {
+            case 33: {
+                // Икона: живопись целиком по UV (0..1 по доске), фото без перекраски. Нормали —
+                // мазки воска и трещинки левкаса, золото нимба глаже.
+                let lay = i32(surface.photo.x + 0.5);
+                let c = textureSample(photo_albedo, photo_sampler, uv, lay);
+                let nr = textureSample(photo_nrm, photo_sampler, uv, lay);
+                color = c.rgb;
+                rough = clamp(nr.b, 0.3, 0.9);
+                let fr = uv_frame(n, dp_x, dp_y, duv_x, duv_y);
+                let tn = vec2<f32>(nr.r, nr.g) * 2.0 - 1.0;
+                N = normalize(n + (fr.t * tn.x + fr.b * tn.y) * 0.5);
+            }
             case 5: {
                 // Знамя: ткань, золотая кайма, геральдический крест.
                 let weave = sin(uv.x * 900.0) * sin(uv.y * 900.0) * 0.05;
@@ -1201,8 +1261,11 @@ fn fragment(
                     color = mix(base_b, base_b * vec3<f32>(0.7, 0.6, 0.48), late * 0.55);
                     color = mix(color, base_a * 0.5, crack * 0.7);
                     color = mix(color, base_a * 0.65, rim);
-                    // Старый срез сереет и темнеет пятнами.
-                    color *= 0.82 + 0.2 * fbm(vec2<f32>(wp.x + wp.z, wp.y) * 2.5);
+                    // Старый срез сереет и темнеет пятнами: свежий светлый срез на улице
+                    // за лето уходит в серо-бурый (яркий диск читался пластиком).
+                    let weather = 0.45 + 0.3 * fbm(vec2<f32>(wp.x - wp.z, wp.y) * 1.3);
+                    color = mix(color, vec3<f32>(0.085, 0.075, 0.062), weather);
+                    color *= 0.62 + 0.2 * fbm(vec2<f32>(wp.x + wp.z, wp.y) * 2.5);
                     rough = 0.92;
                     break;
                 }
@@ -1677,6 +1740,118 @@ fn fragment(
                 }
             }
         }
+        if kind == 31 {
+            // Полотно навеса: сшито из полос с узкого стана (~0,55 м), у каждой полосы свой тон,
+            // по шву — рубец потемнее; сверху выгорело, пятна и потёки от дождей, снизу по
+            // краю — копоть и пыль. Ровная светлая простыня читалась пластиком.
+            let along = select(wp.x, wp.z, abs(n.x) > 0.7);
+            let bolt = along / 0.55 + (fbm(vec2<f32>(along * 0.3, wp.y)) - 0.5) * 0.08;
+            let bid = hash21(vec2<f32>(floor(bolt), 7.3));
+            let fb = fract(bolt);
+            let seam = (1.0 - smoothstep(0.0, 0.018, min(fb, 1.0 - fb))) * (1.0 - smoothstep(0.3, 0.8, fwidth(bolt) * 20.0));
+            color *= mix(vec3<f32>(0.95, 0.95, 0.96), vec3<f32>(1.04, 1.02, 0.97), bid) * (1.0 - 0.3 * seam);
+            let stain = smoothstep(0.5, 0.78, fbm(wp.xz * 1.6 + vec2<f32>(wp.y * 0.7, 3.1)));
+            let tide = smoothstep(0.02, 0.0, abs(fbm(wp.xz * 1.6 + vec2<f32>(wp.y * 0.7, 3.1)) - 0.52));
+            color = mix(color, color * vec3<f32>(0.72, 0.66, 0.56), stain * 0.6);
+            color *= 1.0 - tide * 0.18;
+            color = mix(color, color * vec3<f32>(1.08, 1.06, 1.02), clamp(n.y, 0.0, 1.0) * fbm(wp.xz * 0.8) * 0.5);
+            let grime_c = smoothstep(0.55, 0.85, fbm(vec2<f32>(along * 2.0, wp.y * 6.0)));
+            color *= 1.0 - grime_c * 0.25 * (1.0 - clamp(n.y, 0.0, 1.0));
+            // Изнанка навеса освещена только небом (голубой окружающий свет) — а настоящий лён
+            // снизу светится тёплым, просвечивая на солнце. Тёплая поправка на нижних гранях.
+            color *= mix(vec3<f32>(1.0), vec3<f32>(1.25, 1.08, 0.82), smoothstep(0.2, 0.8, -n.y));
+        }
+        if kind == 32 {
+            // Гончарная посуда (амфоры, пифосы, кувшины): гладкая оранжевая «пластмасса» была
+            // пустышкой. У настоящей — следы гончарного круга (частые кольца вдоль профиля, по v
+            // развёртки тела вращения), облака обжига — серые и бурые пятна, у каждого сосуда
+            // свой тон глины (светлая палевая или красная), вкрапления шамота и извести.
+            var cuv = vec2<f32>(0.0);
+            @if(VERTEX_UVS_A) {
+                cuv = in.uv;
+            }
+            let rv = cuv.y / 0.012 + (fbm(vec2<f32>(cuv.x * 2.0, cuv.y * 14.0)) - 0.5) * 0.9;
+            let rfade = 1.0 - smoothstep(0.25, 0.7, fwidth(rv));
+            let ring = sin(rv * 6.2832) * 0.6 + sin(rv * 2.1 + 1.3) * 0.4;
+            let gv = dpdx(wp) * dpdx(cuv.y) + dpdy(wp) * dpdy(cuv.y);
+            if dot(gv, gv) > 1e-14 {
+                ph.n = normalize(ph.n + normalize(gv) * ring * 0.09 * rfade);
+            }
+            color *= 1.0 + ring * 0.03 * rfade;
+            // Тон глины плавно меняется по сосуду: ячейки Вороного давали угловатые грани-пятна,
+            // и пифос казался гранёным.
+            let tone = smoothstep(0.3, 0.7, fbm(vec2<f32>(wp.x + wp.y * 0.3, wp.z - wp.y * 0.2) * 0.9 + vec2<f32>(3.1, 0.4)));
+            color *= mix(vec3<f32>(1.12, 1.06, 0.95), vec3<f32>(0.88, 0.78, 0.74), tone);
+            let cloud = smoothstep(0.5, 0.78, fbm(vec2<f32>(wp.x + wp.y * 0.7, wp.z - wp.y * 0.6) * 3.0 + vec2<f32>(tone * 7.0, 1.7)));
+            color = mix(color, color * vec3<f32>(0.6, 0.57, 0.56), cloud * 0.55);
+            let sp = voronoi(vec2<f32>(wp.x + wp.y * 0.8, wp.z + wp.y * 0.5) * 70.0);
+            let near = 1.0 - smoothstep(2.0, 6.0, length(to_cam));
+            let dot_k = (1.0 - smoothstep(0.03, 0.09, sp.x)) * near;
+            color = mix(color, vec3<f32>(0.62, 0.56, 0.46), dot_k * step(0.88, sp.z) * 0.7);
+            color = mix(color, color * 0.45, dot_k * step(sp.z, 0.08) * 0.6);
+            ph.rough = max(ph.rough, 0.82);
+        }
+        if kind == 34 {
+            // Тканый шерстяной ковёр (килим): фото переплетения давало ровную рыжую «кирпичную»
+            // клетку. Здесь по фото переплетения тканый узор VI века: каймы из тёмной, кремовой
+            // и синей полос с охристым зигзагом, в красном поле — ряды ромбов с синим контуром
+            // и охристой серединой. Края узора ступенчатые (по нитям утка, 12 мм). Поле у
+            // каждого ковра своё: красное, синее или бурое.
+            let vert = abs(n.y) < 0.7;
+            let along_k = select(wp.x, wp.z, abs(n.x) > 0.7);
+            let kp = select(vec2<f32>(wp.x, wp.z), vec2<f32>(along_k, wp.y), vert);
+            let kq = (floor(kp / 0.012) + 0.5) * 0.012;
+            let kid = hash21(floor(wp.xz / 2.3) + vec2<f32>(5.1, 2.7));
+            let indigo = vec3<f32>(0.022, 0.032, 0.07);
+            let ochre = vec3<f32>(0.36, 0.2, 0.045);
+            let cream = vec3<f32>(0.5, 0.44, 0.33);
+            let brown = vec3<f32>(0.028, 0.019, 0.013);
+            var field = base_a;
+            var line_c = indigo;
+            if kid > 0.72 {
+                field = vec3<f32>(0.03, 0.045, 0.09);
+                line_c = vec3<f32>(0.2, 0.025, 0.015);
+            } else if kid > 0.5 {
+                field = vec3<f32>(0.13, 0.06, 0.025);
+            }
+            let period = 1.2;
+            let vp = fract(kq.y / period) * period;
+            let bd = min(vp, period - vp);
+            var pat = field;
+            if bd < 0.04 {
+                pat = brown;
+            } else if bd < 0.065 {
+                pat = cream;
+            } else if bd < 0.165 {
+                pat = line_c;
+                let zig = abs(fract(kq.x / 0.11) - 0.5) * 0.11;
+                if abs((bd - 0.115) - (zig - 0.0275) * 1.3) < 0.011 {
+                    pat = ochre;
+                }
+            } else if bd < 0.19 {
+                pat = cream;
+            } else {
+                let fy = (vp - 0.19) / 0.41;
+                let dq = abs(fract(kq.x / 0.41) - 0.5) + abs(fract(fy) - 0.5);
+                if dq < 0.11 {
+                    pat = ochre;
+                } else if dq < 0.17 {
+                    pat = field;
+                } else if dq < 0.25 {
+                    pat = line_c;
+                } else if dq < 0.29 {
+                    pat = cream;
+                }
+            }
+            // Вдали узор сливается в средний тон (без ряби).
+            let kaa = fwidth(kp.x) + fwidth(kp.y);
+            let avg = field * 0.62 + line_c * 0.18 + cream * 0.1 + ochre * 0.1;
+            pat = mix(pat, avg, smoothstep(0.006, 0.03, kaa));
+            let weave = clamp(dot(ph.albedo, vec3<f32>(0.333)) / max(dot(mean, vec3<f32>(0.333)), 0.01), 0.55, 1.45);
+            // Шерсть пушится и выгорает пятнами, по краям темнее от пыли.
+            color = pat * weave * (0.88 + 0.24 * fbm(wp.xz * 3.1 + wp.y * 1.7));
+            ph.rough = max(ph.rough, 0.9);
+        }
         // Крупные пятна выцветания и потемнения — ломают повтор тайла.
         let macro_v = fbm(wp.xz * 0.07 + wp.y * 0.05) - 0.5;
         color *= 1.0 + macro_v * variation * 1.2;
@@ -1715,6 +1890,40 @@ fn fragment(
         }
         if kind == 10 {
             color = mix(base_a, base_b, tone) * (0.7 + 0.5 * (1.0 - s.joint));
+            // Листья огородных растений из Blender (tools/models/blender_crops.py) несут в UV
+            // метку: u = 20 + поперёк листа (жилка на 0,5), v = от черешка к кончику; у перьев
+            // лука u = 24 + …. По ней — средняя жилка, боковые жилки ёлочкой, светлый черешок,
+            // край темнее; у лука — белый ложный стебель внизу и продольные жилки.
+            var luv = vec2<f32>(0.0);
+            @if(VERTEX_UVS_A) {
+                luv = in.uv;
+            }
+            if luv.x >= 19.99 && luv.x < 25.01 {
+                let leek = luv.x >= 23.99;
+                let lu = fract(luv.x);
+                let lv = clamp(luv.y, 0.0, 1.0);
+                let d = abs(lu - 0.5);
+                var c = mix(base_a, base_b, 0.35 + 0.3 * fbm(wp.xz * 9.0 + wp.y * 5.0));
+                let laa = fwidth(lu) + fwidth(lv);
+                let lk = 1.0 - smoothstep(0.08, 0.3, laa);
+                if leek {
+                    let streak = 0.5 + 0.5 * sin(lu * 90.0);
+                    c *= 0.9 + 0.12 * streak * lk;
+                    // Белый стебель и светлая зелень у основания пера.
+                    c = mix(c, vec3<f32>(0.42, 0.45, 0.33), (1.0 - smoothstep(0.0, 0.28, lv)) * 0.75);
+                } else {
+                    let rib = 1.0 - smoothstep(0.012, 0.04 + laa, d);
+                    let lat = abs(fract(lv * 7.0 - d * 4.5) - 0.5);
+                    let vein = (1.0 - smoothstep(0.02, 0.07 + laa * 2.0, lat)) * smoothstep(0.03, 0.08, d) * (1.0 - smoothstep(0.38, 0.5, d));
+                    c = mix(c, c * vec3<f32>(1.35, 1.38, 1.05) + vec3<f32>(0.02, 0.025, 0.01), (rib * 0.85 + vein * 0.35) * lk);
+                    // Черешок и основание светлее и желтее, край листа темнее, между жилками — бугорки.
+                    c = mix(c, c * vec3<f32>(1.3, 1.3, 0.85), (1.0 - smoothstep(0.05, 0.35, lv)) * 0.6);
+                    c *= 1.0 - 0.25 * smoothstep(0.3, 0.5, d);
+                    c *= 0.92 + 0.16 * fbm(vec2<f32>(lu * 18.0, lv * 22.0));
+                }
+                color = c;
+                rough = select(0.55, 0.45, leek);
+            }
         }
         if kind == 15 && s.id > 1.5 {
             // Пояс плинфы.
@@ -1724,10 +1933,16 @@ fn fragment(
             color = mix(base_a * (0.95 + 0.1 * fbm(wp.xz * 2.0)), base_b, s.tone);
         }
         if kind == 17 {
-            if s.tone > 0.75 {
-                color = vec3<f32>(0.06, 0.05, 0.05);
-            } else if s.tone > 0.25 {
-                color = base_b * (0.85 + 0.3 * fract(s.id * 5.1));
+            // Смальта и камешки: у каждого свой оттенок.
+            let jit = 0.85 + 0.3 * fract(s.id * 5.1);
+            if s.tone > 0.875 {
+                color = vec3<f32>(0.05, 0.045, 0.045) * jit;
+            } else if s.tone > 0.625 {
+                color = vec3<f32>(0.11, 0.14, 0.17) * jit;
+            } else if s.tone > 0.375 {
+                color = base_b * jit;
+            } else if s.tone > 0.125 {
+                color = vec3<f32>(0.5, 0.3, 0.1) * jit;
             } else {
                 color = base_a * (0.9 + 0.15 * fract(s.id * 3.3));
             }

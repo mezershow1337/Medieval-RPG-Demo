@@ -553,6 +553,44 @@ fn spawn_corpse(commands: &mut Commands, index: &mut CorpseIndex, corpse_id: u64
     index.0.insert(corpse_id, entity);
 }
 
+/// Тело с добычей, которое рисует сам обыск (`own_model`: демо-тело у точки появления,
+/// отладочное F8, смерть без боевой модели): лежащий навзничь человек в одежде и доспехе по
+/// подписи («Павший рыцарь», «Пехотинец», «Тело игрока»), его оружие — рядом на земле.
+/// Раньше вместо тела лежали серая металлическая капсула и шар.
+pub(crate) fn spawn_loot_body(c: &mut ChildSpawnerCommands, name: &str, seed: u64) {
+    let low = name.to_lowercase();
+    let kind = if low.contains("рыцар") || low.contains("капитан") || low.contains("букеллар") {
+        ActorKind::Bucellarius
+    } else if low.contains("пехотин") || low.contains("страт") || low.contains("страж") {
+        ActorKind::Stratiotes
+    } else if low.contains("гот") {
+        ActorKind::GothWarrior
+    } else if low.contains("алан") {
+        ActorKind::AlanLancer
+    } else if low.contains("кочев") || low.contains("гунн") {
+        ActorKind::HunArcher
+    } else {
+        ActorKind::Player
+    };
+    let gear = Gear::default();
+    c.spawn((BodyRig, CorpseFall { t: 1.0, seed }, NeedsRig(outfit_of(kind, seed, &gear)), rig::fall_transform(1.0), Visibility::default()));
+    if kind != ActorKind::Player {
+        let proto = crate::npc::fighter_for(kind);
+        c.spawn((
+            NeedsWeapon(proto.weapon),
+            Transform::from_xyz(0.5, 0.025, 0.35).with_rotation(Quat::from_rotation_y(0.35) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            Visibility::default(),
+        ));
+        if let Some(shield) = shield_of(kind, proto.has_shield, &gear) {
+            c.spawn((
+                NeedsShield(shield),
+                Transform::from_xyz(-0.6, 0.06, 0.55).with_rotation(Quat::from_rotation_y(-0.5) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                Visibility::default(),
+            ));
+        }
+    }
+}
+
 /// Тело мирного человека (в своей одежде, без оружия).
 pub fn spawn_civ_corpse(commands: &mut Commands, index: &mut CorpseIndex, corpse_id: u64, outfit: Outfit, scale: f32, pos: Vec3, yaw: f32, animate: bool) {
     let entity = commands

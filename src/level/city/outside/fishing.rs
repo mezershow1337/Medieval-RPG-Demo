@@ -51,14 +51,12 @@ pub fn fishing_hut(b: &mut Builder) {
     fish_frame(b, Vec2::new(-481.0, 258.6), &mut rng);
     // Костёр с котлом ухи и чурбаки вокруг.
     let fire = g(-489.6, 270.3);
-    b.at(fire.x, fire.z);
-    b.mesh(Mat::Rubble).lathe(fire - Vec3::Y * 0.05, &[(0.55, 0.0), (0.62, 0.14), (0.55, 0.24), (0.45, 0.22), (0.45, 0.08)], 10);
-    b.mesh(Mat::Coals).disc(fire + Vec3::Y * 0.09, 0.45, 10, true);
-    b.hearths.push(fire);
-    super::interior::tripod_cauldron(b, fire);
-    for (dx, dz) in [(1.2f32, 0.4f32), (-0.6, 1.2)] {
+    kit::campfire(b, fire, 0.62);
+    kit::tripod_cauldron(b, fire);
+    // Чурбаки-сиденья: короткие кругляши с корой, торцом вверх.
+    for (k, (dx, dz)) in [(1.3f32, 0.5f32), (-0.7, 1.3)].into_iter().enumerate() {
         let p = g(fire.x + dx, fire.z + dz);
-        b.mesh(Mat::Wood).lathe(p - Vec3::Y * 0.05, &[(0.2, 0.0), (0.21, 0.42), (0.0, 0.43)], 9);
+        kit::log(b, p - Vec3::Y * 0.08, p + Vec3::Y * 0.42, 0.2, 0.19, 7500 + k as u32);
         kit::hidden(b, p - Vec3::new(0.2, 0.0, 0.2), p + Vec3::new(0.2, 0.42, 0.2));
     }
     // Улов в корзинах и амфоры у навеса.
@@ -95,25 +93,70 @@ fn hut(b: &mut Builder) {
     b.placed(Vec3::new(r.cx(), y, r.cz()), move |t| {
         let mut rng = Rng::new(77);
         let l = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
-        let (h, wt) = (2.35, 0.6);
-        let door = [Op::Door { s: door_z, w: 1.15, h: 1.95 }];
-        let win_n = [Op::Window { s: 1.2, w: 0.6, sill: 1.1, top: 1.6 }];
-        let win_e = [Op::Window { s: -0.8, w: 0.55, sill: 1.15, top: 1.6 }];
-        kit::wall_x(t, l.x0, l.x1, l.z0 + wt / 2.0, wt, h, &win_n, Mat::Rubble);
-        kit::wall_x(t, l.x0, l.x1, l.z1 - wt / 2.0, wt, h, &[], Mat::Rubble);
-        kit::wall_z(t, l.z0 + wt, l.z1 - wt, l.x0 + wt / 2.0, wt, h, &door, Mat::Rubble);
-        kit::wall_z(t, l.z0 + wt, l.z1 - wt, l.x1 - wt / 2.0, wt, h, &win_e, Mat::Rubble);
-        thatch_roof(t, l, h, 2.0, true, 0.7, Mat::Wood);
-        t.decor([l.x0 + wt, 0.0, l.z0 + wt], [l.x1 - wt, 0.03, l.z1 - wt], Mat::Earth);
+        // Пресет мазанки: дверь на запад, к воде; фронтоны дощатые, свес большой (от дождя с моря).
+        let c = super::super::presets::Cottage {
+            wall_h: 2.55,
+            gable: Mat::Wood,
+            rise: 2.0,
+            over: 0.7,
+            ridge_x: true,
+            door: (kit::Side::W, door_z, 1.15),
+            windows: [Some((kit::Side::N, 1.2)), Some((kit::Side::E, -0.8)), None],
+            ..super::super::presets::Cottage::new(w, d)
+        };
+        super::super::presets::stone_cottage(t, &c);
+        let (h, wt) = (c.wall_h, c.wt);
         // Сети и вёсла на колышках у стены, связка сушёной рыбы под стрехой.
         super::interior::pegs(t, Vec3::new(l.x1 - wt - 0.02, 1.75, 0.6), Vec3::NEG_X, Mat::Canvas);
-        kit::hearth(t, Vec3::new(0.6, 0.0, -0.2));
+        // Очаг посреди хаты: огонь, над ним на треноге котёл ухи.
+        let hp = Vec3::new(0.6, 0.0, -0.2);
+        kit::hearth(t, hp);
+        t.fire(hp + Vec3::Y * 0.05, 0.24);
+        kit::tripod_cauldron(t, hp);
+        // Над очагом коптится рыба: жердь от стены до стены, рыбины на бечёвках.
+        let (fz0, fz1) = (l.z0 + wt, l.z1 - wt);
+        fish_line_in(t, Vec3::new(-0.5, 2.3, fz0 + 0.02), Vec3::new(-0.5, 2.3, fz1 - 0.02), 11, &mut rng);
+        // Сеть сушится на вешале у северной стены, вёсла прислонены к стене у двери.
+        net_rack(t, Vec3::new(-2.9, 0.0, fz0 + 0.45), Vec3::new(-0.9, 0.0, fz0 + 0.45), &mut rng);
+        let fx0 = l.x0 + wt;
+        for (k, z) in [door_z - 1.05f32, door_z - 1.4].into_iter().enumerate() {
+            let foot = Vec3::new(fx0 + 0.32 + k as f32 * 0.05, 0.0, z);
+            let top = Vec3::new(fx0 + 0.04, 2.35, z + 0.08);
+            let d = (top - foot).normalize();
+            let m = t.mesh(Mat::Timber);
+            m.beam_along(foot + d * 0.6, top, 0.022, 0.022, Vec3::X);
+            m.beam_along(foot, foot + d * 0.62, 0.075, 0.012, Vec3::X);
+        }
+        // Корзины, верша, бухта верёвки, ведро, чурбак-сиденье у очага.
+        super::interior::basket(t, Vec3::new(-2.0, 0.0, fz1 - 0.4), 0.28, 0.38, Mat::Leather, Some("Корзина с рыбой"));
+        super::interior::basket(t, Vec3::new(-1.35, 0.0, fz1 - 0.35), 0.24, 0.34, Mat::Earth, None);
+        t.mesh(Mat::Wicker).lathe(Vec3::new(-2.75, 0.0, 0.6), &[(0.0, 0.0), (0.12, 0.0), (0.26, 0.12), (0.3, 0.45), (0.22, 0.85), (0.12, 1.05), (0.1, 1.06)], 10);
+        kit::hidden(t, Vec3::new(-3.05, 0.0, 0.3), Vec3::new(-2.45, 1.05, 0.9));
+        let coil = Vec3::new(-2.6, 0.0, -0.5);
+        for k in 0..5 {
+            let rr = 0.22 - k as f32 * 0.012;
+            let pts: Vec<Vec3> = (0..=16).map(|i| {
+                let a = std::f32::consts::TAU * i as f32 / 16.0;
+                coil + Vec3::new(a.cos() * rr, 0.02 + k as f32 * 0.03, a.sin() * rr)
+            }).collect();
+            t.mesh(Mat::Rope).beam_path(&pts, 0.016, 0.016, Vec3::Y);
+        }
+        kit::bucket(t, Vec3::new(fx0 + 0.35, 0.0, door_z + 0.9));
+        for (k, (dx, dz)) in [(1.25f32, 0.55f32), (-0.35, 0.65)].into_iter().enumerate() {
+            let p = Vec3::new(hp.x + dx, 0.0, hp.z + dz);
+            kit::log(t, p - Vec3::Y * 0.02, p + Vec3::Y * 0.42, 0.17, 0.16, 7600 + k as u32);
+            kit::hidden(t, p - Vec3::new(0.17, 0.0, 0.17), p + Vec3::new(0.17, 0.42, 0.17));
+        }
+        // Глиняный светильник на ларе.
+        let lp = Vec3::new(l.x1 - wt - 0.4, 0.57, l.z0 + wt + 0.35);
+        t.mesh(Mat::Ceramic).lathe(lp, &[(0.0, 0.0), (0.05, 0.0), (0.06, 0.025), (0.045, 0.035), (0.0, 0.03)], 10);
+        t.lamp(lp + Vec3::new(-0.2, 0.2, 0.15), Color::srgb(1.0, 0.66, 0.36), 2_500.0, 5.0);
         kit::bed(t, Rect::new(l.x1 - wt - 2.0, l.z1 - wt - 0.95, l.x1 - wt - 0.05, l.z1 - wt - 0.05));
         super::interior::chest(t, Rect::new(l.x1 - wt - 1.1, l.z0 + wt + 0.05, l.x1 - wt - 0.05, l.z0 + wt + 0.65), "Рыбацкий ларь");
         kit::pithos(t, Vec3::new(l.x0 + wt + 0.55, 0.0, l.z0 + wt + 0.55), 1.0, 0.15);
         super::interior::basket(t, Vec3::new(l.x0 + wt + 0.5, 0.0, l.z0 + wt + 1.5), 0.26, 0.4, Mat::Leather, Some("Корзина с уловом"));
         let mut fish_line = |a: Vec3, c: Vec3, n: usize| {
-            t.mesh(Mat::Wood).beam(a, c, 0.02, 0.02, Vec3::Y);
+            kit::pole(t, a, c, 0.02);
             for k in 0..n {
                 let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
                 hanging_fish(t, q, rng.range(0.22, 0.32), rng.f());
@@ -154,9 +197,9 @@ fn jetty(b: &mut Builder) {
         k += 1;
     }
     // Продольные балки под досками и сваи.
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for z in [z0 + 0.2, JETTY_Z, z1 - 0.2] {
-        m.beam(Vec3::new(x0, y - 0.17, z), Vec3::new(x1, y - 0.17, z), 0.08, 0.1, Vec3::Y);
+        m.beam_along(Vec3::new(x0, y - 0.17, z), Vec3::new(x1, y - 0.17, z), 0.08, 0.1, Vec3::Y);
     }
     let mut x = x0 + 0.3;
     while x < x1 - 0.5 {
@@ -178,28 +221,28 @@ fn jetty(b: &mut Builder) {
     }
     // Лесенка к лодке.
     let lx = x0 + 6.0;
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for dx in [-0.3f32, 0.3] {
-        m.beam(Vec3::new(lx + dx, y, z1 + 0.05), Vec3::new(lx + dx, WATER_Y - 0.4, z1 + 0.25), 0.03, 0.03, Vec3::X);
+        m.beam_along(Vec3::new(lx + dx, y, z1 + 0.05), Vec3::new(lx + dx, WATER_Y - 0.4, z1 + 0.25), 0.03, 0.03, Vec3::X);
     }
     for k in 0..3 {
         let t = (k as f32 + 0.5) / 3.0;
         let p = Vec3::new(lx, y + (WATER_Y - 0.4 - y) * t, z1 + 0.05 + 0.2 * t);
-        m.beam(p - Vec3::X * 0.3, p + Vec3::X * 0.3, 0.025, 0.025, Vec3::Y);
+        m.beam_along(p - Vec3::X * 0.3, p + Vec3::X * 0.3, 0.025, 0.025, Vec3::Y);
     }
     b.torch(x0 + 0.35, y + 1.55, z0 + 0.25, Vec3::NEG_X);
     // Старик-рыбак удит с конца мостков (житель; его удочка — просто жердь с лесой).
     let p = Vec3::new(x0 + 2.4, y, z0 + 0.55);
     b.resident(p, std::f32::consts::PI, Role::Sailor);
     let tip = p + Vec3::new(-3.1, 1.9, -0.4);
-    b.mesh(Mat::Wood).beam(p + Vec3::new(-0.3, 0.9, -0.1), tip, 0.018, 0.018, Vec3::Y);
-    b.mesh(Mat::Canvas).beam(tip, Vec3::new(tip.x - 0.6, WATER_Y + 0.05, tip.z - 0.1), 0.003, 0.003, Vec3::X);
+    kit::pole(b, p + Vec3::new(-0.3, 0.9, -0.1), tip, 0.018);
+    b.mesh(Mat::Rope).beam(tip, Vec3::new(tip.x - 0.6, WATER_Y + 0.05, tip.z - 0.1), 0.003, 0.003, Vec3::X);
     b.mesh(Mat::PetalRed).lathe(Vec3::new(tip.x - 0.6, WATER_Y - 0.02, tip.z - 0.1), &[(0.0, 0.0), (0.03, 0.04), (0.02, 0.09), (0.0, 0.1)], 6);
 }
 
 /// Вяленая рыба, подвешенная за хвост (`q` — точка подвеса).
 fn hanging_fish(b: &mut Builder, q: Vec3, len: f32, turn: f32) {
-    b.mesh(Mat::Canvas).beam(q, q - Vec3::Y * 0.08, 0.004, 0.004, Vec3::X);
+    b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.08, 0.004, 0.004, Vec3::X);
     let top = q - Vec3::Y * 0.08;
     let p = |r: f32, h: f32| (r * len, h * len);
     // Профиль снизу вверх: голова, тело, хвостовой стебель, хвост.
@@ -224,17 +267,26 @@ fn hanging_fish(b: &mut Builder, q: Vec3, len: f32, turn: f32) {
     }
 }
 
+/// Жердь с рыбой под потолком: концы лежат на стенах, рыбины на бечёвках.
+fn fish_line_in(b: &mut Builder, a: Vec3, c: Vec3, n: usize, rng: &mut Rng) {
+    kit::pole(b, a, c, 0.028);
+    for k in 0..n {
+        let q = kit::pole_at(a, c, (k as f32 + 0.5) / n as f32) - Vec3::Y * 0.02;
+        hanging_fish(b, q, rng.range(0.24, 0.34), rng.f());
+    }
+}
+
 /// Вешала для сетей: два столба с перекладиной; через неё перекинута дублёная (бурая) сеть,
 /// свисает на обе стороны складками, низ с грузилами не достаёт до земли.
 fn net_rack(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
     let h = 1.95;
     b.at((a.x + c.x) / 2.0, (a.z + c.z) / 2.0);
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for p in [a, c] {
-        m.beam(p - Vec3::Y * 0.3, p + Vec3::Y * (h + 0.12), 0.06, 0.06, Vec3::X);
+        m.beam_along(p - Vec3::Y * 0.3, p + Vec3::Y * (h + 0.12), 0.06, 0.06, Vec3::X);
     }
     let (ta, tc) = (a + Vec3::Y * h, c + Vec3::Y * h);
-    m.beam(ta - (tc - ta) * 0.04, tc + (tc - ta) * 0.04, 0.04, 0.04, Vec3::Y);
+    m.beam_along(ta - (tc - ta) * 0.04, tc + (tc - ta) * 0.04, 0.04, 0.04, Vec3::Y);
     for p in [a, c] {
         kit::hidden(b, p - Vec3::new(0.08, 0.3, 0.08), p + Vec3::new(0.08, h, 0.08));
     }
@@ -292,24 +344,24 @@ fn fish_frame(b: &mut Builder, c: Vec2, rng: &mut Rng) {
     let base = Vec3::new(c.x, y, c.y);
     b.at(c.x, c.y);
     let len = 3.2;
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for sx in [-len / 2.0, len / 2.0] {
         for sz in [-0.55f32, 0.55] {
-            m.beam(base + Vec3::new(sx, -0.2, sz), base + Vec3::new(sx, 1.85, 0.0), 0.04, 0.04, Vec3::X);
+            m.beam_along(base + Vec3::new(sx, -0.2, sz), base + Vec3::new(sx, 1.85, 0.0), 0.04, 0.04, Vec3::X);
         }
     }
     for (k, hz) in [(0, -0.28f32), (1, 0.28)] {
         let hy = 1.55 - k as f32 * 0.02;
         let a = base + Vec3::new(-len / 2.0 - 0.2, hy, hz);
         let cc = base + Vec3::new(len / 2.0 + 0.2, hy, hz);
-        b.mesh(Mat::Wood).beam(a, cc, 0.025, 0.025, Vec3::Y);
+        kit::pole(b, a, cc, 0.025);
         let n = 9;
         for i in 0..n {
             let q = a + (cc - a) * ((i as f32 + 0.6) / (n as f32 + 0.2));
             hanging_fish(b, q, rng.range(0.3, 0.42), rng.f());
         }
     }
-    b.mesh(Mat::Wood).beam(base + Vec3::new(-len / 2.0 - 0.2, 1.85, 0.0), base + Vec3::new(len / 2.0 + 0.2, 1.85, 0.0), 0.035, 0.035, Vec3::Y);
+    kit::pole(b, base + Vec3::new(-len / 2.0 - 0.2, 1.85, 0.0), base + Vec3::new(len / 2.0 + 0.2, 1.85, 0.0), 0.035);
     kit::hidden(b, base + Vec3::new(-len / 2.0 - 0.1, 0.0, -0.6), base + Vec3::new(len / 2.0 + 0.1, 1.9, 0.6));
 }
 
@@ -375,12 +427,12 @@ fn skiff(b: &mut Builder, keel: Vec3, yaw: f32, roll: f32) {
 fn oars_on_ground(b: &mut Builder, p: Vec3, dir: Vec3) {
     let side = Vec3::new(-dir.z, 0.0, dir.x);
     b.at(p.x, p.z);
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for k in [-0.25f32, 0.3] {
         let a = p + side * k + Vec3::Y * 0.05;
         let c = a + dir * 2.6 + side * k * 0.2;
-        m.beam(a, c, 0.025, 0.025, Vec3::Y);
-        m.beam(c - dir * 0.55, c + dir * 0.1, 0.07, 0.012, Vec3::Y);
+        m.beam_along(a, c, 0.025, 0.025, Vec3::Y);
+        m.beam_along(c - dir * 0.55, c + dir * 0.1, 0.07, 0.012, Vec3::Y);
     }
 }
 
