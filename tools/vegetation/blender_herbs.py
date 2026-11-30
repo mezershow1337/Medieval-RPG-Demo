@@ -278,7 +278,7 @@ def build_cells():
     def wormwood(fl):
         # Полынь горькая: дважды-перисторассечённый лист, доли узкие, тупые, серебристые.
         rnd = random.Random(2)
-        fl.line(axis_points(0.9, 14), 0.045, 0.022, 0.0, (100, 116, 94), (116, 128, 104))
+        fl.line(axis_points(0.9, 14), 0.045, 0.022, 0.0, (80, 96, 74), (94, 106, 84))
         for k in range(5):
             t = 0.22 + k * 0.16
             for sgn in (-1, 1):
@@ -286,7 +286,7 @@ def build_cells():
                 y0 = -0.47 + t * 0.9
                 l1 = 0.42 * (1.0 - 0.55 * t)
                 pts = [(math.sin(ang) * l1 * s, y0 + math.cos(ang) * l1 * s) for s in (q / 6 for q in range(7))]
-                fl.line(pts, 0.055, 0.042, 0.001, (104, 120, 96), (122, 136, 110))
+                fl.line(pts, 0.055, 0.042, 0.001, (84, 100, 76), (100, 114, 90))
                 # Вторичные доли.
                 for q in range(1, 4):
                     s = q / 4
@@ -295,9 +295,9 @@ def build_cells():
                         a2 = ang + sg2 * 0.8
                         l2 = l1 * 0.32
                         p2 = [(bx + math.sin(a2) * l2 * u, by + math.cos(a2) * l2 * u) for u in (0, 0.5, 1.0)]
-                        fl.line(p2, 0.046, 0.036, 0.0015, (106, 122, 96), (126, 140, 114))
+                        fl.line(p2, 0.046, 0.036, 0.0015, (86, 102, 78), (104, 118, 94))
                 tip = pts[-1]
-                fl.disc(tip, 0.026, 0.002, (124, 138, 112), 8)
+                fl.disc(tip, 0.026, 0.002, (104, 118, 94), 8)
 
     def yarrow(fl):
         # Тысячелистник: узкий лист, рассечённый на множество крошечных долек («перо»).
@@ -616,7 +616,7 @@ def build_cells():
 
     def sp_wormwood(fl):
         # Метёлка полыни: густые веточки с поникшими шаровидными серо-жёлтыми корзинками.
-        fl.line(axis_points(0.94, 10), 0.036, 0.02, 0.0, (114, 128, 102))
+        fl.line(axis_points(0.94, 10), 0.036, 0.02, 0.0, (94, 106, 84))
         rnd = random.Random(22)
         for k in range(12):
             t = 0.12 + k * 0.07
@@ -625,9 +625,9 @@ def build_cells():
                 L = 0.3 * (1.0 - 0.5 * t)
                 a = sgn * 0.7
                 pts = [(math.sin(a) * L * s, y0 + math.cos(a) * L * s) for s in (q / 5 for q in range(6))]
-                fl.line(pts, 0.02, 0.012, 0.001, (116, 130, 104))
+                fl.line(pts, 0.02, 0.012, 0.001, (96, 110, 86))
                 for (px, py) in pts[1:]:
-                    fl.disc((px, py - 0.015), 0.017, 0.002, (140, 144, 112) if rnd.random() < 0.6 else (122, 134, 106), 7)
+                    fl.disc((px, py - 0.015), 0.017, 0.002, (120, 122, 92) if rnd.random() < 0.6 else (100, 112, 86), 7)
 
     for name, f in [("sage", sage), ("wormwood", wormwood), ("yarrow", yarrow), ("plantain", plantain), ("mallow", mallow),
                     ("mint", mint), ("comfrey", comfrey), ("henbane", henbane), ("woad", woad), ("inula", inula),
@@ -1149,7 +1149,7 @@ def m_rosa(rnd):
     leaf, stem = rect_of("rose_leaf"), stem_rect("rose_leaf")
     for i in range(rnd.randint(15, 19)):
         h = rnd.uniform(0.8, 1.45)
-        pts, d = stem_path((rnd.uniform(-0.16, 0.16), rnd.uniform(-0.16, 0.16), 0), h, rnd.uniform(0.15, 0.35), 0.55, rnd, n=8)
+        pts, d = stem_path((rnd.uniform(-0.16, 0.16), rnd.uniform(-0.16, 0.16), 0), h, rnd.uniform(0.08, 0.22), 0.32, rnd, n=8)
         ph = rnd.random()
         p.tube(pts, 0.012, 0.004, stem, ph)
         for k in range(40):
