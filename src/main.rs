@@ -125,6 +125,7 @@ mod vegetation;
 mod sea_life;
 mod swim;
 mod water;
+mod wildlife;
 mod weight;
 mod work;
 mod work_client;
