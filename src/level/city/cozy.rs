@@ -257,7 +257,7 @@ pub fn cushions(b: &mut Builder, f: Rect, y: f32, rng: &mut Rng) {
 pub fn wall_hanging(b: &mut Builder, p: Vec3, out: Vec3, w: f32, h: f32, rng: &mut Rng) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
     let p = p - out * 0.035;
-    let ground = [Mat::Canvas, Mat::Canvas, Mat::PetalWhite, Mat::Rug][rng.int(4)];
+    let ground = [Mat::Canvas, Mat::Canvas, Mat::Rug, Mat::Rug][rng.int(4)];
     let ink = if ground == Mat::Rug { Mat::PetalYellow } else { [Mat::Rug, Mat::Cloth, Mat::PetalPurple][rng.int(3)] };
     let lo = p - side * (w / 2.0) - Vec3::Y * (h / 2.0);
     let hi = p + side * (w / 2.0) + Vec3::Y * (h / 2.0);
@@ -561,14 +561,15 @@ pub fn cradle(b: &mut Builder, f: Rect) {
 
 /// Таз с кувшином для умывания на треногой подставке.
 pub fn wash_stand(b: &mut Builder, p: Vec3, rich: bool) {
-    let m = b.mesh(Mat::Wood);
     for k in 0..3 {
         let a = k as f32 * std::f32::consts::TAU / 3.0;
-        m.beam(p + Vec3::new(a.cos() * 0.2, 0.0, a.sin() * 0.2), p + Vec3::new(a.cos() * 0.15, 0.75, a.sin() * 0.15), 0.015, 0.015, Vec3::Y);
+        kit::pole(b, p + Vec3::new(a.cos() * 0.2, 0.0, a.sin() * 0.2), p + Vec3::new(a.cos() * 0.15, 0.75, a.sin() * 0.15), 0.016);
     }
     let mat = if rich { Mat::Bronze } else { Mat::Ceramic };
-    b.mesh(mat).lathe(p + Vec3::Y * 0.72, &[(0.0, 0.0), (0.1, 0.0), (0.2, 0.08), (0.22, 0.09), (0.2, 0.09)], 14);
-    b.mesh(Mat::Water).disc(p + Vec3::Y * 0.78, 0.18, 10, true);
+    let base = p + Vec3::Y * 0.72;
+    b.mesh(mat).lathe(base, &[(0.0, 0.0), (0.1, 0.0), (0.2, 0.08), (0.22, 0.09), (0.2, 0.09)], 14);
+    // Чаша изнутри (а не диск морской воды: в комнате он был чёрной дырой).
+    b.mesh(mat).lathe_arc(base, &[(0.0, 0.012), (0.09, 0.014), (0.19, 0.084), (0.2, 0.09)], 0.0, std::f32::consts::TAU, 14, true);
     kit::hidden(b, p - Vec3::new(0.22, 0.0, 0.22), p + Vec3::new(0.22, 0.8, 0.22));
 }
 

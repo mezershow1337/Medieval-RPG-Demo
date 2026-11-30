@@ -428,7 +428,8 @@ pub fn hanging_bunches(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
     for k in 0..n {
         let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
         let mat = [Mat::HerbGreen, Mat::Plaster, Mat::HerbSilver, Mat::PetalYellow][k % 4];
-        b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
+        // Шнур начинается внутри жерди (kit::pole слегка кривая — от прямой a→c не доставал).
+        b.mesh(Mat::Rope).beam(q + Vec3::Y * 0.04, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
         b.mesh(mat).lathe(q - Vec3::Y * 0.55, &[(0.0, 0.0), (0.07, 0.08), (0.05, 0.25), (0.0, 0.3)], 6);
     }
 }
@@ -646,9 +647,10 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 if rng.chance(0.6) {
                     tripod_cauldron(b, f.center(0.0));
                 } else {
-                    // Горшки греются на краю очага.
-                    cozy::lidded_pot(b, f.center(0.2) + axis(s) * 0.35);
-                    kit::jug(b, f.center(0.2) - axis(s) * 0.38, 0.2, Mat::Ceramic);
+                    // Горшки греются на краю очага — в золе у камней (камни нового очага ниже
+                    // прежнего бортика в 0.2 м: на 0.2 горшки висели в воздухе).
+                    cozy::lidded_pot(b, f.center(0.02) + axis(s) * 0.35);
+                    kit::jug(b, f.center(0.02) - axis(s) * 0.38, 0.2, Mat::Ceramic);
                 }
                 b.lamp(f.center(0.6), Color::srgb(1.0, 0.5, 0.2), 3_000.0, 5.0);
                 let wood = f.center(0.0) + axis(s) * 1.05;
@@ -929,11 +931,11 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             };
             if let Some(t) = table {
                 kit::table(b, t, 0.72);
-                // Льняная скатерть и всё, что на столе.
-                let cloth = t.inset(0.1);
-                b.mesh(if rng.chance(0.6) { Mat::PetalWhite } else { Mat::Canvas }).cuboid(cloth.min3(0.72), cloth.max3(0.725));
+                // Льняная скатерть со свесом по краям и всё, что на столе. Раньше — белая плита
+                // внутри столешницы (чистый PetalWhite, без свеса), читалась листом бумаги.
+                kit::tablecloth(b, t, 0.72, if rng.chance(0.7) { Mat::Canvas } else { Mat::Cloth });
                 let w = cozy::table_wares(wealth, rng);
-                cozy::lay(b, t.inset(0.06), 0.725, &w, rng);
+                cozy::lay(b, t.inset(0.06), 0.738, &w, rng);
                 for (k, s) in [Side::N, Side::S, Side::W, Side::E].into_iter().enumerate() {
                     let p = t.center(0.0) + s.out() * (if s.along_x() { t.d() } else { t.w() } / 2.0 + 0.35);
                     let foot = Rect::new(p.x - 0.2, p.z - 0.2, p.x + 0.2, p.z + 0.2);

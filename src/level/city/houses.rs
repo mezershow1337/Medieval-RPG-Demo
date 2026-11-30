@@ -1528,7 +1528,8 @@ fn hanging_wares(b: &mut Builder, a: Vec3, c: Vec3, mats: &[Mat], rng: &mut Rng)
     for i in 0..n {
         let q = a + (c - a) * ((i as f32 + 0.5) / n as f32);
         let drop = rng.range(0.18, 0.34);
-        kit::pole(b, q, q - Vec3::Y * 0.12, 0.004);
+        // Шнур — от верха кривой жерди (kit::pole гнётся, прямая a→c до неё не доставала).
+        b.mesh(Mat::Rope).beam(q + Vec3::Y * 0.04, q - Vec3::Y * 0.12, 0.004, 0.004, Vec3::X);
         let m = mats[rng.int(mats.len())];
         b.mesh(m).lathe(q - Vec3::Y * (0.12 + drop), &[(0.0, 0.0), (0.035, 0.04), (0.045, drop * 0.5), (0.03, drop), (0.0, drop)], 7);
     }

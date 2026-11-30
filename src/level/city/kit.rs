@@ -809,6 +809,32 @@ pub fn grain_sack(b: &mut Builder, p: Vec3, h: f32, open: Option<Mat>, seed: u32
     }
 }
 
+/// Скатерть на столе `t` (верх столешницы — `top`): полотно чуть больше стола и свес по
+/// краям на 14 см, края свеса волнятся складками.
+pub fn tablecloth(b: &mut Builder, t: Rect, top: f32, mat: Mat) {
+    let r = t.inset(-0.03);
+    let y = top + 0.002;
+    let m = b.mesh(mat);
+    let c = [Vec3::new(r.x0, y, r.z0), Vec3::new(r.x1, y, r.z0), Vec3::new(r.x1, y, r.z1), Vec3::new(r.x0, y, r.z1)];
+    m.quad(c, Vec3::Y);
+    // Свес: полосы по краю, складками (низ гуляет на ±2 см и уходит то внутрь, то наружу).
+    for k in 0..4 {
+        let (a, e) = (c[k], c[(k + 1) % 4]);
+        let out = (a + e - (c[0] + c[2])).with_y(0.0).normalize_or_zero();
+        let n = ((a.distance(e) / 0.12).ceil() as usize).max(2);
+        for i in 0..n {
+            let f = |j: usize| {
+                let u = j as f32 / n as f32;
+                let fold = ((u * n as f32 * 0.5 + k as f32) * std::f32::consts::PI).sin();
+                (a.lerp(e, u), out * (0.012 * fold), 0.14 + 0.02 * fold)
+            };
+            let (p0, o0, d0) = f(i);
+            let (p1, o1, d1) = f(i + 1);
+            m.quad([p0, p1, p1 + o1 - Vec3::Y * d1, p0 + o0 - Vec3::Y * d0], out);
+        }
+    }
+}
+
 /// Тюк товара (шерсть, лён, войлок) в обёртке из мешковины, перетянутый верёвкой крест-накрест:
 /// скруглённые набитые бока, бугры, осевший верх. `lo`/`hi` — габарит; ось длины — та, что длиннее
 /// по X/Z. Голые белые кубы в таможне и на складах читались пустышками.
