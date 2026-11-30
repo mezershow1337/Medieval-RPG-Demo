@@ -30,7 +30,7 @@ pub const MAIN_STREET_HALF: f32 = city::MAIN_HALF;
 pub(crate) use city::outside::vineyard;
 pub(crate) use city::outside::{kleros_floor, kleros_yard};
 pub use spawns::{SpawnChoice, pick_spawn, spawn_spot, spawn_spots};
-pub use terrain::{PORT_SHIFT, SHORE_Y, WATER_Y, city_distance as city_wall_distance, fbm, ground_y, height_at, height_lod, inside_city, mesh_y};
+pub use terrain::{PORT_SHIFT, SHORE_Y, WATER_Y, city_distance as city_wall_distance, fbm, ground_y, height_at, height_lod, inside_city, mesh_y, plain_y};
 
 /// Расстояние от точки до ближайшей загородной дороги (для травы и т. п.).
 pub fn road_distance(x: f32, z: f32) -> f32 {
