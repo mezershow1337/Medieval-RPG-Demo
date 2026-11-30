@@ -47,6 +47,52 @@ pub fn outside(b: &mut Builder) {
     highlands::highlands(b, &roads);
     // Село — последним: его усадьба на продажу идёт в конце списка (сохранения не сдвигаются).
     village::village(b);
+    // Камни на дне — после всего: свой счётчик, остальная раскладка не сдвигается.
+    sea_rocks(b);
+}
+
+/// Валуны и плиты под водой у берега: там, где дно скальное (та же формула грунта, что
+/// в шейдере дна, `seabed::ground_mix`), — гряды глыб, на гальке — редкие одиночные камни.
+/// Крупные непроходимы и для пловца.
+fn sea_rocks(b: &mut Builder) {
+    let mut rng = Rng::new(7193);
+    let step = 4.5;
+    let mut z = -terrain::WORLD_HALF + 4.0;
+    while z < terrain::WORLD_HALF - 4.0 {
+        let mut x = -terrain::WORLD_HALF + 4.0;
+        while x < terrain::WORLD_HALF - 4.0 {
+            let p = Vec2::new(x + rng.range(-1.8, 1.8), z + rng.range(-1.8, 1.8));
+            x += step;
+            let (roll, size) = (rng.f(), rng.f());
+            let Some((g, depth)) = crate::seabed::ground_at(p.x, p.y) else { continue };
+            if !(0.7..11.0).contains(&depth) || terrain::port_ground(p.x, p.y) {
+                continue;
+            }
+            let s = if g.rock > 0.5 && roll < 0.16 {
+                0.6 + size * size * 2.0
+            } else if g.sand < 0.4 && roll < 0.012 {
+                0.35 + size * 0.6
+            } else {
+                continue;
+            };
+            b.at(p.x, p.y);
+            for k in 0..1 + rng.int(3) {
+                let off = if k == 0 { Vec2::ZERO } else { Vec2::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * s * 1.1 };
+                let h = s * if k == 0 { 1.0 } else { rng.range(0.3, 0.6) };
+                let q = p + off;
+                if !crate::water::is_water(q.x, q.y) {
+                    continue;
+                }
+                let c = Vec3::new(q.x, ground_y(q.x, q.y) - h * 0.15, q.y);
+                b.plant(PlantKind::Rock, c, h, rng.range(0.0, TAU), rng.int(64) as u32);
+                if h > 0.8 {
+                    let r = h * 0.4;
+                    b.invisible.push(Aabb::new(Vec3::new(c.x - r, c.y - 0.3, c.z - r), Vec3::new(c.x + r, c.y + h * 0.3, c.z + r)));
+                }
+            }
+        }
+        z += step;
+    }
 }
 
 // ---------------- дороги ----------------

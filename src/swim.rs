@@ -323,7 +323,8 @@ fn underwater_view(
     let mut wall = None;
     let t = time.elapsed_secs_wrapped();
     let (light, night) = mood.as_ref().map_or((1.0, 0.0), |m| (m.0.lux / 100_000.0, m.0.night));
-    let light = light.clamp(0.02, 1.0).sqrt() * (1.0 - 0.6 * night);
+    // Ночью под водой темно, но не чернота: толща чуть светится лунным светом.
+    let light = (light.clamp(0.02, 1.0).sqrt() * (1.0 - 0.6 * night)).max(0.1);
     for (e, gt, cam, mut fog) in &mut cams {
         let p = gt.translation();
         let under = crate::water::is_water(p.x, p.z) && p.y < crate::water::surface_y(p.x, p.z, t) - 0.03;
@@ -343,7 +344,9 @@ fn underwater_view(
         let c = Vec3::new(0.05, 0.22, 0.24) * light * dim;
         *fog = DistanceFog {
             color: Color::linear_rgb(c.x, c.y, c.z),
-            directional_light_color: Color::linear_rgba(0.2 * light, 0.35 * light, 0.3 * light, 0.4),
+            // Без рассеяния солнца в дымке: Bevy гасит его по карте теней в точке, и на изнанке
+            // волн выходил круг с резким краем (вокруг направления на солнце).
+            directional_light_color: Color::NONE,
             directional_light_exponent: 8.0,
             falloff: FogFalloff::from_visibility(26.0),
         };

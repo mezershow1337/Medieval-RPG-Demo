@@ -127,7 +127,7 @@ pub struct PendingPlants(pub Vec<Plant>);
 
 /// Читает картинку из assets/ сразу (без загрузчика), с мип-уровнями; у листвы — с сохранением
 /// доли непрозрачных пикселей на мипах, чтобы крона вдали не редела.
-fn load_image(images: &mut Assets<Image>, rel: &str, srgb: bool, foliage: bool) -> Handle<Image> {
+pub(crate) fn load_image(images: &mut Assets<Image>, rel: &str, srgb: bool, foliage: bool) -> Handle<Image> {
     let path = bevy::asset::io::file::FileAssetReader::get_base_path().join("assets").join(rel);
     let ext = if rel.ends_with(".png") { "png" } else { "jpg" };
     let img = std::fs::read(&path)
@@ -234,6 +234,8 @@ struct RockModel {
     lod0: Handle<Mesh>,
     lod1: Handle<Mesh>,
     mat: Handle<StandardMaterial>,
+    /// Под водой: тёмная, в бурой плёнке обрастаний и зеленоватая.
+    sea_mat: Handle<StandardMaterial>,
 }
 
 /// Листва и цвет коры по видам: (атлас, оттенок листвы, оттенок коры).
@@ -508,7 +510,11 @@ fn spawn_plants(
         // скана из таблицы, иначе камни выходят то с гальку, то со скалу.
         let size = meshes.get(&p0.mesh).and_then(mesh_bounds).map(|(a, b)| (b - a).max_element()).filter(|s| *s > 0.0).unwrap_or_else(|| rock_scan_size(id));
         debug!("скан камня {id}: {size:.2} м");
-        rocks.push(RockModel { size, lod0: p0.mesh.clone(), lod1: p1.mesh.clone(), mat: standard.add(sm) });
+        let mut sea = sm.clone();
+        sea.base_color = Color::linear_rgb(0.36, 0.38, 0.27);
+        sea.perceptual_roughness = 0.95;
+        sea.reflectance = 0.25;
+        rocks.push(RockModel { size, lod0: p0.mesh.clone(), lod1: p1.mesh.clone(), mat: standard.add(sm), sea_mat: standard.add(sea) });
     }
 
     let herbs = herb_models(&assets, &gltfs, &gltf_meshes, &mut foliage, wind);
@@ -532,6 +538,14 @@ fn spawn_plants(
             let s = plant.height / r.size;
             let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s, s * 0.8, s));
             let far = (120.0 + plant.height * 150.0).min(500.0);
+            let under = plant.pos.y + plant.height * 0.3 < crate::level::WATER_Y - 0.3;
+            let mat = if under { r.sea_mat.clone() } else { r.mat.clone() };
+            if under {
+                // Под водой ближний LOD нужен только вплотную; с обрыва камни видны сквозь мелководье.
+                commands.spawn((Mesh3d(r.lod0.clone()), MeshMaterial3d(mat.clone()), t, VisibilityRange { start_margin: 0.0..0.0, end_margin: 22.0..28.0, use_aabb: false }));
+                commands.spawn((Mesh3d(r.lod1.clone()), MeshMaterial3d(mat), t, VisibilityRange { start_margin: 22.0..28.0, end_margin: 150.0..170.0, use_aabb: false }));
+                continue;
+            }
             commands.spawn((Mesh3d(r.lod0.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 0.0..0.0, end_margin: 40.0..50.0, use_aabb: false }));
             commands.spawn((Mesh3d(r.lod1.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 40.0..50.0, end_margin: far..far + 20.0, use_aabb: false }));
             continue;
