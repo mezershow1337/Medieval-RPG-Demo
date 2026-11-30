@@ -616,7 +616,7 @@ def build_cells():
 
     def sp_wormwood(fl):
         # Метёлка полыни: густые веточки с поникшими шаровидными серо-жёлтыми корзинками.
-        fl.line(axis_points(0.94, 10), 0.028, 0.014, 0.0, (126, 136, 112))
+        fl.line(axis_points(0.94, 10), 0.036, 0.02, 0.0, (114, 128, 102))
         rnd = random.Random(22)
         for k in range(12):
             t = 0.12 + k * 0.07
@@ -625,9 +625,9 @@ def build_cells():
                 L = 0.3 * (1.0 - 0.5 * t)
                 a = sgn * 0.7
                 pts = [(math.sin(a) * L * s, y0 + math.cos(a) * L * s) for s in (q / 5 for q in range(6))]
-                fl.line(pts, 0.012, 0.007, 0.001, (130, 140, 116))
+                fl.line(pts, 0.02, 0.012, 0.001, (116, 130, 104))
                 for (px, py) in pts[1:]:
-                    fl.disc((px, py - 0.015), 0.017, 0.002, (150, 146, 98) if rnd.random() < 0.7 else (128, 138, 108), 7)
+                    fl.disc((px, py - 0.015), 0.017, 0.002, (140, 144, 112) if rnd.random() < 0.6 else (122, 134, 106), 7)
 
     for name, f in [("sage", sage), ("wormwood", wormwood), ("yarrow", yarrow), ("plantain", plantain), ("mallow", mallow),
                     ("mint", mint), ("comfrey", comfrey), ("henbane", henbane), ("woad", woad), ("inula", inula),
@@ -1084,7 +1084,7 @@ def m_artemisia(rnd):
         pts, d = stem_path((rnd.uniform(-0.09, 0.09), rnd.uniform(-0.09, 0.09), 0), h, rnd.uniform(0.08, 0.3), 0.1, rnd)
         ph = rnd.random()
         p.tube(pts, 0.006, 0.003, stem, ph)
-        alternate_leaves(p, pts, leaf, rnd, ph, 12, 0.12, 0.11, 0.04, 0.7, droop=0.45, up=0.3, shrink=0.55)
+        alternate_leaves(p, pts, leaf, rnd, ph, 15, 0.12, 0.11, 0.04, 0.93, droop=0.45, up=0.3, shrink=0.7)
         # Метёлка: веточки по верхней трети стебля, на каждой 2–3 пучка корзинок.
         for k in range(7):
             t = 0.64 + 0.36 * k / 6
@@ -1097,7 +1097,7 @@ def m_artemisia(rnd):
                 u = 0.35 + 0.32 * q
                 bc = c + (tip - c) * u
                 b2 = rnd.uniform(0, math.tau)
-                p.card(bc + Vector((0, 0, -0.012)), horiz(b2), Vector((rnd.uniform(-0.3, 0.3), rnd.uniform(-0.3, 0.3), 1.0)), 0.05, 0.065, pan, ph, 0.95)
+                p.card(bc + Vector((0, 0, -0.012)), horiz(b2), Vector((rnd.uniform(-0.3, 0.3), rnd.uniform(-0.3, 0.3), 1.0)), 0.065, 0.085, pan, ph, 0.95)
     return p, H
 
 

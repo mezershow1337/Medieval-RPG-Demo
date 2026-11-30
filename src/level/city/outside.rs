@@ -880,25 +880,69 @@ fn herbs(b: &mut Builder) {
             "quercus" => 4,
             "juniperus" => 7,
             "rosa" => 6,
-            // Низкий чабрец и подорожник растут ковром — их больше.
-            "thymus" | "plantago" | "mentha" => (h.radius * h.radius * 2.2) as usize + 10,
-            // Густые кусты (шалфей, полынь, зверобой) — по 3–6 тыс. треугольников, их не больше прежнего.
-            _ => (h.radius * h.radius * 1.1) as usize + 6,
+            // Низкие чабрец и подорожник растут ковром, их много: поодиночке в траве их не видно.
+            "thymus" | "plantago" => (h.radius * h.radius * 5.0) as usize + 20,
+            // Лёгкие стебли (тысячелистник, мак, вайда, девясил, мальва...) — по 0,3–2 тыс. треугольников.
+            "achillea" | "papaver" | "isatis" | "hyoscyamus" | "inula" | "symphytum" | "malva" => (h.radius * h.radius * 2.2) as usize + 10,
+            // Полынь — самый тяжёлый куст (~6 тыс. треугольников), а заросли у неё самые большие.
+            "artemisia" => (h.radius * h.radius * 0.7) as usize + 6,
+            // Густые кусты (шалфей, зверобой, мята, марена) — по 3–9 тыс. треугольников.
+            _ => (h.radius * h.radius * 1.2) as usize + 8,
         };
+        if matches!(h.herb, "quercus" | "juniperus") {
+            for _ in 0..n {
+                let a = rng.range(0.0, TAU);
+                let d = h.radius * rng.f().sqrt();
+                let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.02;
+                if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
+                    continue;
+                }
+                herb_plant(b, p, h.herb, 1.0, &mut rng);
+            }
+            continue;
+        }
+        // Травы растут куртинами: посередине куртины гуще и выше, к краю реже и ниже, между
+        // куртинами — редкие одиночки. Ровно рассыпанные кустики не читались как заросль.
+        let clump_r = match h.herb {
+            "thymus" | "plantago" => 0.9,
+            "rosa" => 1.4,
+            _ => 1.2,
+        };
+        let clumps: Vec<(Vec2, f32)> = (0..(n / 8).max(3))
+            .map(|_| {
+                let a = rng.range(0.0, TAU);
+                let d = (h.radius - clump_r * 0.5).max(0.5) * rng.f().powf(0.7);
+                (Vec2::new(a.cos() * d, a.sin() * d), clump_r * rng.range(0.7, 1.3))
+            })
+            .collect();
         for _ in 0..n {
-            let a = rng.range(0.0, TAU);
-            let d = h.radius * rng.f().sqrt();
-            let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.02;
+            let (off, k) = if rng.chance(0.1) {
+                // Одиночка где угодно в заросли.
+                let a = rng.range(0.0, TAU);
+                let d = h.radius * rng.f().sqrt();
+                (Vec2::new(a.cos() * d, a.sin() * d), rng.range(0.7, 0.9))
+            } else {
+                let (c, r) = clumps[rng.int(clumps.len())];
+                let a = rng.range(0.0, TAU);
+                // Линейное расстояние даёт плотность ~1/r: середина куртины густая.
+                let t = rng.f();
+                (c + Vec2::new(a.cos(), a.sin()) * r * t, 1.15 - 0.4 * t)
+            };
+            if off.length() > h.radius {
+                continue;
+            }
+            let p = g(h.pos.x + off.x, h.pos.z + off.y) - Vec3::Y * 0.02;
             // По наезженной дороге травы не растут (заросли местами задевают обочину).
             if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
                 continue;
             }
-            herb_plant(b, p, h.herb, &mut rng);
+            herb_plant(b, p, h.herb, k, &mut rng);
         }
     }
 }
 
-fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
+/// `k` — множитель роста (середина куртины выше края).
+fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, k: f32, rng: &mut Rng) {
     match herb {
         "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
         "quercus" => {
@@ -910,7 +954,7 @@ fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
         }
         _ => {
             let Some(i) = crate::level::herb_index(herb) else { return };
-            let s = rng.range(0.75, 1.2);
+            let s = rng.range(0.8, 1.15) * k;
             let yaw = rng.range(0.0, TAU);
             let v = rng.int(2) as u32;
             let h = crate::level::HERBS[i].1 * s * if herb == "rosa" { 0.9 } else { 1.0 };

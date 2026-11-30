@@ -857,10 +857,11 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
     let sage = Vec3::new(0.56, 0.65, 0.6);
     // Заросли трав рядом с участком (середина, радиус + 0.5 м).
     let chunk_mid = Vec2::new(x0 + GRASS_CHUNK * 0.5, z0 + GRASS_CHUNK * 0.5);
-    let herbs: Vec<(Vec2, f32)> = crate::level::herb_patches()
+    // Третье число — рост дернины: в коврах чабреца и подорожника она ниже самих трав.
+    let herbs: Vec<(Vec2, f32, f32)> = crate::level::herb_patches()
         .iter()
-        .map(|h| (Vec2::new(h.pos.x, h.pos.z), h.radius + 0.5))
-        .filter(|(c, r)| c.distance(chunk_mid) < r + GRASS_CHUNK)
+        .map(|h| (Vec2::new(h.pos.x, h.pos.z), h.radius + 0.5, if matches!(h.herb, "thymus" | "plantago") { 0.55 } else { 1.0 }))
+        .filter(|(c, r, _)| c.distance(chunk_mid) < r + GRASS_CHUNK)
         .collect();
     for iz in 0..n {
         for ix in 0..n {
@@ -897,14 +898,14 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
             // и шалфей с мальвой терялись в степи. Под ними — низкая дернина, местами голо.
             // К краю зарослей злаки возвращаются постепенно: с резкой границей заросль
             // выглядела выкошенным кругом посреди степи.
-            let herb_d = herbs.iter().map(|(c, r)| c.distance(Vec2::new(x, z)) / r).fold(f32::MAX, f32::min);
+            let (herb_d, turf) = herbs.iter().map(|(c, r, k)| (c.distance(Vec2::new(x, z)) / r, *k)).fold((f32::MAX, 1.0), |a, b| if b.0 < a.0 { b } else { a });
             let in_herbs = herb_d < 1.0;
             let edge = ((herb_d - 0.6) / 0.4).clamp(0.0, 1.0);
             if in_herbs && hash2(gx, gz, 13) < 0.15 * (1.0 - edge) {
                 continue;
             }
             let (cell, w, h, quads) = if in_herbs && hash2(gx, gz, 14) >= edge * edge {
-                (3, 0.6 + hash2(gx, gz, 6) * 0.4, (0.14 + hash2(gx, gz, 7) * 0.12) * (1.0 + 0.5 * edge), if dense { 3 } else { 2 })
+                (3, 0.6 + hash2(gx, gz, 6) * 0.4, (0.14 + hash2(gx, gz, 7) * 0.12) * (turf + (1.5 - turf) * edge), if dense { 3 } else { 2 })
             } else if road_e < 1.3 {
                 let t = ((road_e - 0.15) / 1.15).clamp(0.0, 1.0);
                 (3, 0.55 + hash2(gx, gz, 6) * 0.35, (0.1 + hash2(gx, gz, 7) * 0.08) * (1.0 + 0.8 * t), 2)
