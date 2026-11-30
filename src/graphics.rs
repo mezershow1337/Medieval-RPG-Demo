@@ -538,6 +538,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Trim => (Color::srgb(0.62, 0.58, 0.52), Color::srgb(0.30, 0.28, 0.25), P_ASHLAR, 1.6, 0.15, 0.5, 0.8, 0.0, 0.3, 0.4, 0.0),
         Mat::Roof => (Color::srgb(0.20, 0.22, 0.27), Color::srgb(0.08, 0.09, 0.11), P_SLATE, 1.0, 0.3, 1.0, 0.6, 0.0, 0.25, 0.0, 0.0),
         Mat::Iron => (Color::srgb(0.22, 0.21, 0.20), Color::srgb(0.35, 0.20, 0.12), P_METAL, 1.0, 0.3, 0.3, 0.45, 0.9, 0.0, 0.0, 0.0),
+        Mat::Lead => (Color::srgb(0.36, 0.35, 0.34), Color::srgb(0.3, 0.29, 0.28), P_METAL, 1.0, 0.25, 0.3, 0.75, 0.1, 0.0, 0.0, 0.0),
         Mat::Coals => (Color::srgb(0.08, 0.05, 0.04), Color::srgb(1.0, 0.35, 0.08), P_COALS, 1.0, 0.5, 0.5, 0.9, 0.0, 0.0, 0.0, 6.0),
         Mat::Water => (Color::srgb(0.06, 0.13, 0.16), Color::srgb(0.10, 0.2, 0.22), P_WATER, 1.0, 0.0, 0.3, 0.05, 0.0, 0.0, 0.0, 0.0),
         Mat::Leaves => (Color::srgb(0.07, 0.15, 0.07), Color::srgb(0.16, 0.24, 0.09), P_LEAVES, 1.0, 0.4, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0),
@@ -728,6 +729,7 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::Thatch => (L_THATCH, L_THATCH, 0.6, 1.0),
         // Кованое железо: тёмное, но ржавчина и окалина со скана видны.
         Mat::Iron => (L_IRON, L_IRON, 0.6, 0.8),
+        Mat::Lead => (L_IRON, L_IRON, 0.9, 0.6),
         Mat::Bronze => (L_BRONZE, L_BRONZE, 0.5, 0.6),
         Mat::Gold => (L_GOLD, L_GOLD, 0.4, 0.5),
         Mat::Cloth => (L_WOOL, L_WOOL, 1.0, 0.7),

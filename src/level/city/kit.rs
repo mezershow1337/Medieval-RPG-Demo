@@ -605,12 +605,36 @@ pub fn amphora_lying(b: &mut Builder, p: Vec3, along_x: bool, scale: f32) {
 
 /// Пифос — большой зерновой или винный сосуд. `buried` — врыт в землю на столько метров.
 pub fn pithos(b: &mut Builder, p: Vec3, h: f32, buried: f32) {
+    // Модель из Blender: лепка жгутами (стенка и ось чуть кривые), венчик-валик, налепные пояса
+    // с защипами, просмолённое нутро. У трети — трещина, стянутая свинцовыми скобами; у части
+    // стоящих — известняковая крышка. Вариант и поворот — от места (ГСЧ уровня не трогаем).
+    // Раньше это был гладкий токарный профиль — «оранжевое яйцо».
     let r = h * 0.38;
-    let prof = [(0.0, 0.0), (r * 0.45, 0.0), (r * 0.85, h * 0.18), (r, h * 0.48), (r * 0.88, h * 0.78), (r * 0.5, h * 0.95), (r * 0.52, h), (r * 0.42, h), (r * 0.4, h * 0.96)];
     let base = p - Vec3::Y * buried;
-    b.mesh(Mat::Ceramic).lathe(base, &prof, 20);
-    // Тёмное нутро.
-    b.mesh(Mat::Coals).disc(base + Vec3::Y * (h * 0.955), r * 0.4, 10, true);
+    let hash = |k: f32| ((p.x * 12.9898 + p.z * 78.233 + k).sin() * 43758.547).fract().abs();
+    let v = if hash(1.0) < 0.5 { 0 } else { 1 };
+    let turn = hash(2.0) * TAU;
+    let s = Vec3::splat(h);
+    let find = |name: &str| pithos_meshes().iter().find(|c| c.name == name);
+    if let Some(c) = find(&format!("pithos_{v}")) {
+        put_mesh(b, Mat::Ceramic, c, base, s, turn);
+    }
+    if let Some(c) = find(&format!("pithos_{v}.in")) {
+        put_mesh(b, Mat::Soot, c, base, s, turn);
+    }
+    if hash(3.0) < 0.34 && h - buried > 0.6 {
+        if let Some(c) = find(&format!("pithos_{v}.crack")) {
+            put_mesh(b, Mat::Soot, c, base, s, turn);
+        }
+        if let Some(c) = find(&format!("pithos_{v}.clamp")) {
+            put_mesh(b, Mat::Lead, c, base, s, turn);
+        }
+    }
+    if hash(4.0) < 0.5 {
+        if let Some(c) = find("pithos_lid") {
+            put_mesh(b, Mat::Limestone, c, base + Vec3::Y * (h * 1.002), s, hash(5.0) * TAU);
+        }
+    }
     let hh = h - buried;
     if hh > 0.3 {
         hidden(b, Vec3::new(p.x - r * 0.8, p.y, p.z - r * 0.8), Vec3::new(p.x + r * 0.8, p.y + hh, p.z + r * 0.8));
@@ -2045,8 +2069,17 @@ struct CropMesh {
 
 fn crop_meshes() -> &'static [CropMesh] {
     static MESHES: std::sync::OnceLock<Vec<CropMesh>> = std::sync::OnceLock::new();
-    MESHES.get_or_init(|| {
-        let data: &[u8] = include_bytes!("../../../assets/models/crops/crops.bin");
+    MESHES.get_or_init(|| parse_crop_bin(include_bytes!("../../../assets/models/crops/crops.bin")))
+}
+
+/// Пифосы из Blender (tools/models/blender_pithos.py): тот же формат, что у растений.
+fn pithos_meshes() -> &'static [CropMesh] {
+    static MESHES: std::sync::OnceLock<Vec<CropMesh>> = std::sync::OnceLock::new();
+    MESHES.get_or_init(|| parse_crop_bin(include_bytes!("../../../assets/models/pithos/pithos.bin")))
+}
+
+fn parse_crop_bin(data: &[u8]) -> Vec<CropMesh> {
+    {
         let mut at = 4usize;
         let u32_at = |at: &mut usize| {
             let v = u32::from_le_bytes(data[*at..*at + 4].try_into().unwrap());
@@ -2081,14 +2114,11 @@ fn crop_meshes() -> &'static [CropMesh] {
             out.push(CropMesh { name, pos, nrm, uv, idx });
         }
         out
-    })
+    }
 }
 
-/// Ставит растение `name_v` (вариант по `turn`) в точку `p`: масштаб по осям, поворот `turn`.
-fn place_crop(b: &mut Builder, mat: Mat, name: &str, p: Vec3, scale: Vec3, turn: f32) {
-    let v = if ((turn * 7.31).sin() * 43758.547).fract().abs() < 0.5 { 0 } else { 1 };
-    let full = format!("{name}_{v}");
-    let Some(c) = crop_meshes().iter().find(|c| c.name == full) else { return };
+/// Кладёт меш `c` в точку `p` с масштабом и поворотом вокруг Y.
+fn put_mesh(b: &mut Builder, mat: Mat, c: &CropMesh, p: Vec3, scale: Vec3, turn: f32) {
     let rot = Quat::from_rotation_y(turn);
     let inv = Vec3::ONE / scale.max(Vec3::splat(1e-3));
     let m = b.mesh(mat);
@@ -2103,6 +2133,14 @@ fn place_crop(b: &mut Builder, mat: Mat, name: &str, p: Vec3, scale: Vec3, turn:
     for t in c.idx.chunks_exact(3) {
         m.index_tri(o + t[0], o + t[1], o + t[2]);
     }
+}
+
+/// Ставит растение `name_v` (вариант по `turn`) в точку `p`: масштаб по осям, поворот `turn`.
+fn place_crop(b: &mut Builder, mat: Mat, name: &str, p: Vec3, scale: Vec3, turn: f32) {
+    let v = if ((turn * 7.31).sin() * 43758.547).fract().abs() < 0.5 { 0 } else { 1 };
+    let full = format!("{name}_{v}");
+    let Some(c) = crop_meshes().iter().find(|c| c.name == full) else { return };
+    put_mesh(b, mat, c, p, scale, turn);
 }
 
 /// Капуста (у ромеев VI века — листовая «крамбе», кочанной ещё не знали): кочерыжка, розетка

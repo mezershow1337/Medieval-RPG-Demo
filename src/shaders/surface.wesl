@@ -1283,9 +1283,11 @@ fn fragment(
                 ph.n = normalize(ph.n + normalize(gv) * ring * 0.09 * rfade);
             }
             color *= 1.0 + ring * 0.03 * rfade;
-            let cell = voronoi(vec2<f32>(wp.x + wp.y * 0.3, wp.z - wp.y * 0.2) * 2.2);
-            color *= mix(vec3<f32>(1.12, 1.06, 0.95), vec3<f32>(0.88, 0.78, 0.74), cell.z);
-            let cloud = smoothstep(0.5, 0.78, fbm(vec2<f32>(wp.x + wp.y * 0.7, wp.z - wp.y * 0.6) * 3.0 + vec2<f32>(cell.z * 7.0, 1.7)));
+            // Тон глины плавно меняется по сосуду: ячейки Вороного давали угловатые грани-пятна,
+            // и пифос казался гранёным.
+            let tone = smoothstep(0.3, 0.7, fbm(vec2<f32>(wp.x + wp.y * 0.3, wp.z - wp.y * 0.2) * 0.9 + vec2<f32>(3.1, 0.4)));
+            color *= mix(vec3<f32>(1.12, 1.06, 0.95), vec3<f32>(0.88, 0.78, 0.74), tone);
+            let cloud = smoothstep(0.5, 0.78, fbm(vec2<f32>(wp.x + wp.y * 0.7, wp.z - wp.y * 0.6) * 3.0 + vec2<f32>(tone * 7.0, 1.7)));
             color = mix(color, color * vec3<f32>(0.6, 0.57, 0.56), cloud * 0.55);
             let sp = voronoi(vec2<f32>(wp.x + wp.y * 0.8, wp.z + wp.y * 0.5) * 70.0);
             let near = 1.0 - smoothstep(2.0, 6.0, length(to_cam));

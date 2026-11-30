@@ -37,7 +37,7 @@ impl Surface {
     pub fn of(mat: Mat) -> Option<Surface> {
         use Mat::*;
         Some(match mat {
-            Cobble | Stone | DarkStone | Floor | Trim | Paving | Limestone | Rubble | Plaster | Brick | OpusMixtum | Marble | Mosaic | Signinum | Gold | Iron | Bronze | Coals | Ochre | Glass | Bedrock | Limonite | Shingle | Limewash | PlasterOchre | PlasterRose => Surface::Stone,
+            Cobble | Stone | DarkStone | Floor | Trim | Paving | Limestone | Rubble | Plaster | Brick | OpusMixtum | Marble | Mosaic | Signinum | Gold | Iron | Lead | Bronze | Coals | Ochre | Glass | Bedrock | Limonite | Shingle | Limewash | PlasterOchre | PlasterRose => Surface::Stone,
             Wood | Timber | Bread | Wicker | Icon => Surface::Wood,
             Earth | Soot | Tilled => Surface::Dirt,
             Grass | Terrain | Leaves | Conifer | HerbGreen | HerbSilver | PetalYellow | PetalPurple | PetalWhite | PetalRed | PetalPink | Thatch => Surface::Grass,
