@@ -272,7 +272,7 @@ fn square_and_well(b: &mut Builder, rng: &mut Rng) {
         m.beam(w + Vec3::new(1.2, 1.2, 0.0), w + Vec3::new(1.2, 1.2, 0.35), 0.03, 0.03, Vec3::Y);
         m.beam(w + Vec3::new(1.2, 1.2, 0.35), w + Vec3::new(1.4, 1.2, 0.35), 0.03, 0.03, Vec3::Y);
     }
-    b.mesh(Mat::Canvas).beam(w + Vec3::new(0.0, 1.15, 0.0), w + Vec3::new(0.0, 0.55, 0.0), 0.015, 0.015, Vec3::X);
+    b.mesh(Mat::Rope).beam(w + Vec3::new(0.0, 1.15, 0.0), w + Vec3::new(0.0, 0.55, 0.0), 0.015, 0.015, Vec3::X);
     kit::bucket(b, w + Vec3::new(0.0, 0.92, 0.0));
     for dx in [-1.1f32, 1.1] {
         kit::hidden(b, w + Vec3::new(dx - 0.1, 0.0, -0.1), w + Vec3::new(dx + 0.1, 2.1, 0.1));

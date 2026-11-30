@@ -370,7 +370,7 @@ pub fn pegs(b: &mut Builder, p: Vec3, out: Vec3, mat: Mat) {
             let a = std::f32::consts::TAU * i as f32 / 12.0;
             c + side * (a.cos() * 0.11) + Vec3::Y * (a.sin() * 0.13) + out * (0.015 * (k as f32 - 2.0))
         }).collect();
-        b.mesh(Mat::Canvas).beam_path(&pts, 0.008, 0.008, out);
+        b.mesh(Mat::Rope).beam_path(&pts, 0.008, 0.008, out);
     }
     let bag = p + side * 0.3 + out * 0.1;
     b.mesh(Mat::Leather).beam(bag, bag - Vec3::Y * 0.22 + out * 0.03, 0.006, 0.012, out);
@@ -428,7 +428,7 @@ pub fn hanging_bunches(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
     for k in 0..n {
         let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
         let mat = [Mat::HerbGreen, Mat::Plaster, Mat::HerbSilver, Mat::PetalYellow][k % 4];
-        b.mesh(Mat::Canvas).beam(q, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
+        b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
         b.mesh(mat).lathe(q - Vec3::Y * 0.55, &[(0.0, 0.0), (0.07, 0.08), (0.05, 0.25), (0.0, 0.3)], 6);
     }
 }
@@ -446,7 +446,11 @@ pub fn sacks(b: &mut Builder, f: Rect, rng: &mut Rng) {
         let t = (k as f32 + 0.5) / n as f32;
         let p = if along_x { Vec3::new(f.x0 + f.w() * t, 0.0, f.cz()) } else { Vec3::new(f.cx(), 0.0, f.z0 + f.d() * t) };
         let h = rng.range(0.55, 0.8);
-        b.mesh(Mat::Canvas).lathe(p, &[(0.0, 0.0), (0.2, 0.0), (0.26, h * 0.4), (0.22, h * 0.85), (0.1, h), (0.0, h)], 8);
+        // Мешки из мешковины: завязанные, изредка — развязанный, с зерном или бобами сверху.
+        // Свой хэш, а не `rng`: лишние выборки сдвинули бы остальную обстановку дома.
+        let seed = (k as u32).wrapping_mul(31).wrapping_add((p.x * 5.0 + p.z * 3.0) as i32 as u32);
+        let open = match seed.wrapping_mul(2654435761) >> 28 { 0..=1 => Some(Mat::Thatch), 2 => Some(Mat::Earth), _ => None };
+        kit::grain_sack(b, p, h, open, seed);
     }
     b.invisible.push(Aabb::new(f.min3(0.0), f.max3(0.7)));
 }
@@ -543,7 +547,7 @@ pub fn washing_line(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
     for q in [a, c] {
         m.beam(q, q + Vec3::Y * 2.2, 0.04, 0.04, Vec3::X);
     }
-    b.mesh(Mat::Canvas).beam(a + Vec3::Y * 2.1, c + Vec3::Y * 2.1, 0.006, 0.006, Vec3::Y);
+    b.mesh(Mat::Rope).beam(a + Vec3::Y * 2.1, c + Vec3::Y * 2.1, 0.006, 0.006, Vec3::Y);
     let len = a.distance(c);
     let dir = (c - a) / len;
     let mut s = 0.4;

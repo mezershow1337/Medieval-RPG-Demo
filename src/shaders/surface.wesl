@@ -753,7 +753,7 @@ fn fragment(
     }
 }
 
-    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 {
+    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 33 {
         // Узоры, завязанные на UV или особые.
         var uv = vec2<f32>(0.0);
         @if(VERTEX_UVS_A) {
@@ -765,6 +765,18 @@ fn fragment(
         let duv_x = dpdx(uv);
         let duv_y = dpdy(uv);
         switch kind {
+            case 33: {
+                // Икона: живопись целиком по UV (0..1 по доске), фото без перекраски. Нормали —
+                // мазки воска и трещинки левкаса, золото нимба глаже.
+                let lay = i32(surface.photo.x + 0.5);
+                let c = textureSample(photo_albedo, photo_sampler, uv, lay);
+                let nr = textureSample(photo_nrm, photo_sampler, uv, lay);
+                color = c.rgb;
+                rough = clamp(nr.b, 0.3, 0.9);
+                let fr = uv_frame(n, dp_x, dp_y, duv_x, duv_y);
+                let tn = vec2<f32>(nr.r, nr.g) * 2.0 - 1.0;
+                N = normalize(n + (fr.t * tn.x + fr.b * tn.y) * 0.5);
+            }
             case 5: {
                 // Знамя: ткань, золотая кайма, геральдический крест.
                 let weave = sin(uv.x * 900.0) * sin(uv.y * 900.0) * 0.05;
@@ -1181,6 +1193,55 @@ fn fragment(
                     ph.rough = mix(ph.rough, 0.95, joint);
                 }
             }
+        }
+        if kind == 31 {
+            // Полотно навеса: сшито из полос с узкого стана (~0,55 м), у каждой полосы свой тон,
+            // по шву — рубец потемнее; сверху выгорело, пятна и потёки от дождей, снизу по
+            // краю — копоть и пыль. Ровная светлая простыня читалась пластиком.
+            let along = select(wp.x, wp.z, abs(n.x) > 0.7);
+            let bolt = along / 0.55 + (fbm(vec2<f32>(along * 0.3, wp.y)) - 0.5) * 0.08;
+            let bid = hash21(vec2<f32>(floor(bolt), 7.3));
+            let fb = fract(bolt);
+            let seam = (1.0 - smoothstep(0.0, 0.018, min(fb, 1.0 - fb))) * (1.0 - smoothstep(0.3, 0.8, fwidth(bolt) * 20.0));
+            color *= mix(vec3<f32>(0.95, 0.95, 0.96), vec3<f32>(1.04, 1.02, 0.97), bid) * (1.0 - 0.3 * seam);
+            let stain = smoothstep(0.5, 0.78, fbm(wp.xz * 1.6 + vec2<f32>(wp.y * 0.7, 3.1)));
+            let tide = smoothstep(0.02, 0.0, abs(fbm(wp.xz * 1.6 + vec2<f32>(wp.y * 0.7, 3.1)) - 0.52));
+            color = mix(color, color * vec3<f32>(0.72, 0.66, 0.56), stain * 0.6);
+            color *= 1.0 - tide * 0.18;
+            color = mix(color, color * vec3<f32>(1.08, 1.06, 1.02), clamp(n.y, 0.0, 1.0) * fbm(wp.xz * 0.8) * 0.5);
+            let grime_c = smoothstep(0.55, 0.85, fbm(vec2<f32>(along * 2.0, wp.y * 6.0)));
+            color *= 1.0 - grime_c * 0.25 * (1.0 - clamp(n.y, 0.0, 1.0));
+            // Изнанка навеса освещена только небом (голубой окружающий свет) — а настоящий лён
+            // снизу светится тёплым, просвечивая на солнце. Тёплая поправка на нижних гранях.
+            color *= mix(vec3<f32>(1.0), vec3<f32>(1.25, 1.08, 0.82), smoothstep(0.2, 0.8, -n.y));
+        }
+        if kind == 32 {
+            // Гончарная посуда (амфоры, пифосы, кувшины): гладкая оранжевая «пластмасса» была
+            // пустышкой. У настоящей — следы гончарного круга (частые кольца вдоль профиля, по v
+            // развёртки тела вращения), облака обжига — серые и бурые пятна, у каждого сосуда
+            // свой тон глины (светлая палевая или красная), вкрапления шамота и извести.
+            var cuv = vec2<f32>(0.0);
+            @if(VERTEX_UVS_A) {
+                cuv = in.uv;
+            }
+            let rv = cuv.y / 0.012 + (fbm(vec2<f32>(cuv.x * 2.0, cuv.y * 14.0)) - 0.5) * 0.9;
+            let rfade = 1.0 - smoothstep(0.25, 0.7, fwidth(rv));
+            let ring = sin(rv * 6.2832) * 0.6 + sin(rv * 2.1 + 1.3) * 0.4;
+            let gv = dpdx(wp) * dpdx(cuv.y) + dpdy(wp) * dpdy(cuv.y);
+            if dot(gv, gv) > 1e-14 {
+                ph.n = normalize(ph.n + normalize(gv) * ring * 0.09 * rfade);
+            }
+            color *= 1.0 + ring * 0.03 * rfade;
+            let cell = voronoi(vec2<f32>(wp.x + wp.y * 0.3, wp.z - wp.y * 0.2) * 2.2);
+            color *= mix(vec3<f32>(1.12, 1.06, 0.95), vec3<f32>(0.88, 0.78, 0.74), cell.z);
+            let cloud = smoothstep(0.5, 0.78, fbm(vec2<f32>(wp.x + wp.y * 0.7, wp.z - wp.y * 0.6) * 3.0 + vec2<f32>(cell.z * 7.0, 1.7)));
+            color = mix(color, color * vec3<f32>(0.6, 0.57, 0.56), cloud * 0.55);
+            let sp = voronoi(vec2<f32>(wp.x + wp.y * 0.8, wp.z + wp.y * 0.5) * 70.0);
+            let near = 1.0 - smoothstep(2.0, 6.0, length(to_cam));
+            let dot_k = (1.0 - smoothstep(0.03, 0.09, sp.x)) * near;
+            color = mix(color, vec3<f32>(0.62, 0.56, 0.46), dot_k * step(0.88, sp.z) * 0.7);
+            color = mix(color, color * 0.45, dot_k * step(sp.z, 0.08) * 0.6);
+            ph.rough = max(ph.rough, 0.82);
         }
         // Крупные пятна выцветания и потемнения — ломают повтор тайла.
         let macro_v = fbm(wp.xz * 0.07 + wp.y * 0.05) - 0.5;

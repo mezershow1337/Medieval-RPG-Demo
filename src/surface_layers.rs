@@ -18,8 +18,8 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "plaster", source: "worn_mossy_plasterwall", meters: 1.80, mean: [0.2385, 0.2176, 0.1798] },
     // 3 — черепица VI века: тегулы и калиптеры (своя, Blender: tools/textures/blender_byz_roof.py, глина — из фотоскана)
     Layer { name: "roof", source: "MrpgByzRoof", meters: 1.50, mean: [0.1762, 0.0766, 0.0430] },
-    // 4 — грубые старые доски
-    Layer { name: "wood", source: "Planks039", meters: 2.40, mean: [0.4729, 0.3091, 0.1390] },
+    // 4 — строганые доски с ясными волокнами: мебель, двери, ящики (фотоскан Poly Haven; прежний Planks039 в пятнах читался мрамором)
+    Layer { name: "wood", source: "weathered_brown_planks", meters: 2.60, mean: [0.1176, 0.0726, 0.0436] },
     // 5 — обветренное окорённое бревно: стойки, жерди, срубы (фотоскан Poly Haven, повёрнут волокнами вдоль u)
     Layer { name: "beam", source: "wood_trunk_wall", meters: 2.00, mean: [0.0729, 0.0467, 0.0342] },
     // 6 — утоптанная сухая земля
@@ -88,6 +88,10 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "wood_b", source: "weathered_planks", meters: 4.00, mean: [0.4729, 0.3092, 0.1390] },
     // 38 — доски, вариант 3: старые, с сучками (фотоскан Poly Haven)
     Layer { name: "wood_c", source: "old_planks_02", meters: 4.00, mean: [0.4729, 0.3091, 0.1390] },
+    // 39 — мешковина из пеньки грубого тканья: мешки с зерном, тюки (фотоскан Poly Haven)
+    Layer { name: "hessian", source: "hessian_230", meters: 0.50, mean: [0.2640, 0.1872, 0.1009] },
+    // 40 — икона VI века: Христос Пантократор, Синай (общественное достояние)
+    Layer { name: "icon", source: "sinai_icon", meters: 1.00, mean: [0.2586, 0.1665, 0.1153] },
 ];
 
 pub const L_ASHLAR: u32 = 0;
@@ -129,3 +133,5 @@ pub const L_LIMEWASH_B: u32 = 35;
 pub const L_LIMEWASH_C: u32 = 36;
 pub const L_WOOD_B: u32 = 37;
 pub const L_WOOD_C: u32 = 38;
+pub const L_HESSIAN: u32 = 39;
+pub const L_ICON: u32 = 40;

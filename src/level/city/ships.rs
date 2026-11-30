@@ -309,7 +309,7 @@ pub fn ship(b: &mut Builder, s: &Ship, at: Vec3, yaw: f32) -> Moored {
         yard.beam(tack, ymid, 0.06, 0.06, side);
         yard.beam(ymid, peak, 0.07, 0.07, side);
         // Фал от топа к рее.
-        b.mesh(Mat::Leather).beam(top, yc + side * 0.12, 0.018, 0.018, fwd);
+        b.mesh(Mat::Rope).beam(top, yc + side * 0.12, 0.018, 0.018, fwd);
         match s.sail {
             Sail::Furled => {
                 let d = (peak - tack).normalize();
@@ -336,18 +336,18 @@ pub fn ship(b: &mut Builder, s: &Ship, at: Vec3, yaw: f32) -> Moored {
                 sail_cloth(b.mesh(Mat::Canvas), tack - Vec3::Y * 0.1, peak - Vec3::Y * 0.1, clew, billow);
                 // Шкот к борту.
                 let cleat = f.pt(t_clew, 1.0, 1.0);
-                b.mesh(Mat::Leather).beam(clew, cleat, 0.015, 0.015, fwd);
+                b.mesh(Mat::Rope).beam(clew, cleat, 0.015, 0.015, fwd);
             }
         }
         // Ванты к бортам, штаг к носу.
         let sh_t = (m.t - 0.04).max(0.05);
         for sd in [-1.0f32, 1.0] {
             for dt in [0.0f32, 0.05] {
-                b.mesh(Mat::Leather).beam(top - Vec3::Y * 0.2, f.pt(sh_t - dt, 1.0, sd) + side * sd * 0.08, 0.014, 0.014, fwd);
+                b.mesh(Mat::Rope).beam(top - Vec3::Y * 0.2, f.pt(sh_t - dt, 1.0, sd) + side * sd * 0.08, 0.014, 0.014, fwd);
             }
         }
         if k == 0 {
-            b.mesh(Mat::Leather).beam(top - Vec3::Y * 0.2, bow_top + Vec3::Y * 0.6, 0.014, 0.014, side);
+            b.mesh(Mat::Rope).beam(top - Vec3::Y * 0.2, bow_top + Vec3::Y * 0.6, 0.014, 0.014, side);
         }
         // Вымпел на топе.
         let p0 = top + Vec3::Y * 0.6;
@@ -441,7 +441,7 @@ pub fn ship(b: &mut Builder, s: &Ship, at: Vec3, yaw: f32) -> Moored {
         if s.anchored {
             // Канат уходит в воду наискосок вперёд.
             let into = Vec3::new(cat.x, at.y - 0.1, cat.z) + fwd * 4.5 + side * 1.5;
-            b.mesh(Mat::Leather).beam(cat, into, 0.03, 0.03, side);
+            b.mesh(Mat::Rope).beam(cat, into, 0.03, 0.03, side);
         } else {
             let shank_top = cat - Vec3::Y * 0.2;
             let crown = shank_top - Vec3::Y * 1.7;
@@ -451,19 +451,36 @@ pub fn ship(b: &mut Builder, s: &Ship, at: Vec3, yaw: f32) -> Moored {
                 iron.beam(crown, crown + fwd * (0.55 * a) + Vec3::Y * 0.5, 0.045, 0.045, side);
             }
             b.mesh(Mat::Timber).beam(shank_top - Vec3::Y * 0.2 - side * 0.6, shank_top - Vec3::Y * 0.2 + side * 0.6, 0.05, 0.05, fwd);
-            b.mesh(Mat::Leather).beam(cat, shank_top, 0.02, 0.02, fwd);
+            b.mesh(Mat::Rope).beam(cat, shank_top, 0.02, 0.02, fwd);
         }
     }
 
-    // ---- Груз: амфоры рядами вокруг люка, тюки.
-    for r in 0..s.cargo {
-        for k in 0..2 {
+    // ---- Груз: амфоры рядами вокруг люка, тюки. Остродонная амфора на голой палубе не стоит
+    // (стояла на острие и казалась висящей): ряды стоят в дощатых ящиках-гнёздах, набитых
+    // соломой и хворостом по плечики, — так их и возили, переложив упаковкой.
+    let rows = (0..s.cargo).take_while(|r| 0.3 + 0.045 * *r as f32 <= 0.56).count();
+    for k in 0..2 {
+        let sg = if k == 0 { -1.0 } else { 1.0 };
+        for r in 0..rows {
             let t = 0.3 + 0.045 * r as f32;
-            if t > 0.56 {
-                break;
-            }
-            let p = f.o + fwd * ((t - 0.5) * s.len) + side * (if k == 0 { -1.0 } else { 1.0 } * (f.half(t, DECK_U) * 0.55)) + Vec3::Y * deck_at(t);
+            let p = f.o + fwd * ((t - 0.5) * s.len) + side * (sg * (f.half(t, DECK_U) * 0.55)) + Vec3::Y * deck_at(t);
             kit::amphora(b, p, 1.0, (r + k) as u32);
+        }
+        if rows > 0 {
+            let (ta, tb) = (0.3, 0.3 + 0.045 * (rows - 1) as f32);
+            let tc = (ta + tb) * 0.5;
+            let c = f.o + fwd * ((tc - 0.5) * s.len) + side * (sg * (f.half(tc, DECK_U) * 0.55)) + Vec3::Y * deck_at(tc);
+            let hl = (tb - ta) * s.len * 0.5 + 0.28;
+            let hw = 0.3;
+            b.mesh(Mat::Thatch).obox(c + Vec3::Y * 0.16, Vec3::new(hl - 0.03, 0.16, hw - 0.03), yaw);
+            // Ящик с набивкой — твёрдый: на солому можно встать, она не крыша-призрак.
+            let ext = (fwd * hl).abs() + (side * hw).abs();
+            kit::hidden(b, c - Vec3::new(ext.x, 0.0, ext.z), c + Vec3::new(ext.x, 0.32, ext.z));
+            let wood = b.mesh(Mat::Wood);
+            for e in [-1.0f32, 1.0] {
+                wood.obox(c + side * (e * hw) + Vec3::Y * 0.19, Vec3::new(hl, 0.19, 0.022), yaw);
+                wood.obox(c + fwd * (e * hl) + Vec3::Y * 0.19, Vec3::new(0.022, 0.19, hw), yaw);
+            }
         }
     }
     if s.cargo > 0 {
@@ -471,7 +488,7 @@ pub fn ship(b: &mut Builder, s: &Ship, at: Vec3, yaw: f32) -> Moored {
         let c = f.o + fwd * ((t - 0.5) * s.len) + Vec3::Y * deck_at(t);
         for (i, (dx, dz)) in [(0.0f32, -0.6f32), (0.0, 0.5), (0.9, 0.0)].into_iter().enumerate() {
             let p = c + fwd * dx + side * dz + Vec3::Y * (0.3 + 0.05 * i as f32);
-            b.mesh(Mat::Canvas).obox(p, Vec3::new(0.45, 0.3, 0.35), yaw + 0.2 * i as f32);
+            b.mesh(Mat::Sacking).obox(p, Vec3::new(0.45, 0.3, 0.35), yaw + 0.2 * i as f32);
         }
     }
 
@@ -511,7 +528,7 @@ pub fn gangway(b: &mut Builder, from: Vec3, to: Vec3) {
         let t = b.mesh(Mat::Timber);
         t.beam(a, a + Vec3::Y * 1.0, 0.03, 0.03, flat);
         t.beam(c, c + Vec3::Y * 1.0, 0.03, 0.03, flat);
-        b.mesh(Mat::Leather).beam(a + Vec3::Y * 0.95, c + Vec3::Y * 0.95, 0.012, 0.012, Vec3::Y);
+        b.mesh(Mat::Rope).beam(a + Vec3::Y * 0.95, c + Vec3::Y * 0.95, 0.012, 0.012, Vec3::Y);
     }
     // Ступенька под ногой посередине — проход по сходням без провала в щель.
     let (lo, hi) = ((from - across * 0.32).min(to + across * 0.32), (from - across * 0.32).max(to + across * 0.32));

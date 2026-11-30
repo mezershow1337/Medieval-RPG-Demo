@@ -36,6 +36,7 @@ impl Plugin for TradeClientPlugin {
                 (receive_trade, trade_keys).chain().run_if(client_connected),
             )
             .add_systems(Update, (aim_merchants, idle_merchants, update_trade_hud))
+            .add_systems(Update, local_stalls.run_if(crate::settings::env_flag("MRPG_STALLS_LOCAL")))
             .add_systems(PostUpdate, free_cursor_while_trading);
     }
 }
@@ -137,6 +138,45 @@ impl StallParts {
     }
 }
 
+/// Торговец с прилавком (то, что приходит с сервером при входе).
+fn spawn_merchant(commands: &mut Commands, i: usize, info: &MerchantInfo, meshes: &mut Assets<Mesh>, surfaces: &mut Assets<crate::graphics::SurfaceMaterial>) {
+    let pos: Vec3 = info.pos.into();
+    commands
+        .spawn((
+            MerchantNpc { id: info.id, phase: i as f32 * 1.7, hours: info.hours },
+            Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(info.yaw)),
+            Visibility::default(),
+        ))
+        .with_children(|p| {
+            p.spawn((NeedsRig(outfit_for(info)), Transform::default(), Visibility::default()));
+            spawn_stall(p, meshes, surfaces, info);
+        });
+}
+
+/// Снимки без сети (`MRPG_STALLS_LOCAL=1`): торговцы и прилавки — там же, где их ставит сервер,
+/// но сразу, без подключения (на программном рендере в облаке связь рвётся раньше, чем
+/// приходит список торговцев).
+fn local_stalls(
+    mut commands: Commands,
+    level: Option<Res<crate::collision::LevelColliders>>,
+    npcs: Query<(), With<MerchantNpc>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>,
+    mut done: Local<bool>,
+) {
+    let Some(level) = level else { return };
+    if *done || !npcs.is_empty() {
+        return;
+    }
+    *done = true;
+    for (i, (pos, yaw, stall)) in crate::trade_server::merchant_spots(&level).into_iter().enumerate() {
+        let id = MerchantId(i as u16);
+        let def = id.def();
+        let info = MerchantInfo { id, name: def.name.into(), title: def.title.into(), faction: def.faction, pos: pos.into(), yaw, look: def.look, stall, hours: None };
+        spawn_merchant(&mut commands, i, &info, &mut meshes, &mut surfaces);
+    }
+}
+
 /// Прилавок: стол, навес на столбах и немного товара. За стенами — расстеленный войлок и тюки.
 ///
 /// Всё строится тем же набором, что и уровень (`level::MeshBuilder`), и на тех же фотоматериалах:
@@ -189,7 +229,7 @@ fn spawn_stall(
                 }
             } else {
                 let hh = 0.55 + i as f32 * 0.04;
-                m.of(Mat::Canvas).lathe(q, &[(0.0, 0.0), (0.2, 0.0), (0.27, hh * 0.4), (0.23, hh * 0.82), (0.1, hh * 0.97), (0.05, hh * 1.06), (0.0, hh * 1.08)], 10);
+                m.of(Mat::Sacking).lathe(q, &[(0.0, 0.0), (0.2, 0.0), (0.27, hh * 0.4), (0.23, hh * 0.82), (0.1, hh * 0.97), (0.05, hh * 1.06), (0.0, hh * 1.08)], 10);
             }
         }
     } else {
@@ -197,15 +237,17 @@ fn spawn_stall(
     }
     // Ткань навеса — в цвет одежды торговца (крашеный лён), остальное — как в уровне.
     let tunic = info.look.tunic;
-    let dyed = Color::srgb(tunic[0] * 0.55 + 0.32, tunic[1] * 0.55 + 0.28, tunic[2] * 0.55 + 0.22);
+    // Лён, подкрашенный под одежду торговца (в тёплых тонах — некрашеный лён желтоват, не бел).
+    let dyed = Color::srgb(tunic[0] * 0.6 + 0.12, tunic[1] * 0.6 + 0.1, tunic[2] * 0.6 + 0.06);
     for (mat, mb) in m.0 {
         if mb.is_empty() {
             continue;
         }
         let mut s = crate::graphics::surface_material(mat);
         if mat == Mat::Canvas && !info.faction.outside_walls() {
+            // Перекраска фото полностью: фото льна голубоватое, при неполной перекраске полотно
+            // выходило серо-голубым, «пластиковым».
             s.base.base_color = dyed;
-            s.extension.photo_mean.w = 0.7;
         }
         let mut mesh = mb.build();
         crate::graphics::push_along_normals(&mut mesh, crate::graphics::depth_rank(mat));
@@ -271,26 +313,50 @@ fn canopy(m: &mut StallParts, foot: &impl Fn(f32, f32) -> f32, seed: u32) {
     // Поперечины (по X) на вершинах жердей и продольные слеги (по Z) поверх них.
     for z in [zf, zb] {
         let y = height(z);
-        m.of(Mat::Timber).beam(Vec3::new(posts[0].0 - 0.22, y, z), Vec3::new(posts[1].0 + 0.22, y, z), 0.045, 0.045, Vec3::Y);
+        m.of(Mat::Timber).beam_along(Vec3::new(posts[0].0 - 0.22, y, z), Vec3::new(posts[1].0 + 0.22, y, z), 0.045, 0.045, Vec3::Y);
     }
     let over = 0.35;
     let (za, zc) = (zf - over, zb + 0.2);
     for x in [posts[0].0, 0.0, posts[1].0] {
-        m.of(Mat::Timber).beam(Vec3::new(x, height(za) + 0.075, za), Vec3::new(x, height(zc) + 0.075, zc), 0.03, 0.03, Vec3::Y);
+        m.of(Mat::Timber).beam_along(Vec3::new(x, height(za) + 0.075, za), Vec3::new(x, height(zc) + 0.075, zc), 0.03, 0.03, Vec3::Y);
     }
-    // Полотно: лежит на слегах, с обеих сторон (видно и снизу), с напуском по бокам.
+    // Полотно: лежит на слегах, между ними провисает, за крайними — свисает; с обеих сторон
+    // (видно и снизу). Не ровная доска, а ткань.
     let (x0, x1) = (posts[0].0 - 0.3, posts[1].0 + 0.3);
+    let rails = [posts[0].0, 0.0, posts[1].0];
+    let sag = move |x: f32| -> f32 {
+        if x < rails[0] {
+            -0.1 * ((rails[0] - x) / 0.3)
+        } else if x > rails[2] {
+            -0.1 * ((x - rails[2]) / 0.3)
+        } else {
+            let (a, c) = if x < rails[1] { (rails[0], rails[1]) } else { (rails[1], rails[2]) };
+            -0.06 * (std::f32::consts::PI * (x - a) / (c - a)).sin()
+        }
+    };
     let y = |z: f32| height(z) + 0.11;
-    let q = [Vec3::new(x0, y(za), za), Vec3::new(x1, y(za), za), Vec3::new(x1, y(zc), zc), Vec3::new(x0, y(zc), zc)];
+    let (nx, nz) = (16usize, 6usize);
+    let at = |i: usize, j: usize| {
+        let x = x0 + (x1 - x0) * i as f32 / nx as f32;
+        let z = za + (zc - za) * j as f32 / nz as f32;
+        let ripple = 0.012 * ((z * 9.0 + x * 2.0 + seed as f32).sin());
+        Vec3::new(x, y(z) + sag(x) + ripple, z)
+    };
     let up = Vec3::new(0.0, 1.0, -(hb - hf) / (zb - zf));
-    m.of(Mat::Canvas).quad(q, up);
-    m.of(Mat::Canvas).quad([q[1], q[0], q[3], q[2]], -up);
+    for i in 0..nx {
+        for j in 0..nz {
+            let c = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+            m.of(Mat::Canvas).quad(c, up);
+            m.of(Mat::Canvas).quad([c[1], c[0], c[3], c[2]], -up);
+        }
+    }
+    let q = [at(0, 0), at(nx, 0), at(nx, nz), at(0, nz)];
     // Подзор спереди: полоса с «языками».
     let drop = Vec3::Y * -0.22;
     let n = 6;
     for k in 0..n {
-        let a = q[0] + (q[1] - q[0]) * (k as f32 / n as f32);
-        let c = q[0] + (q[1] - q[0]) * ((k + 1) as f32 / n as f32);
+        let (ia, ic) = (k * nx / n, (k + 1) * nx / n);
+        let (a, c) = (at(ia, 0), at(ic, 0));
         let mid = (a + c) * 0.5 + drop * 1.3;
         m.of(Mat::Canvas).quad([a, c, c + drop, a + drop], Vec3::NEG_Z);
         m.of(Mat::Canvas).quad([c, a, a + drop, c + drop], Vec3::Z);
@@ -299,7 +365,8 @@ fn canopy(m: &mut StallParts, foot: &impl Fn(f32, f32) -> f32, seed: u32) {
     }
     // Боковые края полотна свисают коротко.
     for (x, s) in [(x0, -1.0f32), (x1, 1.0)] {
-        let (a, c) = (Vec3::new(x, y(za), za), Vec3::new(x, y(zc), zc));
+        let (a, c) = if s < 0.0 { (q[0], q[3]) } else { (q[1], q[2]) };
+        let _ = x;
         let d = Vec3::Y * -0.12;
         m.of(Mat::Canvas).quad([a, c, c + d, a + d], Vec3::X * s);
         m.of(Mat::Canvas).quad([c, a, a + d, c + d], -Vec3::X * s);
@@ -309,7 +376,8 @@ fn canopy(m: &mut StallParts, foot: &impl Fn(f32, f32) -> f32, seed: u32) {
         let t = Vec3::new(x, height(zf), zf);
         let pz = zf - 0.15;
         let peg = Vec3::new(x + s * 0.9, foot(x + s * 0.9, pz) + 0.12, pz);
-        m.of(Mat::Canvas).beam(t, peg, 0.006, 0.006, Vec3::Y);
+        // Верёвка — Mat::Rope: у ткани сдвиг против мерцания раздувал тонкую оттяжку в жердь.
+        m.of(Mat::Rope).beam(t, peg, 0.006, 0.006, Vec3::Y);
         m.of(Mat::Wood).beam(peg - Vec3::Y * 0.2, peg + Vec3::Y * 0.04, 0.018, 0.018, Vec3::X);
     }
 }
@@ -354,26 +422,7 @@ fn receive_trade(
                     level.set_extra(list.iter().flat_map(|i| crate::trade::stall_solids(i.pos.into(), i.yaw, &i.stall)).collect());
                 }
                 for (i, info) in list.iter().enumerate() {
-                    let pos: Vec3 = info.pos.into();
-                    commands
-                        .spawn((
-                            MerchantNpc {
-                                id: info.id,
-                                phase: i as f32 * 1.7,
-                                hours: info.hours,
-                            },
-                            Transform::from_translation(pos)
-                                .with_rotation(Quat::from_rotation_y(info.yaw)),
-                            Visibility::default(),
-                        ))
-                        .with_children(|p| {
-                            p.spawn((
-                                NeedsRig(outfit_for(info)),
-                                Transform::default(),
-                                Visibility::default(),
-                            ));
-                            spawn_stall(p, &mut meshes, &mut surfaces, info);
-                        });
+                    spawn_merchant(&mut commands, i, info, &mut meshes, &mut surfaces);
                 }
                 state.merchants = list;
             }

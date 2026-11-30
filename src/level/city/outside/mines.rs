@@ -1190,7 +1190,7 @@ fn quarry(b: &mut Builder) {
         let a = k as f32 / 3.0 * TAU;
         kit::pole(b, t + Vec3::new(a.cos() * 1.4, 0.0, a.sin() * 1.4), apex, 0.07);
     }
-    b.mesh(Mat::Canvas).beam(apex, t + Vec3::Y * 1.2, 0.015, 0.015, Vec3::X);
+    b.mesh(Mat::Rope).beam(apex, t + Vec3::Y * 1.2, 0.015, 0.015, Vec3::X);
     pick_tool(b, Vec3::new(c.x - 1.0, y, c.y - 0.3), Vec3::new(c.x - 0.9, y + 1.0, c.y - 0.05), Vec3::X);
 }
 

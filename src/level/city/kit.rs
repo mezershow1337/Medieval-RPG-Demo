@@ -729,10 +729,174 @@ pub fn bed_frame(b: &mut Builder, r: Rect) {
             m.cuboid(Vec3::new(r.x0 + 0.05, rail - 0.03, r.z0 + s - 0.045), Vec3::new(r.x1 - 0.05, rail - 0.005, r.z0 + s + 0.045));
         }
     }
-    pillow(b, Mat::Canvas, Rect::new(r.x0 + 0.05, r.z0 + 0.05, r.x1 - 0.05, r.z1 - 0.05), rail - 0.01, MATTRESS_TOP - rail + 0.01);
+    pillow(b, Mat::Sacking, Rect::new(r.x0 + 0.05, r.z0 + 0.05, r.x1 - 0.05, r.z1 - 0.05), rail - 0.01, MATTRESS_TOP - rail + 0.01);
 }
 
 /// Мягкое тело, висящее на стене (сума, мешочек): верх — в точке `top`, ширина `w` вдоль
+
+/// Мешок из мешковины, набитый зерном (бобами, мукой): осевший под весом, бугристый, у горла
+/// перетянут верёвкой, выше узла — смятый раструб. `open` — горло развязано и отвёрнуто,
+/// видно содержимое `fill`. Высота `h`, радиус по пузу ~0,4 h. Сам по себе без коллизии.
+pub fn grain_sack(b: &mut Builder, p: Vec3, h: f32, open: Option<Mat>, seed: u32) {
+    let r = h * 0.4;
+    let ph = (seed % 97) as f32 * 0.37;
+    // Профиль (доля радиуса, доля высоты): плоское дно, осевшее пузо, плечи, узел, раструб.
+    let prof: &[(f32, f32)] = if open.is_some() {
+        &[(0.0, 0.0), (0.86, 0.0), (1.06, 0.08), (1.1, 0.3), (1.02, 0.62), (0.9, 0.84), (0.86, 0.92), (0.96, 0.97), (0.9, 1.0)]
+    } else {
+        &[(0.0, 0.0), (0.86, 0.0), (1.06, 0.08), (1.1, 0.3), (1.0, 0.6), (0.74, 0.79), (0.18, 0.9), (0.15, 0.93), (0.34, 0.99), (0.24, 1.03)]
+    };
+    let n = 16usize;
+    let m = b.mesh(Mat::Sacking);
+    let ring = |j: usize, i: usize| -> Vec3 {
+        let (k, t) = prof[j];
+        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        // Бугры от зерна и складки ткани; у дна и в узле — меньше.
+        let lump = 1.0 + (0.05 * (3.0 * a + ph).sin() + 0.035 * (5.0 * a + ph * 1.7 + t * 6.0).sin()) * (t * 3.0).min(1.0) * if t > 0.86 && t < 0.95 { 0.3 } else { 1.0 };
+        // Раструб над узлом мнётся сильнее.
+        let crumple = if t > 0.94 { 1.0 + 0.22 * (7.0 * a + ph).sin() } else { 1.0 };
+        let rr = r * k * lump * crumple;
+        // Осел набок: верх чуть уходит в сторону.
+        let lean = Vec3::new(ph.cos(), 0.0, ph.sin()) * (h * 0.04 * t * t);
+        p + Vec3::new(a.cos() * rr, t * h, a.sin() * rr) + lean
+    };
+    let mut ids = Vec::new();
+    for j in 0..prof.len() {
+        let row: Vec<u32> = (0..=n).map(|i| {
+            let q = ring(j, i % n);
+            let up = if j + 1 < prof.len() { ring(j + 1, i % n) } else { q + Vec3::Y * 0.01 };
+            let dn = if j > 0 { ring(j - 1, i % n) } else { q - Vec3::Y * 0.01 };
+            let side = (ring(j, (i + 1) % n) - ring(j, (i + n - 1) % n)).normalize_or_zero();
+            let along = (up - dn).normalize_or_zero();
+            let mut nrm = side.cross(along).normalize_or_zero();
+            let radial = Vec3::new(q.x - p.x, 0.0, q.z - p.z);
+            if nrm.dot(radial) < 0.0 {
+                nrm = -nrm;
+            }
+            if j == 0 {
+                nrm = Vec3::NEG_Y;
+            }
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            m.vert(q, nrm, Vec2::new(a * r, q.y - p.y))
+        }).collect();
+        ids.push(row);
+    }
+    for j in 0..prof.len() - 1 {
+        for i in 0..n {
+            let (a, c, d, e) = (ids[j][i], ids[j][i + 1], ids[j + 1][i + 1], ids[j + 1][i]);
+            m.index_tri(a, d, c);
+            m.index_tri(a, e, d);
+        }
+    }
+    // Узел: верёвка в два оборота поверх перетяжки.
+    if open.is_none() {
+        let (k, t) = prof[7];
+        let c = p + Vec3::new(ph.cos(), 0.0, ph.sin()) * (h * 0.04 * t * t) + Vec3::Y * (t * h - 0.01);
+        for turn in 0..2 {
+            let rr = r * k + 0.026;
+            let pts: Vec<Vec3> = (0..=12).map(|i| {
+                let a = i as f32 / 12.0 * std::f32::consts::TAU;
+                c + Vec3::new(a.cos() * rr, turn as f32 * 0.014, a.sin() * rr)
+            }).collect();
+            b.mesh(Mat::Rope).beam_path(&pts, 0.007, 0.007, Vec3::Y);
+        }
+    }
+    if let Some(fill) = open {
+        let top = p + Vec3::Y * (h * 0.93);
+        b.mesh(fill).lathe(top, &[(r * 0.9, 0.0), (r * 0.55, h * 0.06), (0.0, h * 0.09)], 12);
+    }
+}
+
+/// Тюк товара (шерсть, лён, войлок) в обёртке из мешковины, перетянутый верёвкой крест-накрест:
+/// скруглённые набитые бока, бугры, осевший верх. `lo`/`hi` — габарит; ось длины — та, что длиннее
+/// по X/Z. Голые белые кубы в таможне и на складах читались пустышками.
+pub fn bale(b: &mut Builder, lo: Vec3, hi: Vec3, seed: u32) {
+    let c = (lo + hi) * 0.5;
+    let h = (hi - lo) * 0.5;
+    let r = h.min_element().min(0.16) * 0.75;
+    let ph = (seed % 89) as f32 * 0.53;
+    // Точки по оси: края скругления гуще, середина реже.
+    let ticks = |e: f32| -> Vec<f32> {
+        let k = e - r;
+        let mut t = vec![-e, -k - r * 0.62, -k - r * 0.25, -k];
+        let mid = 4;
+        for i in 1..mid {
+            t.push(-k + 2.0 * k * i as f32 / mid as f32);
+        }
+        t.extend([k, k + r * 0.25, k + r * 0.62, e]);
+        t
+    };
+    let inner = h - Vec3::splat(r);
+    let shape = |s: Vec3| -> (Vec3, Vec3) {
+        let q = s.clamp(-inner, inner);
+        let d = (s - q).normalize_or(Vec3::Y);
+        // Набитые бока выпирают, верх осел; бугры от свёрнутой шерсти.
+        let fu = (1.0 - (q / inner.max(Vec3::splat(0.01))).powf(2.0).min(Vec3::ONE)).max(Vec3::ZERO);
+        let bulge = 0.025 * (fu.x * fu.y + fu.y * fu.z + fu.x * fu.z) * if d.y > 0.5 { -0.6 } else { 1.0 };
+        let lump = 0.008 * ((s.x * 11.0 + ph).sin() * (s.z * 9.0 + ph * 1.3).sin() + (s.y * 13.0 + ph * 0.7).sin());
+        (c + q + d * (r + bulge + lump), d)
+    };
+    let m = b.mesh(Mat::Sacking);
+    // Шесть граней сеткой: ось грани `a`, знак `sg`, две другие оси — по сетке.
+    for a in 0..3usize {
+        for sg in [-1.0f32, 1.0] {
+            let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+            let tu = ticks(h[u]);
+            let tv = ticks(h[v]);
+            let mut ids = vec![vec![0u32; tv.len()]; tu.len()];
+            for (i, &x) in tu.iter().enumerate() {
+                for (j, &y) in tv.iter().enumerate() {
+                    let mut s = Vec3::ZERO;
+                    s[a] = sg * h[a];
+                    s[u] = x;
+                    s[v] = y;
+                    let (pnt, nrm) = shape(s);
+                    ids[i][j] = m.vert(pnt, nrm, Vec2::new(x, y));
+                }
+            }
+            for i in 0..tu.len() - 1 {
+                for j in 0..tv.len() - 1 {
+                    let (p0, p1, p2, p3) = (ids[i][j], ids[i + 1][j], ids[i + 1][j + 1], ids[i][j + 1]);
+                    // Обход наружу: для оси a с осями (u, v) по правилу правой руки нормаль = sg * a.
+                    if sg > 0.0 {
+                        m.index_tri(p0, p1, p2);
+                        m.index_tri(p0, p2, p3);
+                    } else {
+                        m.index_tri(p0, p2, p1);
+                        m.index_tri(p0, p3, p2);
+                    }
+                }
+            }
+        }
+    }
+    // Верёвка: две перетяжки поперёк длинной оси и одна вдоль — по поверхности тюка.
+    let long = if h.x >= h.z { 0usize } else { 2 };
+    let cross_ax = 2 - long;
+    let band = |b: &mut Builder, ax: usize, at: f32| {
+        let (u, v) = if ax == 0 { (1usize, 2usize) } else if ax == 2 { (0, 1) } else { (0, 2) };
+        let pts: Vec<Vec3> = (0..=28).map(|i| {
+            let t = i as f32 / 28.0 * std::f32::consts::TAU;
+            let mut s = Vec3::ZERO;
+            s[ax] = at;
+            // Точка на «квадрате» периметра сечения, дальше — проекция на скруглённый тюк.
+            let (cu, cv) = (t.cos(), t.sin());
+            let k = cu.abs().max(cv.abs());
+            s[u] = cu / k * h[u];
+            s[v] = cv / k * h[v];
+            let (pnt, nrm) = shape(s);
+            // Мешковина раздута сдвигом против мерцания на 1,65 см (depth_rank) — верёвка поверх.
+            pnt + nrm * 0.024
+        }).collect();
+        let mut axis = Vec3::ZERO;
+        axis[ax] = 1.0;
+        b.mesh(Mat::Rope).beam_path(&pts, 0.008, 0.008, axis);
+    };
+    for f in [-0.45f32, 0.45] {
+        band(b, long, f * h[long]);
+    }
+    band(b, cross_ax, 0.0);
+}
+
 /// `side`, высота `h`, толщина `t` от стены (по `out`).
 pub fn pillow_wall(b: &mut Builder, mat: Mat, top: Vec3, side: Vec3, out: Vec3, w: f32, h: f32, t: f32) {
     let (nu, nv) = (8usize, 8usize);

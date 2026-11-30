@@ -509,6 +509,12 @@ const P_TERRAIN: f32 = 19.0;
 const P_THATCH: f32 = 20.0;
 const P_LOG: f32 = 21.0;
 const P_PLAIN: f32 = 30.0;
+/// Полотно навесов: фото льна + полосы сшитых кусков, выгоревший верх, пятна.
+const P_CANVAS: f32 = 31.0;
+/// Гончарная посуда: фото глины + кольца гончарного круга, облака обжига, тон сосуда.
+const P_CERAMIC: f32 = 32.0;
+/// Икона: картина из слоя фото по UV 0..1, без тайлинга и перекраски.
+const P_ICON: f32 = 33.0;
 
 fn lin(c: Color) -> Vec4 {
     let l = c.to_linear();
@@ -545,14 +551,17 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Earth => (Color::srgb(0.48, 0.41, 0.32), Color::srgb(0.66, 0.62, 0.55), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Terrain => (Color::srgb(0.26, 0.31, 0.215), Color::srgb(0.60, 0.57, 0.50), P_TERRAIN, 1.0, 0.3, 0.8, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Signinum => (Color::srgb(0.68, 0.45, 0.38), Color::srgb(0.50, 0.33, 0.28), P_PLASTER, 1.6, 0.25, 0.4, 0.8, 0.0, 0.1, 0.6, 0.0),
-        Mat::Canvas => (Color::srgb(0.66, 0.59, 0.47), Color::srgb(0.6, 0.55, 0.45), P_PLAIN, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
-        Mat::Felt => (Color::srgb(0.62, 0.56, 0.47), Color::srgb(0.4, 0.34, 0.28), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
+        Mat::Canvas => (Color::srgb(0.5, 0.44, 0.34), Color::srgb(0.44, 0.39, 0.3), P_CANVAS, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Sacking => (Color::srgb(0.5, 0.4, 0.27), Color::srgb(0.32, 0.25, 0.16), P_PLAIN, 1.0, 0.2, 0.35, 1.0, 0.0, 0.0, 0.45, 0.0),
+        Mat::Rope => (Color::srgb(0.46, 0.38, 0.26), Color::srgb(0.3, 0.24, 0.15), P_PLAIN, 1.0, 0.25, 0.5, 1.0, 0.0, 0.0, 0.3, 0.0),
+        Mat::Icon => (Color::srgb(0.5, 0.36, 0.22), Color::srgb(0.3, 0.2, 0.12), P_ICON, 1.0, 0.0, 0.3, 0.55, 0.0, 0.0, 0.0, 0.0),
+        Mat::Felt => (Color::srgb(0.52, 0.47, 0.4), Color::srgb(0.36, 0.31, 0.26), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
         // Шерсть, крашенная мареной (ковры, покрывала) и вайдой (покрывала, занавеси).
         Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_PLAIN, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
         Mat::Cloth => (Color::srgb(0.27, 0.31, 0.41), Color::srgb(0.16, 0.19, 0.27), P_PLAIN, 1.0, 0.25, 0.3, 1.0, 0.0, 0.0, 0.2, 0.0),
         // Солома и камыш: стебли по развёртке вниз по скату (раньше — узор досок, кровли выглядели дощатыми).
         Mat::Thatch => (Color::srgb(0.5, 0.43, 0.31), Color::srgb(0.3, 0.24, 0.14), P_THATCH, 1.0, 0.4, 1.0, 1.0, 0.0, 0.3, 0.0, 0.0),
-        Mat::Ceramic => (Color::srgb(0.66, 0.40, 0.26), Color::srgb(0.5, 0.3, 0.2), P_PLAIN, 1.0, 0.2, 0.15, 0.75, 0.0, 0.0, 0.3, 0.0),
+        Mat::Ceramic => (Color::srgb(0.63, 0.43, 0.31), Color::srgb(0.5, 0.32, 0.22), P_CERAMIC, 1.0, 0.2, 0.15, 0.85, 0.0, 0.0, 0.3, 0.0),
         Mat::Bronze => (Color::srgb(0.55, 0.40, 0.22), Color::srgb(0.25, 0.42, 0.33), P_METAL, 1.0, 0.25, 0.3, 0.4, 0.9, 0.0, 0.0, 0.0),
         Mat::Conifer => (Color::srgb(0.08, 0.15, 0.10), Color::srgb(0.12, 0.2, 0.12), P_LEAVES, 1.6, 0.35, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0),
         Mat::HerbGreen => (Color::srgb(0.16, 0.30, 0.10), Color::srgb(0.25, 0.36, 0.14), P_LEAVES, 3.0, 0.35, 0.6, 0.85, 0.0, 0.0, 0.0, 0.0),
@@ -631,8 +640,8 @@ fn wet_capacity(mat: Mat) -> f32 {
 /// а с дрожанием кадра TAA это видно как мерцание. Возвращает сдвиг грани по нормали в метрах.
 pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
-        Mat::Rug | Mat::Banner => 12,
-        Mat::Felt | Mat::Canvas | Mat::Cloth => 11,
+        Mat::Rug | Mat::Banner | Mat::Icon => 12,
+        Mat::Felt | Mat::Canvas | Mat::Cloth | Mat::Sacking => 11,
         Mat::Water | Mat::Coals => 10,
         Mat::Mosaic | Mat::Signinum => 9,
         Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 8,
@@ -657,11 +666,31 @@ pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
         return;
     }
     let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned() else { return };
-    if let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-        for (p, n) in pos.iter_mut().zip(&normals) {
-            for i in 0..3 {
-                p[i] += n[i] * dist;
-            }
+    let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) else { return };
+    // Сдвиг каждой вершины по своей нормали раздвигал грани коробки на углах: по рёбрам
+    // шкафов, ящиков, станка светились щели в 1 см (видно стену за ними). В точке, где сходятся
+    // грани с разными нормалями, вершины сдвигаются на сумму этих нормалей: каждая грань уходит
+    // на `dist` вдоль своей нормали, а углы остаются сшитыми.
+    let key = |p: &[f32; 3]| [(p[0] * 2000.0).round() as i32, (p[1] * 2000.0).round() as i32, (p[2] * 2000.0).round() as i32];
+    let mut at: std::collections::HashMap<[i32; 3], Vec<Vec3>> = std::collections::HashMap::with_capacity(pos.len() / 2);
+    for (p, n) in pos.iter().zip(&normals) {
+        let n = Vec3::from_array(*n);
+        let list = at.entry(key(p)).or_default();
+        if list.len() < 6 && !list.iter().any(|m| m.dot(n) > 0.995) {
+            list.push(n);
+        }
+    }
+    for (p, n) in pos.iter_mut().zip(&normals) {
+        let list = &at[&key(p)];
+        // Сумма разных нормалей — для углов коробки; гладкая поверхность (одна нормаль) и
+        // встречные грани (нормали гасят друг друга) сдвигаются по своей нормали.
+        // Направление — сумма нормалей, длина — чтобы каждая грань ушла не меньше чем на `dist`
+        // (у угла коробки это ровно (1,1,1)). Острые вершины (конусы, встречные грани) — как раньше.
+        let dir = list.iter().copied().sum::<Vec3>().normalize_or_zero();
+        let min_dot = list.iter().map(|m| m.dot(dir)).fold(f32::MAX, f32::min);
+        let off = if list.len() > 1 && min_dot > 0.55 { dir / min_dot } else { Vec3::from_array(*n) };
+        for i in 0..3 {
+            p[i] += off[i] * dist;
         }
     }
 }
@@ -701,6 +730,9 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         // Утварь и убранство: глина, кожа, лён, войлок, ковёр, плетёнка — свои фото.
         Mat::Canvas => (L_LINEN, L_LINEN, 1.0, 0.8),
         Mat::Felt => (L_FELT, L_FELT, 1.0, 0.8),
+        Mat::Sacking => (L_HESSIAN, L_HESSIAN, 0.6, 1.0),
+        Mat::Icon => (L_ICON, L_ICON, 0.0, 0.5),
+        Mat::Rope => (L_HESSIAN, L_HESSIAN, 1.0, 1.0),
         Mat::Rug => (L_RUG, L_RUG, 0.6, 0.8),
         Mat::Ceramic => (L_CERAMIC, L_CERAMIC, 0.75, 0.6),
         Mat::Bread => (L_CERAMIC, L_CERAMIC, 1.0, 0.5),

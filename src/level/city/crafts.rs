@@ -372,10 +372,7 @@ pub fn iron_yard_counter() -> (Vec3, Vec3) {
 
 /// Мешок с углём: из грубой дерюги, почерневшей от угольной пыли; завязан или раскрыт (тогда сверху видно уголь).
 fn coal_sack(b: &mut Builder, p: Vec3, h: f32, open: bool) {
-    b.mesh(Mat::Felt).lathe(p, &[(0.0, 0.0), (0.2, 0.0), (0.26, h * 0.35), (0.24, h * 0.8), (if open { 0.22 } else { 0.08 }, h), (0.0, h + 0.04)], 9);
-    if open {
-        b.mesh(Mat::Coals).lathe(p + Vec3::Y * (h - 0.04), &[(0.21, 0.0), (0.12, 0.06), (0.0, 0.09)], 8);
-    }
+    kit::grain_sack(b, p, h, open.then_some(Mat::Coals), (p.x * 11.0 + p.z * 5.0) as i32 as u32);
     kit::hidden(b, p - Vec3::new(0.24, 0.0, 0.24), p + Vec3::new(0.24, h, 0.24));
 }
 

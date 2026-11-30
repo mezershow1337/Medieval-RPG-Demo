@@ -104,7 +104,10 @@ fn quay(b: &mut Builder) {
             1 => {
                 for i in 0..4 {
                     let p = Vec3::new(x0 + i as f32 * 1.0, 0.0, z + rng.range(-0.3, 0.3));
-                    b.solid([p.x, 0.0, p.z - 0.45], [p.x + 0.9, 0.7, p.z + 0.45], Mat::Canvas);
+                    // Тюки шерсти и льна в мешковине, перетянутые верёвкой.
+                    let (lo, hi) = (Vec3::new(p.x, 0.0, p.z - 0.45), Vec3::new(p.x + 0.9, 0.7, p.z + 0.45));
+                    kit::bale(b, lo, hi, (i as u32) * 7 + rng.int(50) as u32);
+                    kit::hidden(b, lo, hi);
                 }
             }
             _ => {
@@ -403,17 +406,21 @@ fn customs(b: &mut Builder) {
     }
     // Безмен на треноге посреди двора.
     let s = peri.court.center(0.0);
-    let m = b.mesh(Mat::Wood);
+    // Тренога из жердей, связанных у вершины.
     for k in 0..3 {
         let a = k as f32 * 2.094;
-        m.beam(Vec3::new(s.x + a.cos() * 1.0, 0.0, s.z + a.sin() * 1.0), s + Vec3::Y * 2.6, 0.05, 0.05, Vec3::Y);
+        kit::pole(b, Vec3::new(s.x + a.cos() * 1.0, -0.05, s.z + a.sin() * 1.0), s + Vec3::Y * 2.65 - Vec3::new(a.cos(), 0.0, a.sin()) * 0.04, 0.045);
     }
+    let knot = s + Vec3::Y * 2.5;
+    b.mesh(Mat::Thatch).lathe(knot - Vec3::Y * 0.06, &[(0.0, 0.0), (0.075, 0.0), (0.08, 0.06), (0.075, 0.12), (0.0, 0.12)], 10);
     b.mesh(Mat::Bronze).beam(s + Vec3::new(-0.8, 2.2, 0.0), s + Vec3::new(1.0, 2.25, 0.0), 0.025, 0.025, Vec3::Y);
     b.mesh(Mat::Bronze).lathe(s + Vec3::new(0.9, 1.6, 0.0), &[(0.0, 0.0), (0.12, 0.05), (0.1, 0.25), (0.0, 0.3)], 8);
     kit::hidden(b, s - Vec3::new(0.3, 0.0, 0.3), s + Vec3::new(0.3, 2.5, 0.3));
     for k in 0..5 {
         let p = Vec3::new(peri.court.x0 + 1.0, 0.0, peri.court.z0 + 1.0 + k as f32 * 1.0);
-        b.solid([p.x, 0.0, p.z], [p.x + 0.9, 0.6 + rng.range(0.0, 0.4), p.z + 0.8], Mat::Canvas);
+        let (lo, hi) = (Vec3::new(p.x, 0.0, p.z), Vec3::new(p.x + 0.9, 0.6 + rng.range(0.0, 0.4), p.z + 0.8));
+        kit::bale(b, lo, hi, k as u32 * 13 + 5);
+        kit::hidden(b, lo, hi);
     }
 }
 
@@ -451,5 +458,16 @@ fn horrea(b: &mut Builder) {
         b.lamp(r.center(3.5), Color::srgb(1.0, 0.72, 0.45), 4_000.0, 8.0);
         let roles: Vec<(Role, Vec3, Vec3)> = if i == 18 { vec![(Role::Servant, r.center(0.0) + Vec3::new(-1.0, 0.0, 3.0), r.center(0.0))] } else { vec![] };
         extras(b, r.inset(0.85), L::Storehouse, &["Ларь", "Корзина", "Ларь"], &roles, &mut rng);
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    /// Где таможенный двор на карте (для снимков тюков и безмена).
+    #[test]
+    #[ignore]
+    fn print_customs() {
+        let c = super::customs_rect().inset(6.5);
+        println!("customs court {:?} .. {:?}", super::on_map(bevy::prelude::Vec3::new(c.x0, 0.0, c.z0)), super::on_map(bevy::prelude::Vec3::new(c.x1, 0.0, c.z1)));
     }
 }

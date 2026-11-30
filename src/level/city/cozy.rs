@@ -416,7 +416,7 @@ pub fn hanging_fish(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
     kit::pole(b, a, c, 0.025);
     for k in 0..n {
         let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
-        b.mesh(Mat::Canvas).beam(q, q - Vec3::Y * 0.12, 0.004, 0.004, Vec3::X);
+        b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.12, 0.004, 0.004, Vec3::X);
         // Рыба головой вниз: веретено и хвост.
         let m = b.mesh(Mat::HerbSilver);
         m.lathe(q - Vec3::Y * 0.5, &[(0.0, 0.0), (0.025, 0.06), (0.035, 0.2), (0.02, 0.33), (0.0, 0.36)], 6);
@@ -481,18 +481,47 @@ pub fn skein_pole(b: &mut Builder, p: Vec3, out: Vec3, rng: &mut Rng) {
     }
 }
 
-/// Икона на стене: доска с золотым фоном и ликом (у зажиточных; в VI в. домашние иконы ещё редки).
+/// Икона на стене: кипарисовая доска с живописью (у зажиточных; в VI в. домашние иконы ещё
+/// редки). Живопись — фото синайского Пантократора VI в. (Mat::Icon, по UV), по краям доски —
+/// узкие поля некрашеного дерева, сверху — гвоздь с петлёй, внизу — лампадка на цепочке.
 pub fn wall_icon(b: &mut Builder, p: Vec3, out: Vec3) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
+    // Правая рука смотрящего на стену: картина не зеркалится.
+    let right = Vec3::Y.cross(out).normalize();
     let p = p - out * 0.03;
-    b.mesh(Mat::Wood).cuboid(p - side * 0.17 - Vec3::Y * 0.22, p + side * 0.17 + Vec3::Y * 0.22 + out * 0.03);
-    b.mesh(Mat::Gold).cuboid(p - side * 0.14 - Vec3::Y * 0.19 + out * 0.03, p + side * 0.14 + Vec3::Y * 0.19 + out * 0.034);
-    // Фигура святого: одеяние и лик.
-    b.mesh(Mat::Rug).cuboid(p - side * 0.08 - Vec3::Y * 0.19 + out * 0.034, p + side * 0.08 + Vec3::Y * 0.05 + out * 0.037);
-    b.mesh(Mat::Bread).cuboid(p - side * 0.035 + Vec3::Y * 0.06 + out * 0.034, p + side * 0.035 + Vec3::Y * 0.13 + out * 0.037);
-    // Лампадка на цепочке перед иконой.
-    let lamp = p + out * 0.18 - Vec3::Y * 0.32;
-    b.mesh(Mat::Bronze).beam(p + out * 0.04 + Vec3::Y * 0.25, lamp + Vec3::Y * 0.1, 0.003, 0.003, side);
+    let (hw, hh, th) = (0.13, 0.24, 0.022);
+    // Доска чуть отстоит от стены: висит на гвозде.
+    let c = p + out * 0.008;
+    let wood = b.mesh(Mat::Wood);
+    wood.cuboid(c - side * hw - Vec3::Y * hh, c + side * hw + Vec3::Y * hh + out * th);
+    // Ковчег: поля доски на 3 мм выше живописи.
+    for a in [-1.0f32, 1.0] {
+        let e = c + out * th + right * a * (hw - 0.007);
+        wood.cuboid(e - side * 0.007 - Vec3::Y * hh, e + side * 0.007 + Vec3::Y * hh + out * 0.003);
+    }
+    for a in [-1.0f32, 1.0] {
+        let e = c + out * th + Vec3::Y * a * (hh - 0.008);
+        wood.cuboid(e - side * hw - Vec3::Y * 0.008, e + side * hw + Vec3::Y * 0.008 + out * 0.003);
+    }
+    // Живопись по UV: (0,0) — левый верх картины.
+    let f = c + out * (th + 0.0012);
+    let (w, h) = (hw - 0.012, hh - 0.014);
+    let v = [f - right * w + Vec3::Y * h, f + right * w + Vec3::Y * h, f + right * w - Vec3::Y * h, f - right * w - Vec3::Y * h];
+    b.mesh(Mat::Icon).quad_uv(v, [Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)], out);
+    // Гвоздь и петля из бечёвки над доской (Mat::Rope: без сдвига против мерцания, тонкая).
+    let nail = p + Vec3::Y * (hh + 0.06);
+    let cord = b.mesh(Mat::Rope);
+    cord.beam(nail + out * 0.012, c + out * 0.012 + right * (hw * 0.6) + Vec3::Y * (hh - 0.01), 0.0025, 0.0025, out);
+    cord.beam(nail + out * 0.012, c + out * 0.012 - right * (hw * 0.6) + Vec3::Y * (hh - 0.01), 0.0025, 0.0025, out);
+    b.mesh(Mat::Soot).beam(nail - out * 0.01, nail + out * 0.02, 0.004, 0.004, side);
+    // Лампадка перед иконой — на шнуре с железного крюка, вбитого в стену над доской: шнур идёт
+    // отвесно перед живописью на 22 см от неё и лика не перечёркивает.
+    let hook = p + Vec3::Y * (hh + 0.16);
+    let tip = hook + out * 0.24;
+    b.mesh(Mat::Soot).beam(hook - out * 0.01, tip, 0.006, 0.006, side);
+    b.mesh(Mat::Soot).beam(tip, tip + Vec3::Y * 0.03, 0.005, 0.005, side);
+    let lamp = tip - Vec3::Y * (hh * 2.0 + 0.32);
+    b.mesh(Mat::Rope).beam(tip, lamp + Vec3::Y * 0.09, 0.002, 0.002, side);
     b.mesh(Mat::Glass).lathe(lamp, &[(0.0, 0.0), (0.02, 0.01), (0.04, 0.06), (0.045, 0.09), (0.04, 0.09)], 8);
 }
 
@@ -888,7 +917,7 @@ fn wall_thing(b: &mut Builder, at: Vec3, s: Side, what: Wall, wealth: u8, rng: &
             b.mesh(Mat::Leather).beam(bag, bag - Vec3::Y * 0.08, 0.01, 0.005, out);
             let k = p + along * 0.15 + out * 0.12 - Vec3::Y * 0.42;
             super::interior::basket(b, k, 0.12, 0.2, Mat::HerbGreen, None);
-            b.mesh(Mat::Thatch).beam(k + Vec3::Y * 0.2 - along * 0.1, p + along * 0.15 + out * 0.05, 0.006, 0.006, out);
+            b.mesh(Mat::Rope).beam(k + Vec3::Y * 0.2 - along * 0.1, p + along * 0.15 + out * 0.05, 0.006, 0.006, out);
         }
         Wall::Pans => {
             let p = at + Vec3::Y * 1.7;
@@ -937,7 +966,7 @@ fn hung_garment(b: &mut Builder, p: Vec3, out: Vec3, along: Vec3, mat: Mat, rng:
 fn braid(b: &mut Builder, p: Vec3, mat: Mat, n: usize, rng: &mut Rng) {
     let n = n.min(6);
     let len = n as f32 * 0.07;
-    b.mesh(Mat::Thatch).beam(p, p - Vec3::Y * (len + 0.06), 0.012, 0.012, Vec3::X);
+    b.mesh(Mat::Rope).beam(p, p - Vec3::Y * (len + 0.06), 0.012, 0.012, Vec3::X);
     let m = b.mesh(mat);
     for i in 0..n {
         let y = 0.07 + i as f32 * 0.07;
@@ -998,7 +1027,7 @@ fn wall_tools(b: &mut Builder, p: Vec3, out: Vec3, along: Vec3, rng: &mut Rng) {
         let a = k as f32 / 10.0 * std::f32::consts::TAU;
         r0 + along * (a.cos() * 0.11) + Vec3::Y * (a.sin() * 0.13)
     }).collect();
-    b.mesh(Mat::Thatch).beam_path(&coil, 0.03, if rng.chance(0.5) { 0.03 } else { 0.022 }, out);
+    b.mesh(Mat::Rope).beam_path(&coil, 0.03, if rng.chance(0.5) { 0.03 } else { 0.022 }, out);
 }
 
 /// Корзинка с крышкой.

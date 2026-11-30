@@ -897,7 +897,7 @@ fn tether_line(b: &mut Builder, a: Vec2, c: Vec2) {
         kit::hidden(b, q - Vec3::new(0.1, 0.3, 0.1), q + Vec3::new(0.1, 1.3, 0.1));
         tops.push(q + Vec3::Y * 1.2);
     }
-    b.mesh(Mat::Canvas).beam_path(&tops, 0.015, 0.015, Vec3::Y);
+    b.mesh(Mat::Rope).beam_path(&tops, 0.015, 0.015, Vec3::Y);
 }
 
 // ---------------- аланы ----------------

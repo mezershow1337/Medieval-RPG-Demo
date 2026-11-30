@@ -138,6 +138,13 @@ pub enum Mat {
     PlasterOchre,
     /// Побелка с толчёной керамикой: тёплая розоватая.
     PlasterRose,
+    /// Мешковина из пеньки: мешки с зерном, тюки.
+    Sacking,
+    /// Живопись иконы: картина по UV 0..1 на доске (слой фото «icon»).
+    Icon,
+    /// Верёвка, бечёвка, шнур, леска: пенька. Без сдвига против мерцания (у ткани он до 1,8 см и
+    /// раздувал тонкую верёвку в жердь).
+    Rope,
 }
 
 impl Mat {
@@ -1848,6 +1855,30 @@ mod roof_tests {
 #[cfg(test)]
 mod look_tests {
     use super::*;
+
+    /// Где лежит декор материала (для снимков): `MRPG_PROBE_MAT=Icon cargo test … print_mat -- --ignored`.
+    #[test]
+    #[ignore]
+    fn print_mat() {
+        keep_meshes();
+        let want = std::env::var("MRPG_PROBE_MAT").unwrap_or_else(|_| "Sacking".into());
+        let layout = shared_full();
+        let mut seen: Vec<Vec3> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if format!("{mat:?}") != want {
+                continue;
+            }
+            for tri in mb.triangles() {
+                let p = tri[0];
+                if !seen.iter().any(|q| q.distance(p) < 15.0) {
+                    seen.push(p);
+                }
+            }
+        }
+        for p in seen.iter().filter(|p| std::env::var("MRPG_PROBE_LOW").is_err() || p.y < -10.0).take(16) {
+            println!("{want} {p:?}");
+        }
+    }
 
     /// Ни один кусок декора за стенами не висит высоко над землёй без опоры: такое бывало,
     /// когда жерди навеса ставились от нулевой высоты мира, а земля у моря ниже нуля.

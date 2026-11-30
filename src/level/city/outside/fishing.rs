@@ -194,13 +194,13 @@ fn jetty(b: &mut Builder) {
     b.resident(p, std::f32::consts::PI, Role::Sailor);
     let tip = p + Vec3::new(-3.1, 1.9, -0.4);
     kit::pole(b, p + Vec3::new(-0.3, 0.9, -0.1), tip, 0.018);
-    b.mesh(Mat::Canvas).beam(tip, Vec3::new(tip.x - 0.6, WATER_Y + 0.05, tip.z - 0.1), 0.003, 0.003, Vec3::X);
+    b.mesh(Mat::Rope).beam(tip, Vec3::new(tip.x - 0.6, WATER_Y + 0.05, tip.z - 0.1), 0.003, 0.003, Vec3::X);
     b.mesh(Mat::PetalRed).lathe(Vec3::new(tip.x - 0.6, WATER_Y - 0.02, tip.z - 0.1), &[(0.0, 0.0), (0.03, 0.04), (0.02, 0.09), (0.0, 0.1)], 6);
 }
 
 /// Вяленая рыба, подвешенная за хвост (`q` — точка подвеса).
 fn hanging_fish(b: &mut Builder, q: Vec3, len: f32, turn: f32) {
-    b.mesh(Mat::Canvas).beam(q, q - Vec3::Y * 0.08, 0.004, 0.004, Vec3::X);
+    b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.08, 0.004, 0.004, Vec3::X);
     let top = q - Vec3::Y * 0.08;
     let p = |r: f32, h: f32| (r * len, h * len);
     // Профиль снизу вверх: голова, тело, хвостовой стебель, хвост.
