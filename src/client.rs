@@ -250,12 +250,14 @@ fn on_netcode_error(event: On<NetcodeErrorEvent>, mut state: ResMut<NetState>) {
 pub struct WaitingCamera;
 
 /// Снимки уровня (MRPG_CAM): прячем интерфейс.
-fn hide_ui_for_shots(mut roots: Query<(&mut Visibility, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>) {
+fn hide_ui_for_shots(mut roots: Query<(Entity, &mut Visibility, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>, scene: Option<Res<crate::settings::SceneTarget>>) {
+    // Картинка 3D-сцены при масштабе рендера < 100 % — тоже корневой узел; её оставляем.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
     // Снимок окна стражи (`MRPG_LAW_DEMO`): его окна оставляем.
     // И окна школы/табличка (`MRPG_SHOT_UI=school…`, `MRPG_WORK_DEMO`).
     let law = std::env::var_os("MRPG_LAW_DEMO").is_some() || std::env::var_os("MRPG_WORK_DEMO").is_some() || std::env::var("MRPG_SHOT_UI").is_ok_and(|s| s.starts_with("school") || s.starts_with("quick"));
-    for (mut v, keep) in &mut roots {
-        if !(law && keep) {
+    for (e, mut v, keep) in &mut roots {
+        if Some(e) != scene_node && !(law && keep) {
             *v = Visibility::Hidden;
         }
     }
@@ -277,14 +279,24 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
 fn shot_tour(
     mut commands: Commands,
     mut cams: Query<&mut Transform, With<WaitingCamera>>,
-    mut ui: Query<&mut Node, Without<ChildOf>>,
+    mut ui: Query<(Entity, &mut Node), Without<ChildOf>>,
     mut state: Local<(usize, u32)>,
     mut exit: MessageWriter<AppExit>,
+    real: Res<Time<Real>>,
+    scene: Option<Res<crate::settings::SceneTarget>>,
 ) {
+    // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
+    // собираются минуту-другую, кадры тем временем идут быстро и пустые (чёрные снимки).
+    let wait: f32 = std::env::var("MRPG_TOUR_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    if real.elapsed_secs() < wait {
+        return;
+    }
     // Снимки мира — без полосок здоровья и карты (`MRPG_TOUR_HUD=1` — оставить).
+    // Картинку сцены (масштаб рендера < 100 %) не трогаем — иначе снимки чёрные.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
     if std::env::var("MRPG_TOUR_HUD").is_err() {
-        for mut n in &mut ui {
-            if n.display != Display::None {
+        for (e, mut n) in &mut ui {
+            if Some(e) != scene_node && n.display != Display::None {
                 n.display = Display::None;
             }
         }

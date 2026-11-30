@@ -737,7 +737,10 @@ def make_skirt(bld, hem, off, narrow=0.78):
     part.pos = pos
     W = np.zeros((len(pos), len(BONES)))
     # У подола юбка идёт почти целиком за бедром — иначе при приседе бедро прорывает её спереди.
-    a = 0.95 * smooth(0.98, hem + 0.05, y)
+    # Выше подола тоже держимся за бедро плотнее (до 0.78 м — почти целиком): иначе на шаге
+    # бедро уходит вперёд на 4–7 см, а юбка — вдвое меньше, и штаны пятнами вылезают сквозь неё
+    # (проверено скиннингом позы шага 35°: при 0.55 м — 30+ проколов до 3 см, при 0.78 м — ни одного).
+    a = 0.95 * smooth(0.98, max(hem + 0.05, 0.78), y)
     side = 1 / (1 + np.exp(-pos[:, 0] / 0.03))
     W[:, B["pelvis"]] = 1 - a
     W[:, B["thigh_r"]] = a * side
@@ -870,8 +873,18 @@ def build():
         m_sk = bld.material(f"tunic_{style}.skirt", bld.bake(sk, TEX_HI, sh), normal_strength=1.5, double=True, metallic=0.0)
         bld.emit(f"tunic.{style}", [(top, m_top), (sk, m_sk)])
 
-    trousers = tights(lambda c: 0.06 < c[1] < 1.0 and abs(c[0]) < 0.17, 0.004, 1)
-    bld.emit("trousers", [(trousers, bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), double=True, metallic=0.0))])
+    # Под юбкой туники (подол 0.50–0.60 м) штаны чуть утоплены внутрь ноги: снаружи их там не
+    # видно, а на шаге и в приседе бедро в них больше не прорывает юбку.
+    def trousers_off(r):
+        return 0.004 - 0.014 * smooth(0.6, 0.68, r[:, 1])
+
+    trousers = tights(lambda c: 0.06 < c[1] < 1.0 and abs(c[0]) < 0.17, trousers_off, 1)
+    m_trousers = bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), double=True, metallic=0.0)
+    bld.emit("trousers", [(trousers, m_trousers)])
+    # С обмотками (0.07–0.47 м) голень штанов не нужна: обмотки её закрывают, а на сгибе колена
+    # штаны проступали сквозь них серыми пятнами. Край — под обмотками, с запасом в 5 см.
+    trousers_short = tights(lambda c: 0.42 < c[1] < 1.0 and abs(c[0]) < 0.17, trousers_off, 1)
+    bld.emit("trousers.short", [(trousers_short, bld.material("trousers.short", bld.bake(trousers_short, TEX, trousers_shader), double=True, metallic=0.0))])
 
     wraps = tights(lambda c: 0.07 < c[1] < 0.47 and abs(c[0]) < 0.17, lambda r: 0.009 + 0.004 * smooth(0.12, 0.3, r[:, 1]), 2)
     bld.emit("wraps", [(wraps, bld.material("wraps", bld.bake(wraps, TEX, wraps_shader), normal_strength=2.0, double=True, metallic=0.0))])

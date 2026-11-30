@@ -319,9 +319,12 @@ impl Outfit {
             BodyArmor::Mail => l.push("mail"),
             BodyArmor::Lamellar => l.push("lamellar"),
         }
-        l.push("trousers");
+        // С обмотками — штаны без голени (её закрывают обмотки, иначе штаны проступают сквозь них).
         if self.legs == LegGear::Wrapped {
+            l.push("trousers.short");
             l.push("wraps");
+        } else {
+            l.push("trousers");
         }
         l.push(match self.feet {
             FootGear::Shoes => "shoes",
@@ -606,7 +609,7 @@ pub struct NeedsRig(pub Outfit);
 pub struct LegsOnly;
 
 fn is_leg_layer(layer: &str) -> bool {
-    matches!(layer, "trousers" | "wraps" | "shoes" | "boots" | "greaves")
+    matches!(layer, "trousers" | "trousers.short" | "wraps" | "shoes" | "boots" | "greaves")
 }
 
 /// Готовый скелет: сущности суставов.
