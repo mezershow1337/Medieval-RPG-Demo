@@ -301,6 +301,8 @@ class Builder:
             np.add.at(acc, part.src, n)
             n2 = acc[part.src]
             n = n2 / np.maximum(np.linalg.norm(n2, axis=1, keepdims=True), 1e-9)
+            if getattr(part, "normals", None) is not None:
+                n = part.normals  # кусок общей оболочки: нормали целой оболочки, без шва
             order = np.argsort(-W, axis=1)[:, :4]
             w4 = np.take_along_axis(W, order, axis=1)
             w4 /= np.maximum(w4.sum(1, keepdims=True), 1e-9)
@@ -485,6 +487,17 @@ def wool(P, freq=700.0, seed=0, N=None, cloth="Fabric045", meters=0.25, texel=0.
     return weave, fuzz
 
 
+def neck_line(P):
+    """Вырез ворота туники: < 1 — внутри выреза. Эллипс вокруг шеи (спереди глубже,
+    сзади ближе к шее), чем выше точка — тем легче она попадает в вырез; край выреза —
+    гладкая кривая на плечах, а не ступеньки по крупным граням сетки MakeHuman."""
+    x, y, z = P[..., 0], P[..., 1], P[..., 2]
+    dz = z + 0.02
+    ez = 0.064 + 0.024 * smooth(0.01, -0.03, dz)
+    e = np.sqrt((x / 0.082) ** 2 + (dz / ez) ** 2) - 4.0 * (y - 1.45)
+    return np.where(y > 1.38, e, 9.0)
+
+
 def tunic_shader(style):
     """style: 'byz' (некрашеная шерсть с пурпурными клавами), 'goth' (простая с тканой каймой),
     'kaftan' (кочевой кафтан, войлок и мех по краям)."""
@@ -504,10 +517,13 @@ def tunic_shader(style):
         grime = smooth(0.75, 0.48, y) * 0.25 + 0.12 * dirt
         col *= (1 - 0.35 * grime)[..., None]
         band = np.zeros_like(x)
+        # Край ворота: ~0.08 м на единицу neck_line; d — расстояние от края в метрах.
+        d = (neck_line(P) - 1.0) * 0.08
         if style == "byz":
             purple = srgb(0.36, 0.12, 0.16)
             # Клавы: две вертикальные полосы с плеч до подола спереди и сзади.
-            clavi = smooth(0.012, 0.006, np.abs(ax - 0.075)) * smooth(1.47, 1.44, y) * smooth(0.3, 0.6, -0.0 + np.abs(N[..., 2]))
+            # Идут от обшивки ворота через плечо со спины на грудь (как у ранневизантийских туник).
+            clavi = smooth(0.012, 0.006, np.abs(ax - 0.075)) * smooth(0.002, 0.006, d)
             # Орбикулы: круглые нашивки на плечах и у подола.
             orb = np.zeros_like(x)
             for cy, cx in ((0.62, 0.11),):
@@ -515,13 +531,15 @@ def tunic_shader(style):
             # Полосы на рукавах у запястья.
             cuff = smooth(0.012, 0.006, np.abs(y - 0.93)) * smooth(0.17, 0.2, ax)
             cuff = np.maximum(cuff, smooth(0.008, 0.004, np.abs(y - 0.905)) * smooth(0.17, 0.2, ax))
-            band = np.clip(clavi + orb + cuff, 0, 1)
+            # Ворот: узкая пурпурная обшивка по краю выреза.
+            neck = smooth(0.009, 0.006, d)
+            band = np.clip(clavi + orb + cuff + neck, 0, 1)
             pattern = 0.85 + 0.15 * np.sin(y * 900) * np.sin(x * 900)
             col = col * (1 - band[..., None]) + (purple * pattern[..., None] * (0.9 + 0.2 * fuzz[..., None])) * band[..., None]
         elif style == "goth":
             # Тканая кайма (таблетками) по подолу, вороту и рукавам: красно-жёлтый ромб.
             hem = smooth(0.03, 0.02, np.abs(y - 0.53))
-            neck = smooth(0.02, 0.012, np.abs(y - 1.445)) * smooth(0.12, 0.09, ax)
+            neck = smooth(0.016, 0.011, d)
             cuff = smooth(0.02, 0.012, np.abs(y - 0.925)) * smooth(0.16, 0.19, ax)
             band = np.clip(hem + neck + cuff, 0, 1)
             ang = np.arctan2(x, z)
@@ -530,14 +548,18 @@ def tunic_shader(style):
             col = col * (1 - band[..., None]) + bcol * band[..., None]
         else:
             # Кафтан: запах налево, оторочка мехом/войлоком по краям.
-            edge = smooth(0.03, 0.015, np.abs(y - 0.5)) + smooth(0.025, 0.012, np.abs(y - 0.925)) * smooth(0.16, 0.19, ax)
-            flap = smooth(0.02, 0.008, np.abs(x + 0.02 + 0.06 * smooth(1.2, 1.45, y) - 0.0)) * smooth(0.0, -0.05, z) * smooth(0.5, 0.55, y)
+            edge = smooth(0.03, 0.015, np.abs(y - 0.5)) + smooth(0.025, 0.012, np.abs(y - 0.925)) * smooth(0.16, 0.19, ax) + smooth(0.016, 0.01, d)
+            # Край запаха: чёткая меховая полоса ~2 см от ворота до подола (раньше — размытая тень).
+            flap = smooth(0.013, 0.009, np.abs(x + 0.02 + 0.06 * smooth(1.2, 1.45, y))) * smooth(0.0, -0.05, z) * smooth(0.5, 0.55, y)
             band = np.clip(edge + flap, 0, 1)
             fur = srgb(0.3, 0.22, 0.15) * (0.7 + 0.5 * fbm(P, 400.0, 3, 11))[..., None]
             col = col * (1 - band[..., None]) + fur * band[..., None]
         rough = 0.85 + 0.1 * fuzz
-        height = 0.4 * weave + 0.6 * fuzz + 1.5 * band
-        return {"color": col, "rough": rough, "height": height * 0.6}
+        # Подшитый край ворота — валик, к самому краю ткань уходит вниз.
+        roll = smooth(0.0, 0.003, d) * smooth(0.012, 0.004, d)
+        height = 0.4 * weave + 0.6 * fuzz + 1.5 * band + 1.2 * roll
+        alpha = smooth(0.0, 0.0015, d)
+        return {"color": col, "alpha": alpha, "rough": rough, "height": height * 0.6}
 
     return f
 
@@ -736,6 +758,33 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
 # Сборка
 
 
+def split_part(bld, part, pick):
+    """Делит Part по треугольникам: pick(rest-центр треугольника) — во вторую часть.
+    Вершины общие по положению (одна оболочка), у второй части развёртка на всю текстуру."""
+    pos_all, _, rest = bld.part_arrays(part)
+    tris = np.asarray(part.tris)
+    n = glbwrite.vertex_normals(pos_all, tris)
+    acc = np.zeros((len(bld.v), 3))
+    np.add.at(acc, part.src, n)
+    n = acc[part.src]
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+    sel = np.array([bool(pick(rest[tr].mean(0))) for tr in tris])
+
+    def sub(ts, box):
+        used, inv = np.unique(ts, return_inverse=True)
+        uv = part.uv[used]
+        if box:
+            lo, hi = uv.min(0), uv.max(0)
+            uv = (uv - lo) / np.maximum(hi - lo, 1e-9) * 0.98 + 0.01
+        pos = None if part.pos is None else np.asarray(part.pos)[used]
+        W = None if part.W is None else np.asarray(part.W)[used]
+        q = Part(part.src[used], uv, inv.reshape(-1, 3), pos, W)
+        q.normals = n[used]
+        return q
+
+    return sub(tris[~sel], False), sub(tris[sel], True)
+
+
 def make_skirt(bld, hem, off, narrow=0.78):
     """Юбка туники/доспеха из юбки MakeHuman: сужена к подолу, не врезается в ноги, висит на бёдрах."""
     part = bld.extract("helper-skirt", lambda c: c[1] > hem, uv_box=True)
@@ -900,12 +949,21 @@ def build():
     # Туники (три кроя различаются тканью и отделкой).
     for style in ("byz", "goth", "kaftan"):
         sleeves_to = wrist_y + 0.01
-        top = tights(lambda c: c[1] > 0.84 and not collar(c, 0.068) and (c[1] > sleeves_to or abs(c[0]) < 0.15), lambda r: 0.009 + 0.012 * smooth(1.1, 0.88, r[:, 1]), 3)
+        # Грани у шеи берём с запасом: точный вырез режет прозрачность по neck_line.
+        top = tights(lambda c: c[1] > 0.84 and c[1] < 1.6 and neck_line(c) > 0.7 and (c[1] > sleeves_to or abs(c[0]) < 0.15), lambda r: 0.009 + 0.012 * smooth(1.1, 0.88, r[:, 1]), 3)
         sk = skirt(0.5 if style != "goth" else 0.53, 0.012)
         sh = tunic_shader(style)
-        m_top = bld.material(f"tunic_{style}", bld.bake(top, TEX_HI, sh), normal_strength=1.5, double=True, metallic=0.0)
-        m_sk = bld.material(f"tunic_{style}.skirt", bld.bake(sk, TEX_HI, sh), normal_strength=1.5, double=True, metallic=0.0)
-        bld.emit(f"tunic.{style}", [(top, m_top), (sk, m_sk)])
+        # Полоса у ворота — отдельный кусок той же оболочки со своей развёрткой и
+        # прозрачностью (гладкий вырез); остальная туника — без альфы (JPEG, лёгкая).
+        top, neck_part = split_part(bld, top, lambda r: neck_line(r) < 1.4)
+        tex_top = bld.bake(top, TEX_HI, sh)
+        tex_top.pop("alpha")
+        m_top = bld.material(f"tunic_{style}", tex_top, normal_strength=1.5, double=True, metallic=0.0)
+        m_neck = bld.material(f"tunic_{style}.neck", bld.bake(neck_part, TEX, sh), normal_strength=1.5, alpha_cutoff=0.5, double=True, metallic=0.0)
+        tex_sk = bld.bake(sk, TEX_HI, sh)
+        tex_sk.pop("alpha")
+        m_sk = bld.material(f"tunic_{style}.skirt", tex_sk, normal_strength=1.5, double=True, metallic=0.0)
+        bld.emit(f"tunic.{style}", [(top, m_top), (neck_part, m_neck), (sk, m_sk)])
 
     # Под юбкой туники (подол 0.50–0.60 м) штаны чуть утоплены внутрь ноги: снаружи их там не
     # видно, а на шаге и в приседе бедро в них больше не прорывает юбку.

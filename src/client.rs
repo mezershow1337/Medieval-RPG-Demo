@@ -939,7 +939,7 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
             crate::residents::outfit(Role::Householder, 100).with_look(look)
         } else {
             let o = crate::residents::outfit(roles[i], 100 + i as u64 * 7 + seed * 131);
-            // `MRPG_PEOPLE_LOOKS="причёска,борода,цвет,кожа;..."` — облик по номерам (для крупных
+            // `MRPG_PEOPLE_LOOKS="причёска,борода,цвет,кожа,туника;..."` — облик по номерам (для крупных
             // планов волос и бород): i-я запись — i-му человеку.
             match std::env::var("MRPG_PEOPLE_LOOKS").ok().and_then(|s| s.split(';').nth(i).map(str::to_owned)) {
                 Some(e) => {
@@ -948,6 +948,13 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
                     let look = crate::appearance::Look { hair: g(0, 0), beard: g(1, 4), hair_color: g(2, 2), skin: g(3, 2), ..crate::appearance::Look::PLAYER_DEFAULT };
                     let mut o = o.with_look(look);
                     o.head = rig::HeadGear::Bare;
+                    // Пятое число — крой туники: 0 ромейская, 1 готская, 2 кафтан.
+                    match n.get(4) {
+                        Some(0) => o.tunic = rig::Tunic::Byzantine,
+                        Some(1) => o.tunic = rig::Tunic::Gothic,
+                        Some(2) => o.tunic = rig::Tunic::Kaftan,
+                        _ => {}
+                    }
                     o
                 }
                 None => o,
