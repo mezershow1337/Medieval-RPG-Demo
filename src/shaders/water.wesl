@@ -114,13 +114,24 @@ const WAVES = array<vec4<f32>, 6>(
 // Крутизна гребней (0 — синусоида, 1 — острые гребни).
 const STEEP: f32 = 0.62;
 
+// Карта глубин: сама карта — в середине (доля INNER_FRAC), море за её краем до OUTER_HALF —
+// по краям, грубее (water.rs `map_unwarp` — обратное).
+const OUTER_HALF: f32 = 3600.0;
+const INNER_FRAC: f32 = 0.72;
+fn map_warp(x: vec2<f32>) -> vec2<f32> {
+    let a = abs(x);
+    let w_in = a / MAP_HALF * INNER_FRAC;
+    let w_out = INNER_FRAC + (1.0 - INNER_FRAC) * min((a - vec2<f32>(MAP_HALF)) / (OUTER_HALF - MAP_HALF), vec2<f32>(1.0));
+    return sign(x) * select(w_out, w_in, a <= vec2<f32>(MAP_HALF));
+}
+
 fn map_at(xz: vec2<f32>) -> vec4<f32> {
-    let uv = (xz + vec2<f32>(MAP_HALF)) / (2.0 * MAP_HALF);
+    let uv = map_warp(xz) * 0.5 + vec2<f32>(0.5);
     let m = textureSampleLevel(water_map, water_map_sampler, uv, 0.0);
     // За краем карты глубин — открытое море (глубоко, полные волны, берег далеко): иначе
     // край карты растягивался бы на всё дальнее море мелководьем, сквозь которое видно дно.
-    let out = max(abs(xz) - vec2<f32>(MAP_HALF), vec2<f32>(0.0));
-    return mix(m, vec4<f32>(1.0, 1.0, 0.0, 1.0), smoothstep(0.0, 80.0, max(out.x, out.y)));
+    let out = max(abs(xz) - vec2<f32>(OUTER_HALF - 150.0), vec2<f32>(0.0));
+    return mix(m, vec4<f32>(1.0, 1.0, 0.0, 1.0), smoothstep(0.0, 140.0, max(out.x, out.y)));
 }
 
 struct Gerstner {
@@ -292,6 +303,11 @@ fn trace_reflection(wp: vec3<f32>, r: vec3<f32>, jitter: f32) -> vec4<f32> {
             let ray_z = position_world_to_view(p).z;
             let sz = scene_view_z(uv);
             let behind = sz - ray_z;
+            // Дальняя земля сжата по глубине к куполу неба: в буфере глубины она стоит стеной
+            // за морем, и луч «попадал» в неё — вдали ложилась бледная полоса. Это не отражение.
+            if water.far.x > 0.5 && length(p - view.world_position.xyz) * sz / min(ray_z, -0.01) > water.far.y * 0.9 {
+                break;
+            }
             // Луч зашёл за поверхность, но не слишком глубоко (иначе это то, что перед ним).
             if behind > 0.0 && behind < max(s - prev, 0.6) * 1.6 + 0.3 {
                 // Уточняем точку пополам.
@@ -311,6 +327,14 @@ fn trace_reflection(wp: vec3<f32>, r: vec3<f32>, jitter: f32) -> vec4<f32> {
                 let pf = wp + r * b;
                 let cf = position_world_to_clip(pf);
                 let uf = vec2<f32>(cf.x / cf.w * 0.5 + 0.5, 0.5 - cf.y / cf.w * 0.5);
+                // Попали в дно под водой (вода в буфер глубины не пишет) — это не отражение:
+                // вдали дно глубокого моря ложилось в воду бледной полосой.
+                // Точка сцены — на луче из глаза через pf, на глубине кадра в этой точке.
+                let cam = view.world_position.xyz;
+                let ratio = scene_view_z(uf) / min(position_world_to_view(pf).z, -0.01);
+                if cam.y + (pf.y - cam.y) * ratio < water.waves.y - 0.5 {
+                    break;
+                }
                 let edge = smoothstep(0.0, 0.08, min(min(uf.x, 1.0 - uf.x), min(uf.y, 1.0 - uf.y)));
                 // Чем дальше ушёл луч, тем меньше доверия (и меньше разрыв с небом).
                 let far = 1.0 - smoothstep(120.0, 260.0, b);
@@ -408,11 +432,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             have_depth = true;
         }
     }
+    // Дальше купола неба глубина дна в буфере «поджата» (far_squash, дальняя земля), и толща
+    // по ней выходила почти нулевой — вода просвечивала до дна бледным песком. Там толщу
+    // берём по карте глубин.
+    // У самого края купола в буфере глубины ещё и обрезки дальней земли над картой, так что
+    // карта глубин вступает заранее (с 0,65 радиуса) и толща — не меньше, чем по ней.
+    let sq_k = select(0.0, smoothstep(0.65, 0.8, dist / max(water.far.y * 0.975, 1.0)), water.far.x > 0.5);
+    ray_len = mix(ray_len, max(ray_len, depth_map / max(v.y, 0.08)), sq_k);
     // За краем карты — открытое море: дно дальней земли там поднято под самую воду
     // (far_terrain.rs, чтобы вдали, за сеткой воды, оно рисовалось гладью), а толщу берём
     // как в глубоком море.
-    let open_o = max(abs(wp.xz) - vec2<f32>(MAP_HALF), vec2<f32>(0.0));
-    let open_k = smoothstep(0.0, 80.0, max(open_o.x, open_o.y));
+    let open_o = max(abs(wp.xz) - vec2<f32>(OUTER_HALF - 150.0), vec2<f32>(0.0));
+    let open_k = smoothstep(0.0, 140.0, max(open_o.x, open_o.y));
     ray_len = mix(ray_len, max(ray_len, 80.0), open_k);
     let thick = ray_len * max(v.y, 0.05);
 
@@ -521,7 +552,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             } else {
                 len = max(water_z - sz, 0.0);
             }
-            len = mix(len, max(len, 80.0), open_k);
+            len = mix(mix(len, max(len, ray_len), sq_k), max(len, 80.0), open_k);
         }
         var bottom = scene_color(uv);
         // Дно сквозь толщу размыто тем сильнее, чем толще вода: резкие края теней и швы

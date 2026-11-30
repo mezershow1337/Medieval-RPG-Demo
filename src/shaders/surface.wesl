@@ -1333,6 +1333,20 @@ fn fragment(
                 // мягкими пятнами; цвет тёмно-оливковый: почти чёрный мох в тени читался синими кляксами.
                 let moss = smoothstep(0.66, 0.86, normalize(mix(n, rock.n, 0.5)).y) * smoothstep(0.35, 0.75, fbm(wp.xz * 1.3 + vec2<f32>(3.1, wp.y)));
                 var rock_cc = rock_c * crag;
+                if surface.far.x < 0.5 && rk > 0.01 {
+                    // Дальше сотни метров мелкий рисунок фото сливается, и обрыв становился
+                    // бледной размазанной заливкой: поверх — крупный рисунок того же камня
+                    // (40 и 130 м), а на горных склонах камень темнее, чем у моря.
+                    let mk = smoothstep(40.0, 160.0, length(view.world_position.xyz - wp));
+                    if mk > 0.01 {
+                        let ma = photo_triplanar(side, side, 1.0 / 40.0, 1.0 / 40.0, wp, n, 0.0);
+                        let mb = photo_triplanar(side, side, 1.0 / 130.0, 1.0 / 130.0, wp.zyx + vec3<f32>(51.0, 0.0, 17.0), n.zyx, 0.0);
+                        let lw = vec3<f32>(0.3, 0.59, 0.11);
+                        let ml = sqrt(dot(ma.albedo, lw) * dot(mb.albedo, lw)) / max(dot(surface.photo_mean_b.rgb, lw), 0.02);
+                        rock_cc *= mix(1.0, clamp(ml, 0.5, 1.6), mk * 0.85);
+                    }
+                    rock_cc *= mix(1.0, 0.8, smoothstep(110.0, 260.0, wp.y));
+                }
                 rock_cc = mix(rock_cc, (rock_cc * 0.55 + vec3<f32>(0.035, 0.04, 0.022)) * vec3<f32>(0.9, 1.0, 0.72), lichen * 0.6);
                 rock_cc = mix(rock_cc, vec3<f32>(0.06, 0.075, 0.03) * (0.6 + rock_a.g / max(surface.photo_mean_b.g, 0.02) * 0.5), moss * 0.6);
                 ph.albedo = mix(ph.albedo, rock_cc, rk);

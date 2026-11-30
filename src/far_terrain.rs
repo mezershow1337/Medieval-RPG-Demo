@@ -20,6 +20,7 @@
 use crate::graphics::SurfaceMaterial;
 use crate::level::Mat;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::{Aabb, Frustum};
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
@@ -118,8 +119,7 @@ fn select(eye: Vec3, dome: f32, (radius, split): (f32, f32), out: &mut Vec<Key>)
         // Участок целиком внутри старой карты и целиком ближе купола: там своя земля.
         let (a, b) = (k.min(), k.min() + Vec2::splat(k.size()));
         let inside = a.x > rect.x + 8.0 && b.x < rect.y - 8.0 && a.y > rect.z + 8.0 && b.y < rect.w - 8.0;
-        let far_corner = (a - p).abs().max((b - p).abs()).length();
-        if inside && far_corner < dome - 40.0 {
+        if inside && within_dome(eye, a, b, dome - 40.0) {
             continue;
         }
         let dd = (d * d + lift * lift).sqrt();
@@ -131,9 +131,34 @@ fn select(eye: Vec3, dome: f32, (radius, split): (f32, f32), out: &mut Vec<Key>)
     }
 }
 
+/// Весь участок [a, b] ближе `r` к глазу — по расстоянию в пространстве, не по карте: с высоты
+/// (или с горы над долиной) земля под ногами дальше купола неба, и там, где своя земля карты
+/// уже за куполом, дальний участок нужен, иначе в земле дыра с небом.
+fn within_dome(eye: Vec3, a: Vec2, b: Vec2, r: f32) -> bool {
+    let p = Vec2::new(eye.x, eye.z);
+    let flat = (a - p).abs().max((b - p).abs()).length();
+    if flat >= r {
+        return false;
+    }
+    // Высоты участка по сетке 5×5 с запасом: склон между узлами круче не уходит.
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for j in 0..5 {
+        for i in 0..5 {
+            let q = a + (b - a) * Vec2::new(i as f32, j as f32) / 4.0;
+            let h = crate::level::height_at(q.x, q.y).max(crate::level::WATER_Y - 60.0);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+    }
+    let up = (eye.y - (lo - 40.0)).abs().max((hi + 40.0 - eye.y).abs());
+    flat * flat + up * up < r * r
+}
+
 struct Built {
     mesh: Handle<Mesh>,
     entity: Option<Entity>,
+    /// Нижняя и верхняя высота участка (для отсечения за краем кадра).
+    span: (f32, f32),
 }
 
 #[derive(Resource, Default)]
@@ -152,7 +177,7 @@ struct FarTerrain {
 
 /// Метка участка дальней земли (для отсечения по направлению взгляда).
 #[derive(Component)]
-struct FarChunk(Key);
+struct FarChunk(Key, (f32, f32));
 
 /// Флаги дальней земли для материала рельефа: x — 1 (вблизи, с фото) или 2 (вдали, без фото),
 /// y — радиус купола неба (ближе внутри старой карты землю рисует карта), z — откуда начинать
@@ -242,8 +267,9 @@ fn drive(
     let mut done = Vec::new();
     for (k, m) in ready {
         state.tasks.remove(&k);
+        let span = height_span(&m);
         let h = meshes.add(m);
-        state.built.insert(k, Built { mesh: h, entity: None });
+        state.built.insert(k, Built { mesh: h, entity: None, span });
         done.push(k);
     }
 
@@ -296,7 +322,7 @@ fn drive(
         }
         let c = k.center();
         let mat = if k.level < photo_levels { photo.clone() } else { plain.clone() };
-        let mut e = commands.spawn((Mesh3d(b.mesh.clone()), MeshMaterial3d(mat), Transform::from_xyz(c.x, 0.0, c.y), NoFrustumCulling, FarChunk(k), Name::new("Дальняя земля")));
+        let mut e = commands.spawn((Mesh3d(b.mesh.clone()), MeshMaterial3d(mat), Transform::from_xyz(c.x, 0.0, c.y), NoFrustumCulling, FarChunk(k, b.span), Name::new("Дальняя земля")));
         if k.level >= shadow_levels {
             e.insert(NotShadowCaster);
         }
@@ -318,34 +344,31 @@ fn drive(
 
 /// Участки за спиной не рисуем (отсечение камеры тут не помогает: её дальность — край
 /// прорисовки, а дальняя земля на десятки километров дальше).
-fn cull(eyes: Query<(&GlobalTransform, &Camera, &Projection), With<Camera3d>>, mut chunks: Query<(&FarChunk, &mut Visibility)>) {
-    let Some((t, _, proj)) = eyes.iter().find(|(_, c, _)| c.is_active) else { return };
-    let fov = match proj {
-        Projection::Perspective(p) => p.fov * p.aspect_ratio.max(1.0),
-        _ => std::f32::consts::PI,
-    };
-    let eye = t.translation();
-    let fwd = t.forward().as_vec3();
-    let f2 = Vec2::new(fwd.x, fwd.z);
-    let flat = f2.length();
-    // Смотрим почти отвесно вниз или вверх — рисуем всё.
-    let cos_half = if flat < 0.3 { -1.0 } else { (fov * 0.5 + 0.35).min(std::f32::consts::PI).cos() };
-    let f2 = f2 / flat.max(1e-4);
+fn cull(eyes: Query<(&Camera, &Frustum), With<Camera3d>>, mut chunks: Query<(&FarChunk, &mut Visibility)>) {
+    let Some((_, frustum)) = eyes.iter().find(|(c, _)| c.is_active) else { return };
     for (c, mut v) in &mut chunks {
-        let k = c.0;
-        let to = k.center() - Vec2::new(eye.x, eye.z);
-        let r = k.size() * std::f32::consts::FRAC_1_SQRT_2;
-        let d = to.length();
-        let vis = d < r * 1.05 || {
-            // Конус взгляда, расширенный на угловой радиус участка.
-            let ang = (to.dot(f2) / d).clamp(-1.0, 1.0).acos() - (r / d).min(1.0).asin();
-            ang.cos() >= cos_half || ang <= 0.0
-        };
-        let want = if vis { Visibility::Inherited } else { Visibility::Hidden };
+        let want = if chunk_in_view(frustum, c.0, c.1) { Visibility::Inherited } else { Visibility::Hidden };
         if *v != want {
             *v = want;
         }
     }
+}
+
+/// Виден ли участок (рамка по его высотам) в кадре — без дальней плоскости камеры. Раньше
+/// отсекали конусом по горизонтали, и при взгляде вниз с высоты пропадали участки по углам
+/// кадра и за спиной: в земле была дыра с куполом неба.
+fn chunk_in_view(frustum: &Frustum, k: Key, (lo, hi): (f32, f32)) -> bool {
+    let (a, b) = (k.min(), k.min() + Vec2::splat(k.size()));
+    // Запас снизу — на погружение под старую карту и морф к грубой сетке.
+    let aabb = Aabb::from_min_max(Vec3::new(a.x, lo - 450.0, a.y), Vec3::new(b.x, hi + 60.0, b.y));
+    frustum.intersects_obb(&aabb, &bevy::math::Affine3A::IDENTITY, true, false)
+}
+
+
+/// Нижняя и верхняя высота вершин меша (юбки участка — тоже).
+fn height_span(m: &Mesh) -> (f32, f32) {
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { return (-1.0e4, 1.0e4) };
+    p.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v[1]), hi.max(v[1])))
 }
 
 /// `MRPG_FAR=0` выключает дальнюю землю (сравнить с прежней панорамой).
@@ -388,6 +411,19 @@ pub fn horizon(p: Vec2, y: f32, dir: Vec2, s: f32) -> f32 {
     best
 }
 
+/// Высота дальней земли. Дно открытого моря (дальше карты глубин воды) поднято под самую
+/// воду: вдали его рисуют гладью (surface.wesl), а вода там непрозрачна. Ближе дно — настоящее:
+/// сквозь воду у берега видно отмели, как на самой карте.
+fn far_height(x: f32, z: f32, s: f32) -> f32 {
+    let h = crate::level::height_lod(x, z, s);
+    let r = map_rect();
+    let out = (r.x - x).max(x - r.y).max(r.z - z).max(z - r.w);
+    // Пока море — в карте глубин воды (water.rs, до 3,6 км), дно настоящее.
+    let t = ((out - 2300.0) / 400.0).clamp(0.0, 1.0);
+    let k = t * t * (3.0 - 2.0 * t);
+    h + (h.max(crate::level::WATER_Y - 2.0) - h) * k
+}
+
 /// Затенённость складки рельефа вокруг точки (0..1 — доля от 1,25): насколько земля вокруг
 /// выше неё (кулуар, лощина — темнее) или ниже (гребень — чуть светлее), в двух масштабах.
 fn cavity(p: Vec2, y: f32, s: f32) -> f32 {
@@ -421,7 +457,7 @@ fn chunk_mesh(k: Key, split: f32) -> Mesh {
             let z = o.y + (j as f32 - 1.0) * s;
             // Дно моря — под самой водой: вдали его рисуют гладью (surface.wesl), а вблизи
             // за краем карты вода открытого моря непрозрачна.
-            h[j * w + i] = crate::level::height_lod(x, z, s).max(crate::level::WATER_Y - 2.0);
+            h[j * w + i] = far_height(x, z, s);
         }
     }
     let at = |i: usize, j: usize| h[(j + 1) * w + (i + 1)];
@@ -464,7 +500,7 @@ fn chunk_mesh(k: Key, split: f32) -> Mesh {
     for cj in 0..=half {
         for ci in 0..=half {
             let (x, z) = (o.x + (ci * 2) as f32 * s, o.y + (cj * 2) as f32 * s);
-            ch[cj * (half + 1) + ci] = crate::level::height_lod(x, z, s * 2.0).max(crate::level::WATER_Y - 2.0);
+            ch[cj * (half + 1) + ci] = far_height(x, z, s * 2.0);
         }
     }
     let cat = |ci: usize, cj: usize| ch[cj * (half + 1) + ci];
@@ -588,6 +624,21 @@ mod tests {
                 assert!(inside || n == 1, "точка {q:?} в {n} участках");
             }
         }
+    }
+
+    /// Взгляд вниз с высоты не теряет участков по углам кадра и за спиной.
+    #[test]
+    fn looking_down_keeps_chunks_behind() {
+        let proj = PerspectiveProjection { fov: 60f32.to_radians(), aspect_ratio: 16.0 / 9.0, far: 350.0, ..default() };
+        let eye = Transform::from_xyz(400.0, 450.0, 600.0).looking_at(Vec3::new(400.0, 0.0, 450.0), Vec3::Y);
+        let frustum = bevy::camera::CameraProjection::compute_frustum(&proj, &GlobalTransform::from(eye));
+        // Угол кадра снизу: чуть за спиной и сбоку, в 300 м от камеры по горизонтали.
+        let leaf = |x: f32, z: f32| Key { level: 0, ix: ((x - ORIGIN.x) / LEAF).floor() as i32, iz: ((z - ORIGIN.y) / LEAF).floor() as i32 };
+        let k = leaf(660.0, 650.0);
+        assert!(chunk_in_view(&frustum, k, (0.0, 20.0)));
+        // Далеко за спиной — нет.
+        let back = leaf(400.0, 1600.0);
+        assert!(!chunk_in_view(&frustum, back, (0.0, 20.0)));
     }
 
     /// Меш участка конечен (NaN в вершине прячет весь меш).
