@@ -396,13 +396,19 @@ fn basket(b: &mut Builder, p: Vec3, r: f32, h: f32, fill: Option<Mat>) {
 fn lumps(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat, rng: &mut Rng) {
     models::heap(b, p, r, h, mat, rng);
     if mat == Mat::Bedrock {
-        for _ in 0..(r * 2.5) as usize {
-            let a = rng.range(0.0, TAU);
-            let d = r * rng.range(0.2, 0.9);
-            let top = h * (1.0 - (d / r).powi(2)) * 0.85;
-            let s = rng.range(0.35, 0.6) * (r / 1.5).clamp(0.7, 1.6);
-            b.plant(PlantKind::Rock, Vec3::new(p.x + a.cos() * d, p.y + top - s * 0.35, p.z + a.sin() * d), s, rng.range(0.0, TAU), rng.int(64) as u32);
-        }
+        stones_on(b, p, r, h, rng, |_, _| 0.0);
+    }
+}
+
+/// Крупные глыбы поверх кучи пустой породы; `lift` — как у `models::heap_on`.
+fn stones_on(b: &mut Builder, p: Vec3, r: f32, h: f32, rng: &mut Rng, lift: impl Fn(f32, f32) -> f32) {
+    for _ in 0..(r * 2.5) as usize {
+        let a = rng.range(0.0, TAU);
+        let d = r * rng.range(0.2, 0.9);
+        let top = h * (1.0 - (d / r).powi(2)) * 0.85;
+        let s = rng.range(0.35, 0.6) * (r / 1.5).clamp(0.7, 1.6);
+        let (x, z) = (p.x + a.cos() * d, p.z + a.sin() * d);
+        b.plant(PlantKind::Rock, Vec3::new(x, p.y + top - s * 0.35 + lift(x, z), z), s, rng.range(0.0, TAU), rng.int(64) as u32);
     }
 }
 
@@ -705,8 +711,16 @@ fn knoll_dressing(b: &mut Builder, rng: &mut Rng) {
     spade_tool(b, tq + Vec3::new(0.0, 0.1, 0.0), tq + Vec3::new(0.15, 1.3, -0.25), Vec3::Z);
     pick_tool(b, tq + Vec3::new(0.5, 0.0, 0.3), tq + Vec3::new(0.65, 0.95, 0.45), Vec3::Z);
     // Бадьи и верёвка у шурфа, куча вынутой руды рядом.
-    lumps(b, sh + Vec3::new(-2.6, -0.05, -1.5), 0.9, 0.5, Mat::Limonite, rng);
-    lumps(b, sh + Vec3::new(2.3, -0.05, 1.8), 1.4, 0.7, Mat::Bedrock, rng);
+    // Кучи на склоне горки — по рельефу (лежали ровным конусом и уходили в склон).
+    for (d, r, h, mat) in [(Vec3::new(-2.6, -0.05, -1.5), 0.9, 0.5, Mat::Limonite), (Vec3::new(2.3, -0.05, 1.8), 1.4, 0.7, Mat::Bedrock)] {
+        let c = sh + d;
+        let base = models::shaft_ground(sh, c.x, c.z);
+        let c = Vec3::new(c.x, base - 0.05, c.z);
+        models::heap_on(b, c, r, h, mat, rng, move |x, z| models::shaft_ground(sh, x, z) - base);
+        if mat == Mat::Bedrock {
+            stones_on(b, c, r, h, rng, move |x, z| models::shaft_ground(sh, x, z) - base);
+        }
+    }
 }
 
 /// Шурф с воротом: колодец в горке, сруб-оклад, ворот на рогатках (см. `models::shaft`).
