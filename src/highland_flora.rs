@@ -83,12 +83,12 @@ pub fn tile_plants(t: (i32, i32)) -> Vec<crate::level::Plant> {
             let size = r(6);
             // Ниже границы леса — к ней деревья мельчают.
             let shrink = 1.0 - 0.55 * smoothstep(line - 450.0, line, y);
-            if roll < f * 0.62 {
-                // В бору: ниже 700 м — крымская сосна, с дубом на низком плато; выше — стройная
-                // горная сосна до самой границы леса; у границы — можжевельник.
+            if roll < f * 0.75 {
+                // В бору: до ~1,5 км — крымская сосна (сосняк), с дубом на низком плато; выше —
+                // стройная горная сосна до самой границы леса; у границы — можжевельник.
                 let (kind, h) = if y < 380.0 && r(7) < 0.35 {
                     (PlantKind::Oak, 6.0 + size * 5.0)
-                } else if y < 760.0 && r(7) < 0.55 {
+                } else if y < 1500.0 && r(7) < 0.62 {
                     (PlantKind::Pine, (8.0 + size * 7.0) * shrink)
                 } else if y > line - 220.0 && r(7) < 0.4 {
                     (PlantKind::Juniper, 1.8 + size * 2.4)
@@ -96,15 +96,20 @@ pub fn tile_plants(t: (i32, i32)) -> Vec<crate::level::Plant> {
                     (PlantKind::Fir, (10.0 + size * 12.0 + if variant % 5 == 0 { 4.0 } else { 0.0 }) * shrink)
                 };
                 out.push(crate::level::Plant { kind, pos: Vec3::new(x, y - 0.15, z), height: h, yaw, variant });
-            } else if roll < f * 0.62 + 0.05 * (1.0 - f) && slope < 0.5 && y < line + 250.0 {
+            } else if roll < f * 0.75 + 0.07 * (1.0 - f) && slope < 0.5 && y < line + 250.0 {
                 // На опушках и полянах — кусты.
                 out.push(crate::level::Plant { kind: PlantKind::Shrub, pos: Vec3::new(x, y - 0.05, z), height: 0.8 + size * 1.2, yaw, variant });
+            } else if roll < f * 0.75 + 0.07 * (1.0 - f) + 0.12 * smoothstep(0.2, 0.4, slope) * (1.0 - smoothstep(line - 200.0, line, y)) && slope < 0.8 && y < line + 40.0 {
+                // На каменистых крутых склонах — стелющийся можжевельник в расщелинах.
+                out.push(crate::level::Plant { kind: PlantKind::Juniper, pos: Vec3::new(x, y - 0.1, z), height: 0.9 + size * 1.6, yaw, variant });
             }
-            // Валуны: на осыпях и альпийских склонах чаще, в лесу реже.
-            let stony = if y > line { 0.035 } else { 0.012 } * (0.4 + 2.0 * slope.min(0.6));
-            if r(8) < stony && slope < 0.75 {
-                let s = 0.6 + r(9) * r(9) * 3.2;
-                out.push(crate::level::Plant { kind: PlantKind::Rock, pos: Vec3::new(x + 2.0, crate::level::height_at(x + 2.0, z + 1.5) - s * 0.18, z + 1.5), height: s, yaw, variant });
+            // Валуны: на осыпях и альпийских склонах чаще, в лесу реже; на крутом — выходы
+            // скал (крупные глыбы, наполовину в склоне).
+            let stony = if y > line { 0.06 } else { 0.016 } * (0.4 + 2.0 * slope.min(0.6));
+            if r(8) < stony && slope < 0.8 {
+                let crag = smoothstep(0.3, 0.55, slope) * r(10);
+                let s = 0.6 + r(9) * r(9) * 3.2 + crag * crag * 5.0;
+                out.push(crate::level::Plant { kind: PlantKind::Rock, pos: Vec3::new(x + 2.0, crate::level::height_at(x + 2.0, z + 1.5) - s * (0.18 + 0.15 * crag), z + 1.5), height: s, yaw, variant });
             }
         }
     }

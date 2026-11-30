@@ -89,7 +89,10 @@ fn reflected_sky(wp: vec3<f32>, r: vec3<f32>, s: SkyParams, t: f32) -> vec3<f32>
     if r.y >= 0.0 && cloud_dome.drift.z > 0.5 {
         let muv = mountain_map_uv(r);
         if muv.z > 0.5 {
-            let m = textureSampleLevel(mountain_map, mountain_map_sampler, muv.xy, 0.0);
+            // К краям сектора панорамы отражение гор гаснет: обрыв сектора ложился на воду
+            // ровной вертикальной границей (слева — тёмное отражение, справа — небо).
+            let fade = 1.0 - smoothstep(0.7, 1.0, abs(muv.x - 0.5) * 2.0);
+            let m = textureSampleLevel(mountain_map, mountain_map_sampler, muv.xy, 0.0) * fade;
             col = col * (1.0 - m.a) + m.rgb * 2.0;
         }
     }

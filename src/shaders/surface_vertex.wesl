@@ -121,7 +121,13 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         // остаток у края купола режет фрагментный шейдер.
         var cell = 2.0;
 @if(VERTEX_UVS_A) {
-        cell = vertex.uv.y;
+        cell = floor(vertex.uv.y);
+}
+@if(VERTEX_COLORS) {
+        // Морф к сетке участка на уровень грубее (far_terrain.rs, CDLOD): к дальнему краю
+        // дальности своего уровня узел встаёт на его высоту — на стыке нет щели.
+        let rng = vertex.color.y * cell * 128.0;
+        w.y += vertex.color.x * smoothstep(0.6 * rng, 0.85 * rng, d);
 }
         if far_hidden(w, d, 3.0 * cell + 4.0) {
             w.y -= 400.0;
@@ -156,7 +162,8 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     );
 
 @if(VERTEX_COLORS)
-    out.color = vertex.color;
+    // У дальней земли в цвете вершины — морф (см. выше), сам цвет белый.
+    out.color = select(vertex.color, vec4<f32>(1.0), surface.far.x > 0.5);
 
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)
     // Use vertex_no_morph.instance_index instead of vertex.instance_index to work around a wgpu dx12 bug.

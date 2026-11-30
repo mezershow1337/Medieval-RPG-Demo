@@ -120,18 +120,24 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
     var sink = 0.0;
     if surface.far.x > 0.5 {
-        let w = out.world_position.xyz;
+        var w = out.world_position.xyz;
         let d = length(w - view.world_position.xyz);
         var cell = 2.0;
 @if(VERTEX_UVS_A) {
-        cell = vertex.uv.y;
+        cell = floor(vertex.uv.y);
+}
+@if(VERTEX_COLORS) {
+        // Морф к сетке участка на уровень грубее (far_terrain.rs, CDLOD): к дальнему краю
+        // дальности своего уровня узел встаёт на его высоту — на стыке нет щели.
+        let rng = vertex.color.y * cell * 128.0;
+        w.y += vertex.color.x * smoothstep(0.6 * rng, 0.85 * rng, d);
 }
         if far_hidden(w, d, 3.0 * cell + 4.0) {
             sink = 400.0;
         } else if far_hidden(w, d, -3.0) {
             sink = 0.3 + 0.15 * cell;
         }
-        out.world_position.y -= sink;
+        out.world_position = vec4<f32>(w.x, w.y - sink, w.z, 1.0);
     }
     out.position = position_world_to_clip(out.world_position.xyz);
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
@@ -167,7 +173,8 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 }
 
 @if(VERTEX_COLORS)
-    out.color = vertex.color;
+    // У дальней земли в цвете вершины — морф (см. выше), сам цвет белый.
+    out.color = select(vertex.color, vec4<f32>(1.0), surface.far.x > 0.5);
 
     // Compute the motion vector for TAA among other purposes. For this we need
     // to know where the vertex was last frame.

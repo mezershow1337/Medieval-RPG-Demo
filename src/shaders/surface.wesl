@@ -752,13 +752,13 @@ fn far_plain(wp: vec3<f32>, n: vec3<f32>, base_a: vec3<f32>, base_b: vec3<f32>, 
 // высоте серее; на пологом выше снеговой линии — снег пятнами, выше — сплошной; ниже границы
 // леса вдали (где деревьев уже не рисуют) — тёмный полог бора, вблизи под деревьями — хвоя.
 // `forest` — густота леса из меша (та же, по которой растут деревья вокруг игрока).
-fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32, snow_s: Photo, rock_s: Photo) {
+fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32, snow_s: Photo, rock_s: Photo, macro_s: Photo) {
     let d = length(view.world_position.xyz - wp);
     let slope = 1.0 - clamp(n.y, 0.0, 1.0);
     let p = wp.xz;
     let y = wp.y;
     let fold = fbm_aa(p / 700.0);
-    let line = 1650.0 + (fold - 0.47) * 520.0;
+    let line = 1950.0 + (fold - 0.47) * 520.0;
     let veg = 1.0 - smoothstep(0.31, 0.5, slope);
     let alp = smoothstep(line - 150.0, line + 250.0, y + (fbm_aa(p * 0.01) - 0.47) * 220.0);
     let high = smoothstep(line + 450.0, line + 1100.0, y + (fbm_aa(p * 0.006 + vec2<f32>(3.1, 0.4)) - 0.47) * 400.0);
@@ -785,10 +785,16 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     let slate = retint(rock_s.albedo, vec3<f32>(0.078, 0.073, 0.062), vec3<f32>(0.15, 0.148, 0.142), 1.0) * mix(0.8, 1.15, fbm_aa(vec2<f32>((wp.x + wp.z) * 0.03, wp.y * 0.4)));
     a = mix(a, mix(vec3<f32>(lum) * vec3<f32>(0.97, 1.0, 1.04), slate, 0.7), up_k * 0.85);
     (*ph).n = normalize(mix((*ph).n, rock_s.n, up_k * 0.6));
+    // Крупный рисунок скалы (то же фото сланца в масштабе 60 м): вдали на крутом видны
+    // трещины, кулуары и уступы, а не ровная серая заливка; на лугах — лёгкая пестрота.
+    let mlum = dot(macro_s.albedo, vec3<f32>(0.3, 0.59, 0.11)) / 0.074;
+    a *= mix(1.0, clamp(mlum, 0.5, 1.6), rockish * 0.8);
+    a *= mix(1.0, clamp(mlum, 0.75, 1.3), veg * 0.35);
+    (*ph).n = normalize(mix((*ph).n, macro_s.n, rockish * 0.7));
     // Снег.
-    // Снеговая линия — выше границы леса и альпийских лугов (около 2,3 км, где по складкам
+    // Снеговая линия — выше границы леса и альпийских лугов (около 2,5 км, где по складкам
     // ниже, где выше): склоны под вершинами — луг, щебень и скала, снег — на верхах.
-    let sn_line = 2250.0 + (fold - 0.47) * 700.0 + (fbm_aa(p * 0.004 + vec2<f32>(7.7, 2.2)) - 0.47) * 360.0;
+    let sn_line = 2500.0 + (fold - 0.47) * 700.0 + (fbm_aa(p * 0.004 + vec2<f32>(7.7, 2.2)) - 0.47) * 360.0;
     let alt = smoothstep(sn_line, sn_line + 650.0, y);
     let blot = fbm_aa(p * 0.03 + vec2<f32>(1.3, 5.1)) * 0.6 + fbm_aa(p * 0.13) * 0.4;
     let hold = 1.0 - smoothstep(0.4, 0.7, slope + (blot - 0.47) * 0.3 - alt * 0.12);
@@ -818,6 +824,49 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
 }
 
 @if(!PREPASS_PIPELINE)
+// Насколько солнце низко (0 — день, 1 — у горизонта; ночью — 0): закат, утро.
+fn far_sun_low() -> f32 {
+    if lights.n_directional_lights == 0u {
+        return 0.0;
+    }
+    let ly = lights.directional_lights[0].direction_to_light.y;
+    return (1.0 - smoothstep(0.08, 0.38, ly)) * smoothstep(-0.12, -0.02, ly);
+}
+
+@if(!PREPASS_PIPELINE)
+// Тень гор на дальней земле: с участком запечён угол горизонта к утреннему и вечернему
+// солнцу (far_terrain.rs, uv_b), и если солнце ниже его — прямого света нет, остаётся небо.
+// Так на закате подножия и восточные склоны уходят в тень раньше вершин.
+fn far_light(c: vec4<f32>, N: vec3<f32>, hzv: vec2<f32>, wp: vec3<f32>) -> vec4<f32> {
+    if lights.n_directional_lights == 0u {
+        return c;
+    }
+    let L = lights.directional_lights[0].direction_to_light;
+    let lxz = max(length(L.xz), 1e-3);
+    // 1 — солнце на западе (вечер), 0 — на востоке.
+    let t = clamp(0.5 - 0.5 * L.x / lxz, 0.0, 1.0);
+    let h = mix(hzv.y, hzv.x, t) * 4.0;
+    let e = asin(clamp(L.y, -1.0, 1.0));
+    // Горизонт запечён к низкому солнцу; высокое (днём) горы не закрывают — там тень дают
+    // сами склоны и карта теней.
+    let lit = mix(1.0, smoothstep(h - 0.03, h + 0.03, e), 1.0 - smoothstep(0.3, 0.5, L.y));
+    let nl = max(dot(N, L), 0.0);
+    // Доля прямого света в цвете (небо даёт остальное).
+    let fd = nl / (nl + 0.3);
+    var rgb = c.rgb * (1.0 - fd * (1.0 - lit));
+    // Вдали свет и тень на склонах — как видит глаз, а не плоский PBR: на закате освещённые
+    // склоны тёплые, розово-оранжевые (и снег розовеет), теневые — глубокие сине-сизые;
+    // днём — просто плотнее светотень, чтобы хребет не был серой заливкой.
+    let kd = smoothstep(300.0, 2500.0, length(view.world_position.xyz - wp));
+    let low = far_sun_low();
+    let sl = smoothstep(0.03, 0.45, nl) * lit;
+    let dusk = mix(vec3<f32>(0.46, 0.52, 0.8), vec3<f32>(1.5, 1.0, 0.8), sl);
+    let day = vec3<f32>(mix(0.8, 1.07, smoothstep(0.05, 0.6, nl) * lit));
+    rgb *= mix(vec3<f32>(1.0), mix(day, dusk, low), kd * mix(0.75, 0.9, low));
+    return vec4<f32>(rgb, c.a);
+}
+
+@if(!PREPASS_PIPELINE)
 // Воздушная перспектива дальней земли: до купола — та же дымка, что у всего уровня; дальше
 // свет гаснет в воздухе по его плотности (у моря гуще, к вершинам реже): подножия гор тонут
 // в голубоватой дымке, а снежные вершины видны чисто — как на горизонте.
@@ -840,8 +889,12 @@ fn far_haze(c: vec4<f32>, wp: vec3<f32>, frag: vec2<f32>) -> vec4<f32> {
             dens = h * (exp(-y0 / h) - exp(-y1 / h)) / dy;
         }
         // Пробег света — по концу дымки уровня (она идёт по погоде).
-        let tau = (d - d0) * dens / (max(fog.be.y, 50.0) * surface.far.w);
-        col = vec4<f32>(mix(col.rgb, hz, 1.0 - exp(-tau)), col.a);
+        // На закате воздух прозрачнее белёсой дневной дымки и темнее: горы не тонут в молоке,
+        // а уходят в сизую тень.
+        let low = far_sun_low();
+        let tau = (d - d0) * dens / (max(fog.be.y, 50.0) * surface.far.w) * mix(1.0, 0.5, low);
+        let hz_c = mix(hz, hz * vec3<f32>(0.62, 0.64, 0.82), low * 0.7);
+        col = vec4<f32>(mix(col.rgb, hz_c, 1.0 - exp(-tau)), col.a);
     }
 }
     return col;
@@ -1316,6 +1369,13 @@ fn fragment(
                 // фото снега и сланца (слои snow, alprock в surface_layers.rs), вдали — их средний цвет.
                 var snow_s: Photo;
                 var rock_s: Photo;
+                // Крупный рисунок скалы — в двух масштабах (60 и 170 м, со сдвигом), чтобы на
+                // склонах не проступал повтор одного фото пятнами.
+                let macro_a = photo_triplanar(40, 40, 1.0 / 60.0, 1.0 / 60.0, wp, n, 0.0);
+                let macro_b = photo_triplanar(40, 40, 1.0 / 170.0, 1.0 / 170.0, wp.zyx + vec3<f32>(37.0, 0.0, 91.0), n.zyx, 0.0);
+                var macro_s = macro_a;
+                macro_s.albedo = sqrt(macro_a.albedo * macro_b.albedo);
+                macro_s.n = normalize(macro_a.n + macro_b.n.zyx);
                 if surface.far.x < 1.5 {
                     snow_s = photo_top(39, 1.0 / 3.0, wp, n, relief, 1.0);
                     rock_s = photo_triplanar(40, 40, 1.0 / 5.0, 1.0 / 5.0, wp * 0.5, n, relief);
@@ -1327,7 +1387,7 @@ fn fragment(
                     rock_s.n = n;
                     rock_s.rough = 0.9;
                 }
-                far_alpine(&ph, wp, n, far_forest, snow_s, rock_s);
+                far_alpine(&ph, wp, n, far_forest, snow_s, rock_s, macro_s);
                 // Дальнее море (дальше сетки воды, 2,5 км от камеры): дно дальней земли там
                 // поднято под самую воду (far_terrain.rs), и рисуем его гладью — тёмной, с
                 // отражением неба и бликом солнца.
@@ -1516,8 +1576,23 @@ fn fragment(
     out = deferred_output(in, pbr_input);
 } @else {
     pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill);
+    if surface.far.x > 0.5 {
+        // На низком солнце свет неба на дальних горах слабее: теневые склоны глубже, а не
+        // белёсые (на закате и днём освещённое и теневое должны различаться).
+        pbr_input.diffuse_occlusion *= mix(0.85, 0.5, far_sun_low());
+@if(VERTEX_UVS_A) {
+        // Складки рельефа (запечены в участок, far_terrain.rs `cavity`): в кулуарах и лощинах
+        // неба видно меньше, гребни открыты — так хребет читается и в тени, и вдали.
+        let cav = fract(in.uv.y) / 0.98 * 1.25;
+        pbr_input.diffuse_occlusion *= cav;
+        pbr_input.material.base_color = vec4<f32>(pbr_input.material.base_color.rgb * mix(1.0, cav, 0.45), 1.0);
+}
+    }
     out.color = apply_pbr_lighting(pbr_input);
     if surface.far.x > 0.5 {
+@if(VERTEX_UVS_B) {
+        out.color = far_light(out.color, pbr_input.N, in.uv_b, wp);
+}
         out.color = far_haze(out.color, wp, in.position.xy);
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);

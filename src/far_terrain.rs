@@ -36,7 +36,7 @@ const LEVELS: u8 = 10;
 const ORIGIN: Vec2 = Vec2::new(-65536.0, -57344.0);
 /// Участок делится, пока камера ближе `SPLIT` его сторон: клетка выходит на экране не крупнее
 /// нескольких точек.
-const SPLIT: f32 = 2.3;
+const SPLIT: f32 = 2.6;
 /// Дальше этого земли нет (как у панорамы: луч кончался на 42 км).
 pub const FAR_RADIUS: f32 = 44000.0;
 /// Участки до этого уровня рисуются фотоматериалом, дальше — дешёвой раскраской.
@@ -146,6 +146,8 @@ struct FarTerrain {
     /// Где была камера при последнем выборе участков.
     eye: Vec3,
     dome: f32,
+    /// С каким SPLIT построены участки.
+    split: f32,
 }
 
 /// Метка участка дальней земли (для отсечения по направлению взгляда).
@@ -163,7 +165,7 @@ pub fn far_flags(mode: f32, dome: f32) -> Vec4 {
 /// идёт по погоде): в ясный день даль прозрачна на десятки километров, в дымку и дождь горы
 /// тонут быстрее.
 fn haze_path() -> f32 {
-    5.4
+    7.0
 }
 
 /// Насколько подробно рисовать: (дальность, делить участок ближе стольких его сторон,
@@ -222,6 +224,18 @@ fn drive(
         state.dome = dome;
     }
     let (radius, split, photo_levels, shadow_levels) = detail(&settings);
+    // Морф участков рассчитан на свой SPLIT: сменился — строим заново.
+    if (state.split - split).abs() > 1e-3 {
+        for (_, b) in state.built.drain() {
+            if let Some(e) = b.entity {
+                commands.entity(e).despawn();
+            }
+        }
+        state.tasks.clear();
+        state.shown.clear();
+        state.split = split;
+        state.eye = Vec3::splat(f32::MAX);
+    }
 
     // Готовые участки забираем.
     let ready: Vec<(Key, Mesh)> = state.tasks.iter_mut().filter_map(|(k, t)| block_on(future::poll_once(t)).map(|m| (*k, m))).collect();
@@ -248,7 +262,7 @@ fn drive(
     missing.sort_by(|a, b| (rect_distance(p, *a) / a.size()).total_cmp(&(rect_distance(p, *b) / b.size())));
     let pool = AsyncComputeTaskPool::get();
     for k in missing.into_iter().take(MAX_TASKS.saturating_sub(state.tasks.len())) {
-        state.tasks.insert(k, pool.spawn(async move { chunk_mesh(k) }));
+        state.tasks.insert(k, pool.spawn(async move { chunk_mesh(k, split) }));
     }
     // Что показывать: готовые нужные, а вместо ещё не готовых — то, что уже стояло на их месте.
     let mut show: HashSet<Key> = want.iter().copied().filter(|k| state.built.contains_key(k)).collect();
@@ -259,6 +273,10 @@ fn drive(
                 show.insert(old);
             }
         }
+        // Пока старый участок стоит вместо недостроенных, уже готовые внутри него не показываем:
+        // замена — разом, иначе два слоя земли разной подробности торчат друг из друга стенками.
+        let kept: Vec<Key> = show.iter().copied().filter(|k| !want.contains(k)).collect();
+        show.retain(|k| !want.contains(k) || !kept.iter().any(|o| o.overlaps(*k)));
     }
     // Убираем лишнее, ставим новое.
     let photo = state.photo.clone().unwrap();
@@ -348,9 +366,48 @@ pub fn far_active() -> bool {
     crate::level::active() == crate::level::LevelKind::Chersonesus && !far_disabled() && FAR_ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Откуда светит низкое солнце утром и вечером (world_clock: +X — восток, −Z — север;
+/// летом восход и закат — чуть севернее востока и запада). По ним считается, закрыт ли
+/// склон от солнца горами; днём солнце высоко, и тень дают сами склоны.
+const SUN_WEST: Vec2 = Vec2::new(-0.971, -0.239);
+const SUN_EAST: Vec2 = Vec2::new(0.971, -0.239);
+/// Узлов сетки горизонта на сторону участка (между ними — по билинейной).
+const HZ_GRID: usize = 9;
+
+/// Угол горизонта (рад) из точки `p` высоты `y` в сторону `dir`: насколько высоко над ней
+/// встают горы. Шаги растут от шага сетки до ~25 км.
+pub fn horizon(p: Vec2, y: f32, dir: Vec2, s: f32) -> f32 {
+    let mut best = -0.08f32;
+    let mut t = (s * 2.0).max(6.0);
+    while t < 25000.0 {
+        let q = p + dir * t;
+        let h = crate::level::height_lod(q.x, q.y, t * 0.08).max(crate::level::WATER_Y);
+        best = best.max(((h - y) / t).atan());
+        t *= 1.4;
+    }
+    best
+}
+
+/// Затенённость складки рельефа вокруг точки (0..1 — доля от 1,25): насколько земля вокруг
+/// выше неё (кулуар, лощина — темнее) или ниже (гребень — чуть светлее), в двух масштабах.
+fn cavity(p: Vec2, y: f32, s: f32) -> f32 {
+    let mut c = 0.0;
+    for r in [(s * 4.0).max(30.0), (s * 16.0).max(120.0)] {
+        let mut m = 0.0;
+        for k in 0..8 {
+            let a = k as f32 * std::f32::consts::FRAC_PI_4 + 0.3;
+            let q = p + Vec2::new(a.cos(), a.sin()) * r;
+            m += crate::level::height_lod(q.x, q.y, r * 0.25).max(crate::level::WATER_Y);
+        }
+        c += (m / 8.0 - y) / r;
+    }
+    let shade = 1.0 - 0.55 * (c * 1.4).clamp(0.0, 1.0) + 0.15 * (-c * 1.4).clamp(0.0, 1.0);
+    shade / 1.25
+}
+
 /// Меш участка: сетка (CELLS+1)² узлов по аналитической высоте, нормали по соседям и «юбка»
 /// по краю (стенка вниз): на стыке участков разной подробности не видно щелей.
-fn chunk_mesh(k: Key) -> Mesh {
+fn chunk_mesh(k: Key, split: f32) -> Mesh {
     let n = CELLS + 1;
     let s = k.spacing();
     let o = k.min();
@@ -368,6 +425,64 @@ fn chunk_mesh(k: Key) -> Mesh {
         }
     }
     let at = |i: usize, j: usize| h[(j + 1) * w + (i + 1)];
+    // Горизонт к вечернему и утреннему солнцу — на редкой сетке: по нему склоны и подножия
+    // уходят в тень гор раньше вершин (surface.wesl).
+    let g = (CELLS / (HZ_GRID - 1)) as f32;
+    let mut hz = vec![Vec2::ZERO; HZ_GRID * HZ_GRID];
+    let mut cav = vec![1.0f32; HZ_GRID * HZ_GRID];
+    for gj in 0..HZ_GRID {
+        for gi in 0..HZ_GRID {
+            let (i, j) = ((gi as f32 * g) as usize, (gj as f32 * g) as usize);
+            let p = Vec2::new(o.x + i as f32 * s, o.y + j as f32 * s);
+            let y = at(i, j) + 1.0;
+            hz[gj * HZ_GRID + gi] = Vec2::new(horizon(p, y, SUN_WEST, s), horizon(p, y, SUN_EAST, s));
+            cav[gj * HZ_GRID + gi] = cavity(p, y - 1.0, s);
+        }
+    }
+    let hz_at = |i: usize, j: usize| {
+        let (fx, fz) = (i as f32 / g, j as f32 / g);
+        let (gi, gj) = ((fx as usize).min(HZ_GRID - 2), (fz as usize).min(HZ_GRID - 2));
+        let (tx, tz) = (fx - gi as f32, fz - gj as f32);
+        let a = hz[gj * HZ_GRID + gi].lerp(hz[gj * HZ_GRID + gi + 1], tx);
+        let b = hz[(gj + 1) * HZ_GRID + gi].lerp(hz[(gj + 1) * HZ_GRID + gi + 1], tx);
+        a.lerp(b, tz)
+    };
+    let cav_at = |i: usize, j: usize| {
+        let (fx, fz) = (i as f32 / g, j as f32 / g);
+        let (gi, gj) = ((fx as usize).min(HZ_GRID - 2), (fz as usize).min(HZ_GRID - 2));
+        let (tx, tz) = (fx - gi as f32, fz - gj as f32);
+        let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let a = l(cav[gj * HZ_GRID + gi], cav[gj * HZ_GRID + gi + 1], tx);
+        let b = l(cav[(gj + 1) * HZ_GRID + gi], cav[(gj + 1) * HZ_GRID + gi + 1], tx);
+        l(a, b, tz)
+    };
+    // Морф к участку на уровень грубее (как в CDLOD): у дальнего края своей дальности узлы
+    // плавно встают на его сетку (чётные — на его высоты, нечётные — на его рёбра), и на стыке
+    // с грубым соседом нет ни щели, ни стенки «юбки» с растянутой текстурой.
+    let half = CELLS / 2;
+    let mut ch = vec![0.0f32; (half + 1) * (half + 1)];
+    for cj in 0..=half {
+        for ci in 0..=half {
+            let (x, z) = (o.x + (ci * 2) as f32 * s, o.y + (cj * 2) as f32 * s);
+            ch[cj * (half + 1) + ci] = crate::level::height_lod(x, z, s * 2.0).max(crate::level::WATER_Y - 2.0);
+        }
+    }
+    let cat = |ci: usize, cj: usize| ch[cj * (half + 1) + ci];
+    let coarse = |i: usize, j: usize| -> f32 {
+        let (ci, cj) = (i / 2, j / 2);
+        match (i % 2, j % 2) {
+            (0, 0) => cat(ci, cj),
+            (1, 0) => 0.5 * (cat(ci, cj) + cat(ci + 1, cj)),
+            (0, 1) => 0.5 * (cat(ci, cj) + cat(ci, cj + 1)),
+            _ => {
+                // Середина клетки — на её диагонали (выбор диагонали — как у грубого участка).
+                let (a, b, c2, d) = (cat(ci, cj), cat(ci + 1, cj), cat(ci + 1, cj + 1), cat(ci, cj + 1));
+                if (a - c2).abs() <= (b - d).abs() { 0.5 * (a + c2) } else { 0.5 * (b + d) }
+            }
+        }
+    };
+    let mut col = Vec::with_capacity(n * n + 4 * n);
+    let mut uv_b = Vec::with_capacity(n * n + 4 * n);
     let mut pos = Vec::with_capacity(n * n + 4 * n);
     let mut nrm = Vec::with_capacity(n * n + 4 * n);
     let mut uv = Vec::with_capacity(n * n + 4 * n);
@@ -383,7 +498,15 @@ fn chunk_mesh(k: Key) -> Mesh {
             nrm.push(nn.to_array());
             // UV: x — густота леса (её же берёт лес вокруг игрока), y — шаг сетки.
             let slope = 1.0 - nn.y;
-            uv.push([crate::level::mountains::forest(x, z, y, slope), s]);
+            // В дробной части y — затенённость складок (кулуары темнее, гребни светлее).
+            uv.push([crate::level::mountains::forest(x, z, y, slope), s + cav_at(i, j) * 0.98]);
+            // Цвет вершины шейдер берёт только здесь: x — насколько сдвинуть узел к сетке
+            // грубого участка, y — во сколько сторон участка камера делит участки (SPLIT).
+            col.push([coarse(i, j) - y, split, 0.0, 1.0]);
+            // Второй UV: углы горизонта / 4 (x меньше 0,5 — шейдер берёт из uv_b.x ещё и
+            // номер варианта текстуры, у земли он должен остаться нулём).
+            let hv = hz_at(i, j) * 0.25;
+            uv_b.push([hv.x, hv.y]);
         }
     }
     let mut idx: Vec<u32> = Vec::with_capacity(CELLS * CELLS * 6 + 4 * CELLS * 6);
@@ -407,14 +530,19 @@ fn chunk_mesh(k: Key) -> Mesh {
         (0..n).rev().map(|i| (i, CELLS)).collect(),
         (0..n).rev().map(|j| (0, j)).collect(),
     ];
-    for edge in edges {
+    // Нормаль юбки — наружу по горизонтали: шейдер красит её скалой с боковой проекцией (с
+    // нормалью верха это был луг, растянутый по стенке полосами).
+    let outs = [[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0f32]];
+    for (edge, out_n) in edges.into_iter().zip(outs) {
         let base = pos.len() as u32;
         for &(i, j) in &edge {
             let v = id(i, j) as usize;
             let p = pos[v];
             pos.push([p[0], p[1] - drop, p[2]]);
-            nrm.push(nrm[v]);
+            nrm.push(out_n);
             uv.push(uv[v]);
+            uv_b.push(uv_b[v]);
+            col.push(col[v]);
         }
         for t in 0..edge.len() - 1 {
             let (a, b) = (id(edge[t].0, edge[t].1), id(edge[t + 1].0, edge[t + 1].1));
@@ -427,6 +555,8 @@ fn chunk_mesh(k: Key) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nrm)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, uv_b)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
         .with_inserted_indices(Indices::U32(idx))
 }
 
@@ -464,7 +594,7 @@ mod tests {
     #[test]
     fn chunk_mesh_is_finite() {
         for k in [Key { level: 0, ix: 512, iz: 520 }, Key { level: 4, ix: 33, iz: 34 }, Key { level: 9, ix: 1, iz: 1 }] {
-            let m = chunk_mesh(k);
+            let m = chunk_mesh(k, SPLIT);
             let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
             assert!(p.iter().all(|v| v.iter().all(|c| c.is_finite())));
         }
