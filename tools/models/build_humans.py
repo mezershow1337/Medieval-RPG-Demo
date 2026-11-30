@@ -44,9 +44,13 @@ def srgb(*c):
 def run_shader(shader, P, N, hit):
     """Считает шейдер только в покрытых текселях (их обычно половина) и раскладывает обратно."""
     idx = np.nonzero(hit)
+    global TEXEL_DP
+    di, dj = texel_steps(P, hit)
+    TEXEL_DP = (di[idx][:, None, :], dj[idx][:, None, :])
     photo.set_normals(N[idx][:, None, :])
     out = shader(P[idx][:, None, :], N[idx][:, None, :], hit[idx][:, None])
     photo.set_normals(None)
+    TEXEL_DP = None
     res = {}
     for k, val in out.items():
         val = np.asarray(val, float)
@@ -593,22 +597,60 @@ def belt_shader(P, N, hit):
 
 def mail_shader(P, N, hit):
     """Кольчуга: ряды колец (пространственный узор) + потёртости."""
-    x, y, z = P[..., 0], P[..., 1], P[..., 2]
-    ang = np.arctan2(x, z)
-    r = np.hypot(x, z)
-    u = ang * np.maximum(r, 0.05) / 0.009
-    v = y / 0.0075
-    row = np.floor(v)
-    uu = u + 0.5 * (row % 2)
-    fu = (uu % 1.0) - 0.5
-    fv = (v % 1.0) - 0.5
-    d = np.hypot(fu, fv * 1.3)
-    ring = smooth(0.22, 0.32, d) * smooth(0.55, 0.42, d)
+    def cyl(Q):
+        """Развёртка по обхвату тела: ряды колец идут по высоте (бока, грудь, спина)."""
+        # По обхвату — угол на постоянном радиусе: с настоящим радиусом точки ряды съезжали
+        # на каждом сантиметре подъёма груди к вороту (сдвиг ~1 кольцо на см) и шли волнами.
+        x, y, z = Q[..., 0], Q[..., 1], Q[..., 2]
+        return np.arctan2(x, z) * 0.15 / 0.009, y / 0.0075
+
+    def top(Q):
+        """Сверху (плечи, скаты груди): по высоте там ряды растянулись бы в полосы."""
+        return Q[..., 0] / 0.009, Q[..., 2] / 0.0075
+
+    def rings(coords):
+        def f(Q):
+            u, v = coords(Q)
+            row = np.floor(v)
+            uu = u + 0.5 * (row % 2)
+            fu = (uu % 1.0) - 0.5
+            fv = (v % 1.0) - 0.5
+            d = np.hypot(fu, fv * 1.3)
+            return smooth(0.22, 0.32, d) * smooth(0.55, 0.42, d)
+        return f
+
+    def density(coords):
+        """Сколько колец на тексель (половинной текстуры)."""
+        if TEXEL_DP is None:
+            return 0.0
+        u0, v0 = coords(P)
+        per = 0.0
+        for d in TEXEL_DP:
+            u1, v1 = coords(P + d)
+            du = np.abs(u1 - u0)
+            du = np.where(du > 5, 0.0, du)  # шов arctan2 сзади
+            per = np.maximum(per, np.maximum(du, np.abs(v1 - v0)))
+        return 2.0 * per
+
+    # Кольца в двух развёртках, смешанных по наклону поверхности (как трипланар): иначе на
+    # плечах и верху груди ряды растягиваются и дают полосы, похожие на муар.
+    w_top = smooth(0.5, 0.8, np.abs(N[..., 1]))
+    # Кольцо — 5–16 текселей, а игра на средних настройках берёт текстуру вдвое меньше
+    # (settings::texture_cap): точечная выборка дала бы полосы муара, поэтому узор сглажен по
+    # окну в 3 текселя, а где колец на тексель всё же слишком много — уходит в средний тон.
+    ring = 0.0
+    for coords, w in ((cyl, 1 - w_top), (top, w_top)):
+        r = supersampled(rings(coords), P, 6, 3.0)
+        r = 0.39 + (r - 0.39) * smooth(0.32, 0.2, density(coords))
+        ring = ring + w * r
     rust = fbm(P, 25.0, 3, 41)
-    col = srgb(0.5, 0.5, 0.52) * (0.35 + 0.75 * ring)[..., None]
+    col = srgb(0.46, 0.46, 0.47) * (0.5 + 0.5 * ring)[..., None]
     col = col * (1 - 0.35 * smooth(0.55, 0.8, rust)[..., None]) + srgb(0.35, 0.2, 0.1) * 0.35 * smooth(0.55, 0.8, rust)[..., None]
-    metal = 0.9 * ring + 0.1
-    return {"color": col, "rough": 0.45 + 0.3 * (1 - ring) + 0.2 * rust, "metal": metal, "height": ring * 2.0}
+    # Гладкий металл с резким рельефом колец ловит небо случайными бликами и рябит вдали
+    # (мипы усредняют нормали, но не повышают шероховатость) — поэтому кольца матовее,
+    # а рельеф мягче.
+    metal = 0.45 * ring + 0.15
+    return {"color": col, "rough": 0.62 + 0.2 * (1 - ring) + 0.12 * rust, "metal": metal, "height": ring * 2.0}
 
 
 def lamellar_shader(P, N, hit):
@@ -746,6 +788,55 @@ def make_skirt(bld, hem, off, narrow=0.78):
     return part
 
 
+def tunic_parts(bld, style):
+    """Верх (с рукавами до запястья) и юбка туники кроя style."""
+    wrist_y = bld.rig.rest_world()[B["hand_r"]][1, 3]
+
+    def collar(c, r):
+        return c[1] > 1.5 or (c[1] > 1.43 and abs(c[0]) < r and c[2] > -0.11 and c[2] < 0.06)
+
+    sleeves_to = wrist_y + 0.01
+    part = bld.extract("helper-tights", lambda c: c[1] > 0.84 and not collar(c, 0.068) and (c[1] > sleeves_to or abs(c[0]) < 0.15), uv_box=True)
+    top = bld.shell(part, lambda r: 0.009 + 0.012 * smooth(1.1, 0.88, r[:, 1]), 3)
+    sk = make_skirt(bld, 0.5 if style != "goth" else 0.53, 0.012)
+    return top, sk
+
+
+TEXEL_DP = None  # (dP/di, dP/dj) покрытых текселей текущего запекания — для сглаживания узоров
+
+
+def texel_steps(P, hit):
+    """Шаг поверхности (м) на один тексель по строкам и столбцам, без скачков на краях островов."""
+    def step(axis):
+        fwd = np.roll(P, -1, axis) - P
+        bwd = P - np.roll(P, 1, axis)
+        okf = hit & np.roll(hit, -1, axis)
+        okb = hit & np.roll(hit, 1, axis)
+        d = np.where(okf[..., None], fwd, np.where(okb[..., None], bwd, 0.0))
+        # Шаг больше 5 см — это соседний остров развёртки, а не поверхность.
+        bad = np.linalg.norm(d, axis=-1) > 0.05
+        d[bad] = 0.0
+        return d
+    return step(0), step(1)
+
+
+def supersampled(fn, P, n=4, width=1.0):
+    """Среднее fn(P) по n×n точкам на width×width текселей вокруг текселя (веса — «шатёр»):
+    узор мельче текселя не даёт муара. width > 1 — сглаживание с запасом: игра на средних
+    настройках берёт текстуру вдвое меньше (settings::texture_cap), и узор там должен выжить."""
+    if TEXEL_DP is None:
+        return fn(P)
+    di, dj = TEXEL_DP
+    acc, tot = 0.0, 0.0
+    for a in range(n):
+        for b in range(n):
+            oa, ob = (a + 0.5) / n - 0.5, (b + 0.5) / n - 0.5
+            w = (1 - abs(oa)) * (1 - abs(ob))
+            acc = acc + w * fn(P + width * (oa * di + ob * dj))
+            tot += w
+    return acc / tot
+
+
 def build():
     bld = Builder()
     rig = bld.rig
@@ -864,14 +955,17 @@ def build():
     import chlamys  # noqa: E402
 
     for style in ("byz", "goth", "kaftan", "court"):
-        sleeves_to = wrist_y + 0.01
-        top = tights(lambda c: c[1] > 0.84 and not collar(c, 0.068) and (c[1] > sleeves_to or abs(c[0]) < 0.15), lambda r: 0.009 + 0.012 * smooth(1.1, 0.88, r[:, 1]), 3)
-        sk = skirt(0.5 if style != "goth" else 0.53, 0.012)
+        top, sk = tunic_parts(bld, style)
         # Придворная туника — новая, сразу в 1024 (правило владельца: новые текстуры 1024).
         size = TEX if style == "court" else TEX_HI
         sh = chlamys.court_tunic_shader(wool, srgb, size) if style == "court" else tunic_shader(style)
-        m_top = bld.material(f"tunic_{style}", bld.bake(top, size, sh), normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
-        m_sk = bld.material(f"tunic_{style}.skirt", bld.bake(sk, size, sh), normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
+        t_top, t_sk = bld.bake(top, size, sh), bld.bake(sk, size, sh)
+        if style == "court":
+            # Тени складок под хламидой и у пояса — запечены в Blender.
+            t_top = chlamys.apply_ao(t_top, chlamys.load_ao("tunic_court_ao.png", size), 0.6)
+            t_sk = chlamys.apply_ao(t_sk, chlamys.load_ao("tunic_court_skirt_ao.png", size), 0.85)
+        m_top = bld.material(f"tunic_{style}", t_top, normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
+        m_sk = bld.material(f"tunic_{style}.skirt", t_sk, normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
         bld.emit(f"tunic.{style}", [(top, m_top), (sk, m_sk)])
 
     # Хламида комита поверх туники.
@@ -901,8 +995,8 @@ def build():
     # Кольчуга: до середины бедра, короткие рукава.
     mail_top = tights(lambda c: c[1] > 0.9 and not collar(c, 0.074) and (abs(c[0]) < 0.15 or c[1] > 1.17), lambda r: 0.02 + 0.006 * smooth(1.1, 0.9, r[:, 1]), 3)
     mail_sk = skirt(0.66, 0.024, 0.85)
-    bld.emit("mail", [(mail_top, bld.material("mail", bld.bake(mail_top, TEX_HI, mail_shader), normal_strength=4.0)),
-                      (mail_sk, bld.material("mail.skirt", bld.bake(mail_sk, TEX_HI, mail_shader), normal_strength=4.0, double=True))])
+    bld.emit("mail", [(mail_top, bld.material("mail", bld.bake(mail_top, TEX_HI, mail_shader), normal_strength=1.3)),
+                      (mail_sk, bld.material("mail.skirt", bld.bake(mail_sk, TEX_HI, mail_shader), normal_strength=1.3, double=True))])
 
     # Ламелляр: корпус и юбка из пластин, плечи — кожаные.
     lam_top = tights(lambda c: c[1] > 0.93 and not collar(c, 0.085) and (abs(c[0]) < 0.17 or c[1] > 1.3), lambda r: 0.03 + 0.008 * smooth(1.1, 0.95, r[:, 1]), 4)

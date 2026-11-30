@@ -14,6 +14,8 @@ VI века: длинная белая хламида до икр, правая 
 бёдра. Цели формы (худой/полный) берутся с той вершины тела, что держит ткань на этой высоте.
 """
 
+import os
+
 import numpy as np
 
 import bake
@@ -21,6 +23,44 @@ import geom
 import glbwrite
 from bake import fbm, smooth
 from humanrig import B, BONES
+
+# Что сделано в Blender на ПК владельца (tools/models/blender/chlamys_cloth.py): драпировка
+# хламиды симуляцией ткани по телу и запечённые тени складок (AO) хламиды и туники.
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+
+
+def load_drape():
+    """Позиции лица плаща после симуляции ткани в Blender (ROWS×COLS×3, поза покоя) или None."""
+    path = os.path.join(DATA, "chlamys_drape.npy")
+    if not os.path.exists(path):
+        return None
+    d = np.load(path).astype(float)
+    return d.reshape(ROWS, COLS, 3) if d.size == ROWS * COLS * 3 else None
+
+
+def load_ao(name, size):
+    """Запечённая в Blender карта затенения (AO) в развёртке детали, (size, size) 0..1, или None."""
+    path = os.path.join(DATA, name)
+    if not os.path.exists(path):
+        return None
+    from PIL import Image
+
+    im = Image.open(path).convert("L").resize((size, size), Image.LANCZOS)
+    return np.asarray(im, float) / 255.0
+
+
+def apply_ao(tex, ao, strength=1.0, floor=0.4):
+    """Затенение складок: темнее цвет, глубже рельеф во впадинах. floor — самая глубокая тень:
+    AO запечено в позе покоя, а в движении ткань раскрывается, чёрных пятен быть не должно."""
+    if ao is None:
+        return tex
+    a = 1.0 - strength * (1.0 - np.maximum(ao, floor))
+    tex = dict(tex)
+    tex["color"] = tex["color"] * a[..., None]
+    if "height" in tex:
+        tex["height"] = tex["height"] + 0.6 * (a[..., None] if tex["height"].ndim == 3 else a)
+    return tex
+
 
 # Ось, вокруг которой считаются углы (θ = 0 — вперёд, −Z; 90° — вправо, +X).
 AXIS_Z = 0.0
@@ -43,8 +83,9 @@ def half_open(y):
 
 
 def hem_y(th):
-    """Подол: сзади ниже (до середины икры), спереди чуть выше."""
-    return 0.31 + 0.035 * np.cos(np.radians(th))
+    """Подол: до щиколоток, как у сановников Сан-Витале; спереди чуть выше. Сидя перёд
+    свисает с колен и закрывает голени."""
+    return 0.19 + 0.02 * np.cos(np.radians(th))
 
 
 def top_y(th):
@@ -182,7 +223,7 @@ def body_profile(bld):
     ids, p = ids[keep], p[keep]
     th = theta_of(p[:, 0], p[:, 2])
     r = np.hypot(p[:, 0], p[:, 2] - AXIS_Z)
-    ybins = np.linspace(TOP, 0.25, 200)
+    ybins = np.linspace(TOP, 0.12, 222)
     dy = ybins[0] - ybins[1]
     rad = np.zeros((len(ybins), 360))
     who = np.full((len(ybins), 360), -1)
@@ -283,6 +324,25 @@ def surface(bld):
     return P, th, y, src
 
 
+def keep_hand_room(drape, P, th, y):
+    """В покое игры левая кисть чуть впереди, чем в позе симуляции: где выкройка давала ей
+    запас, ткань после симуляции не должна лечь ближе к оси (иначе пальцы проткнут плащ)."""
+    a = np.radians(th)
+    # Кончики пальцев в покое — у бедра спереди-слева, на 2 см дальше, чем в симуляции.
+    room = smooth(0.2, 0.9, -np.sin(a)) * smooth(-0.4, 0.2, np.cos(a)) * smooth(0.54, 0.7, y) * smooth(1.1, 0.92, y)
+
+    def radial(Q):
+        return np.hypot(Q[..., 0], Q[..., 2] - AXIS_Z)
+    lack = np.maximum(radial(P) + 0.025 - radial(drape), 0.0) * room
+    d = drape.copy()
+    out = np.stack([d[..., 0], np.zeros_like(lack), d[..., 2] - AXIS_Z], -1)
+    out /= np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-9)
+    return d + out * lack[..., None]
+
+
+HAND_L = np.array([-0.185, 0.79, -0.019])  # середина левой кисти в позе покоя игры
+
+
 def weights(P, th):
     """Веса: корпус сверху, таз и бёдра у подола; ткань у левой руки отчасти идёт за рукой.
 
@@ -295,14 +355,17 @@ def weights(P, th):
     # Без руки: корпус сверху, таз и бёдра ниже (как у юбки).
     Wb = np.zeros((n, len(BONES)))
     hip = smooth(1.08, 0.82, y)
-    # За бёдрами идёт только перёд плаща: сзади и с боков ткань висит от таза (иначе сидя
-    # задние полы проворачиваются вместе с бёдрами сквозь сиденье).
+    # За ногами идёт только перёд плаща: сзади и с боков ткань висит от таза (иначе сидя
+    # задние полы проворачиваются вместе с бёдрами сквозь сиденье). Выше колена — за бедром,
+    # ниже — за голенью: сидя перёд ложится на бёдра и свисает с колен, закрывая голени.
     front = smooth(-0.1, 0.6, np.cos(np.radians(th)))
-    legs = 0.6 * smooth(0.85, 0.35, y) * front
+    legs = 0.85 * smooth(0.92, 0.55, y) * front
+    shin = smooth(0.55, 0.42, y)
     Wb[:, B["torso"]] = 1 - hip
     Wb[:, B["pelvis"]] = hip * (1 - legs)
-    Wb[:, B["thigh_r"]] = hip * legs * side
-    Wb[:, B["thigh_l"]] = hip * legs * (1 - side)
+    for bone_t, bone_s, sd in (("thigh_r", "shin_r", side), ("thigh_l", "shin_l", 1 - side)):
+        Wb[:, B[bone_t]] = hip * legs * sd * (1 - shin)
+        Wb[:, B[bone_s]] = hip * legs * sd * shin
     # Рука: плечо — выше локтя (1,12), ниже — предплечье; переход мягкий.
     Wa = np.zeros((n, len(BONES)))
     fore = smooth(1.2, 1.0, y)
@@ -311,6 +374,14 @@ def weights(P, th):
     near_arm = smooth(-0.1, -0.18, x) * smooth(1.42, 1.32, y)
     a = near_arm * (0.75 * smooth(0.55, 1.2, y)) * smooth(0.5, 0.95, y)
     W = (1 - a)[:, None] * Wb + a[:, None] * Wa
+    # Над левой кистью ткань идёт за предплечьем: в покое игры рука висит чуть впереди,
+    # чем в позе симуляции (предплечье согнуто на ~13°, пальцы на 10–13 см впереди), и иначе
+    # кончики пальцев проходят сквозь плащ.
+    hd = np.linalg.norm((P - HAND_L) * np.array([1.0, 0.7, 1.0]), axis=1)
+    wh = smooth(0.26, 0.08, hd) * (1 - a)
+    Wf = np.zeros_like(W)
+    Wf[:, B["forearm_l"]] = 1.0
+    W = (1 - wh)[:, None] * W + wh[:, None] * Wf
     W /= np.maximum(W.sum(1, keepdims=True), 1e-9)
     return W
 
@@ -403,8 +474,16 @@ def build(bld, tex, wool, srgb, morph_names):
     """Придворная туника и хламида (вызывается из build_humans.build)."""
     P, th, y, src = surface(bld)
     rows, cols = ROWS, COLS
-    v, tris, uv, nv = cloth_mesh(P.reshape(-1, 3), rows, cols)
-    W = weights(v, np.r_[th.reshape(-1), th.reshape(-1)])
+    # Узор (таблион) рисуем по исходной выкройке, чтобы складки ткани его не искажали.
+    v_cut, tris, uv, nv = cloth_mesh(P.reshape(-1, 3), rows, cols)
+    drape = load_drape()
+    if drape is not None:
+        print("  хламида: драпировка из Blender")
+        P = keep_hand_room(drape, P, th, y)
+    v, tris2, _, _ = cloth_mesh(P.reshape(-1, 3), rows, cols)
+    tris = tris2
+    th2 = np.r_[th.reshape(-1), th.reshape(-1)]
+    W = weights(v, th2)
     rig = bld.rig
     v_bind = rest_to_bind_lbs(rig, v, W)
     src2 = np.r_[src.reshape(-1), src.reshape(-1)]
@@ -417,7 +496,10 @@ def build(bld, tex, wool, srgb, morph_names):
     from build_humans import Part
 
     part = Part(src2, uv, tris, pos=v_bind, W=W)
-    mat = bld.material("chlamys", bld.bake(part, tex, chlamys_shader(wool, srgb, tex)), normal_strength=1.4, metallic=1.0)
+    W_cut = weights(v_cut, th2)
+    cut = Part(src2, uv, tris, pos=rest_to_bind_lbs(rig, v_cut, W_cut), W=W_cut)
+    tex_c = apply_ao(bld.bake(cut, tex, chlamys_shader(wool, srgb, tex)), load_ao("chlamys_ao.png", tex))
+    mat = bld.material("chlamys", tex_c, normal_strength=1.4, metallic=1.0)
 
     # Фибула — на правом плече у булавки, чуть снаружи ткани.
     i_pin = np.argmin(np.abs(y[:, 0] - (PIN_Y - 0.01)))
