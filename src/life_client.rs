@@ -99,7 +99,6 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     let leather = mat(Color::srgb(0.35, 0.18, 0.1), 0.7, 0.0);
     let wax = mat(Color::srgb(0.2, 0.12, 0.05), 0.5, 0.0);
     let bronze = mat(Color::srgb(0.62, 0.45, 0.24), 0.4, 0.8);
-    let flame = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.6, 0.2), emissive: LinearRgba::rgb(14.0, 6.0, 1.5), unlit: true, ..default() });
     let mut m = |mesh: Mesh| meshes.add(mesh);
     let at = |y: f32| Transform::from_xyz(0.0, y, 0.0);
     use std::collections::HashMap;
@@ -150,10 +149,7 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     );
     parts.insert(Prop::Basket, PropParts(vec![(m(Cylinder::new(0.16, 0.16).into()), wicker.clone(), at(-0.16)), (m(Torus::new(0.006, 0.012).into()), wicker.clone(), at(0.0))]));
     parts.insert(Prop::Cup, PropParts(vec![(m(Cylinder::new(0.04, 0.08).into()), clay.clone(), at(0.03))]));
-    parts.insert(
-        Prop::Torch,
-        PropParts(vec![(m(Cylinder::new(0.02, 0.55).into()), dark_wood.clone(), at(0.05)), (m(Sphere::new(0.07).into()), flame.clone(), at(0.36))]),
-    );
+    // Факел — модель предмета и огонь (torch.rs, вешает night_lights.rs).
     parts.insert(Prop::Book, PropParts(vec![(m(Cuboid::new(0.2, 0.05, 0.26).into()), leather.clone(), Transform::IDENTITY)]));
     parts.insert(
         Prop::Tablet,
@@ -584,6 +580,10 @@ fn drive_residents(
     mut slots: Query<(&mut Transform, &mut Visibility), (With<PropSlot>, Without<ResidentView>)>,
     mood: Option<Res<crate::daylight::CurrentMood>>,
     mut frame: Local<u32>,
+    (others, mut crowd): (
+        Query<&GlobalTransform, (Or<(With<crate::trade_client::MerchantNpc>, With<crate::player::LocalPlayer>, With<crate::client::RemoteActor>)>, Without<ResidentView>)>,
+        Local<Crowd>,
+    ),
 ) {
     *frame = frame.wrapping_add(1);
     let t = time.elapsed_secs();
@@ -613,6 +613,8 @@ fn drive_residents(
     if spots.0.len() != n {
         spots.0 = vec![None; n];
     }
+    // Расталкивание: соседей берём по прошлому кадру, торговцы, игрок и бойцы стоят твёрдо.
+    crowd.rebuild(n, others.iter().map(|g| g.translation()));
     for (r, mut tf, mut vis, children, mut gait, fallen) in &mut people {
         let i = r.index;
         let scale = tf.scale.y;
@@ -636,6 +638,21 @@ fn drive_residents(
         if let Some(spot) = spots.0.get_mut(i) {
             *spot = (!fallen && s.act != Act::Away).then(|| s.pos.xz());
         }
+        let in_crowd = !fallen && s.lie.is_none() && !matches!(s.act, Act::Away | Act::Sleep);
+        crowd.raw[i] = in_crowd.then_some(s.pos);
+        // Сдвиг от соседей: житель по плану мог встать в другого — разводим по кругу, плавно,
+        // и не в стену. Сервер ведёт жителя по плану, сдвиг — только на экране (до полуметра).
+        let nudge = if in_crowd {
+            let want = crowd.push(i, s.pos);
+            let want = if want.length_squared() > 1e-4 && !level.body_is_free(&crate::collision::Body::STANDING, s.pos + Vec3::new(want.x, 0.1, want.y)) { Vec2::ZERO } else { want };
+            let o = &mut crowd.offset[i];
+            *o += (want - *o) * (1.0 - (-4.0 * dt).exp());
+            *o
+        } else {
+            crowd.offset[i] = Vec2::ZERO;
+            Vec2::ZERO
+        };
+        let s = NpcState { pos: s.pos + Vec3::new(nudge.x, 0.0, nudge.y), ..s };
         if fallen {
             continue;
         }
@@ -700,6 +717,87 @@ fn drive_residents(
             }
         }
     }
+}
+
+/// Ближе этого (по горизонтали) двое людей не стоят: житель отходит в сторону.
+const PERSONAL_R: f32 = 0.7;
+/// От торговца, игрока, бойца — чуть дальше (они сами не отходят).
+const FIXED_R: f32 = 0.75;
+/// Дальше этого от своего места по плану житель не отходит.
+const NUDGE_MAX: f32 = 0.6;
+
+/// Кто где стоит в прошлом кадре — для расталкивания жителей.
+#[derive(Default)]
+pub(crate) struct Crowd {
+    /// Место по плану (без сдвига) каждого жителя в толпе.
+    raw: Vec<Option<Vec3>>,
+    /// Сглаженный сдвиг каждого жителя.
+    offset: Vec<Vec2>,
+    grid: std::collections::HashMap<(i32, i32), Vec<usize>>,
+    fixed: Vec<Vec3>,
+}
+
+fn crowd_cell(p: Vec3) -> (i32, i32) {
+    ((p.x / PERSONAL_R).floor() as i32, (p.z / PERSONAL_R).floor() as i32)
+}
+
+impl Crowd {
+    pub(crate) fn rebuild(&mut self, n: usize, fixed: impl Iterator<Item = Vec3>) {
+        self.raw.resize(n, None);
+        self.offset.resize(n, Vec2::ZERO);
+        self.grid.clear();
+        for (i, p) in self.raw.iter().enumerate() {
+            if let Some(p) = p {
+                self.grid.entry(crowd_cell(*p)).or_default().push(i);
+            }
+        }
+        self.fixed.clear();
+        self.fixed.extend(fixed);
+    }
+
+    /// Куда отойти жителю `me`, стоящему (по плану) в `p`: от соседей ближе `PERSONAL_R` —
+    /// каждому на половину нахлёста, от торговцев, игрока и бойцов — на весь.
+    pub(crate) fn push(&self, me: usize, p: Vec3) -> Vec2 {
+        let mut out = Vec2::ZERO;
+        let (cx, cz) = crowd_cell(p);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                for &j in self.grid.get(&(cx + dx, cz + dz)).into_iter().flatten() {
+                    if j == me {
+                        continue;
+                    }
+                    let Some(q) = self.raw[j] else { continue };
+                    if (q.y - p.y).abs() < 1.2 {
+                        out += apart(me, j, p.xz() - q.xz(), PERSONAL_R) * 0.5;
+                    }
+                }
+            }
+        }
+        for q in &self.fixed {
+            if (q.y - p.y).abs() < 1.2 {
+                out += apart(me, usize::MAX, p.xz() - q.xz(), FIXED_R);
+            }
+        }
+        out.clamp_length_max(NUDGE_MAX)
+    }
+}
+
+/// Насколько разойтись, если между двумя `d` (от другого ко мне) меньше `r`. Стоят точка
+/// в точку — расходятся в стороны по номерам (одинаково на всех клиентах).
+fn apart(me: usize, other: usize, d: Vec2, r: f32) -> Vec2 {
+    let len = d.length();
+    if len >= r {
+        return Vec2::ZERO;
+    }
+    let dir = if len > 1e-3 {
+        d / len
+    } else {
+        let (a, b) = (me.min(other), me.max(other));
+        let ang = (a.wrapping_mul(2654435761) ^ b.wrapping_mul(40503)) as f32 * 0.618;
+        let v = Vec2::from_angle(ang);
+        if me < other { v } else { -v }
+    };
+    dir * (r - len)
 }
 
 /// Ближе этого житель виден всегда, куда бы ни смотрела камера: его голос рядом.
@@ -1149,6 +1247,25 @@ mod tests {
         assert!(sees(&cone(Some(Vec3::new(1.0, 0.15, 0.4).normalize())), feet), "тень тянется в кадр");
         // Высокое солнце: тень короткая, в кадр не попадает.
         assert!(!sees(&cone(Some(Vec3::new(0.2, 1.0, 0.1).normalize())), feet));
+    }
+
+    /// Двое, поставленные планом в одну точку, расходятся; соседи на нормальном расстоянии
+    /// стоят на месте; от торговца и игрока житель отходит сам.
+    #[test]
+    fn crowd_pushes_people_apart() {
+        let mut c = Crowd::default();
+        c.raw = vec![Some(Vec3::new(5.0, 0.0, 5.0)), Some(Vec3::new(5.0, 0.0, 5.0)), Some(Vec3::new(8.0, 0.0, 5.0)), Some(Vec3::new(9.0, 0.0, 5.0))];
+        c.rebuild(4, [Vec3::new(20.0, 0.0, 20.2)].into_iter());
+        let a = c.push(0, c.raw[0].unwrap());
+        let b = c.push(1, c.raw[1].unwrap());
+        assert!(a.length() > 0.3 && b.length() > 0.3, "{a} {b}");
+        assert!((a + b).length() < 1e-3, "расходятся в разные стороны: {a} {b}");
+        assert_eq!(c.push(2, c.raw[2].unwrap()), Vec2::ZERO, "в метре друг от друга — стоят");
+        // Житель у торговца (20 см) отходит на весь нахлёст.
+        let near = c.push(9, Vec3::new(20.0, 0.0, 20.0));
+        assert!(near.y < -0.5 && near.length() <= NUDGE_MAX + 1e-4, "{near}");
+        // Этажом выше — не мешает.
+        assert_eq!(c.push(9, Vec3::new(20.0, 3.0, 20.0)), Vec2::ZERO);
     }
 
     #[test]

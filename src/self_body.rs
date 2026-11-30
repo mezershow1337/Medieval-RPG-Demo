@@ -275,7 +275,7 @@ fn animate_self_body(
         let crouch_target = if p.crouching { 1.0 } else { 0.0 };
         b.crouch += (crouch_target - b.crouch) * (1.0 - (-10.0 * dt).exp());
 
-        let (want_hilt, want_dir) = combat::weapon_pose(&f.fighter.action, f.fighter.weapon, now);
+        let (want_hilt, want_dir) = combat::shown_weapon_pose(&f.fighter.action, f.fighter.weapon, f.fighter.has_shield, now);
         let k = 1.0 - (-30.0 * dt).exp();
         let (hilt, dir) = match b.weapon_smooth {
             Some((h, d)) if h.distance(want_hilt) < 0.8 => (
@@ -305,6 +305,8 @@ fn animate_self_body(
             speed: b.speed,
             pitch: p.pitch,
             time: now,
+            // Факела в тени своего тела нет — и рука в тени не поднята.
+            torch: false,
         };
         let (pose, sword_tf) = solve_fighter_body(&f.fighter, hilt, dir, &motion, shield_tf, now);
         // Видимое тело — без наклона головы: взгляд вниз не заваливает грудь под камеру.

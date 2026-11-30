@@ -195,6 +195,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::world_clock::ClockClientPlugin)
         .add_plugins(crate::life_client::LifeClientPlugin)
         .add_plugins(crate::night_lights::NightLightsPlugin)
+        .add_plugins(crate::torch::TorchPlugin)
         .add_plugins(crate::daylight::DaylightPlugin)
         .add_plugins(crate::civil_client::CivilClientPlugin)
         .add_plugins(crate::trade_client::TradeClientPlugin)
@@ -226,7 +227,8 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(ClearColor(Color::srgb(0.55, 0.5, 0.48)))
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.7, 0.72, 0.85), brightness: 250.0, ..default() })
         .add_observer(on_netcode_error)
-        .add_systems(Startup, (level::spawn_level, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Startup, (level::spawn_level, level::spawn_level_props, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Update, level::matte_level_props)
         .add_systems(Update, level::release_meshes_after_start)
         .add_systems(
             Update,
@@ -455,7 +457,7 @@ fn spawn_remote_shield(p: &mut ChildSpawnerCommands, kind: ShieldKind) {
 }
 
 /// Где левая рука держит щит (ремни на обратной стороне).
-const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
+pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
 
 fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot) {
     let pos: Vec3 = snap.pos.into();
@@ -897,9 +899,12 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
     let o = if v.len() == 3 { Vec3::new(v[0], v[1], v[2]) } else { crate::level::place_pos("agora").unwrap_or_default() + Vec3::new(4.0, 0.0, 4.0) };
     let seed: u64 = std::env::var("MRPG_PEOPLE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     use crate::level::Role;
-    // `MRPG_PEOPLE_KOMES=1` — комит Херсона со свитой (щитоносец, секретарь) для снимков одежды.
+    // `MRPG_PEOPLE_KOMES=1` — комит Херсона со свитой (щитоносец, секретарь) для снимков одежды;
+    // `MRPG_PEOPLE_SET=2` — второй ряд ролей (женщины, дети, клир, стража).
     let roles: &[Role] = if std::env::var_os("MRPG_PEOPLE_KOMES").is_some() {
         &[Role::Guardsman, Role::Komes, Role::Secretary]
+    } else if std::env::var("MRPG_PEOPLE_SET").is_ok_and(|v| v == "2") {
+        &[Role::Housewife, Role::Weaver, Role::Cook, Role::Child, Role::Student, Role::Monk, Role::Soldier, Role::Officer]
     } else {
         &[Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant]
     };
@@ -1170,6 +1175,28 @@ pub(crate) struct BodyMotion {
     pub speed: f32,
     pub pitch: f32,
     pub time: f32,
+    /// В левой руке горящий факел (левая рука держит его перед собой).
+    pub torch: bool,
+}
+
+/// Где левая рука держит факел: (кулак, ось древка) в системе бойца (вперёд — −Z).
+/// Чуть впереди и левее груди, голова факела выше плеча; на ходу покачивается.
+pub(crate) fn torch_hold(m: &BodyMotion) -> (Vec3, Vec3) {
+    let eye = 1.65 - 0.6 * m.crouch;
+    let step = m.walk_phase.sin() * m.walk;
+    let grip = Vec3::new(-0.25 + 0.012 * step, eye - 0.43 - 0.012 * (m.walk_phase * 2.0).cos().abs() * m.walk, -0.3);
+    let axis = Vec3::new(-0.08 + 0.02 * step, 1.0, -0.26).normalize();
+    (grip, axis)
+}
+
+impl RemoteActor {
+    pub(crate) fn holds_torch(&self) -> bool {
+        crate::torch::holds_torch(&self.gear)
+    }
+    /// Движение тела для позы (как в `animate_remote`).
+    pub(crate) fn motion(&self, now: f32) -> BodyMotion {
+        BodyMotion { crouch: self.crouch, walk_phase: self.walk_phase, walk: self.walk, speed: self.speed, pitch: self.pitch, time: now + self.id as f32, torch: self.holds_torch() }
+    }
 }
 
 /// Щит на руке: в стойке — перед собой, иначе — у левого бока. Плавно из `from` (доля `k`).
@@ -1212,8 +1239,10 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
     // Меч и щит ставятся как раньше (по ним считается бой), руки тянутся к ним.
     let mut sword_tf = Transform::from_translation(Vec3::Y * (eye - 0.25) + aim * hilt).with_rotation(Quat::from_rotation_arc(Vec3::Y, aim * dir));
     let (right, left) = weapon_grips(fighter.weapon);
+    // Факел в левой руке (если она не на древке и не со щитом).
+    let torch_l = (m.torch && left.is_none() && shield_tf.is_none()).then(|| torch_hold(m));
     // Без оружия и без щита левый кулак тоже поднят (стойка кулачного бойца).
-    let fist_l = (fighter.weapon == WeaponKind::Fists && shield_tf.is_none()).then(|| {
+    let fist_l = (fighter.weapon == WeaponKind::Fists && shield_tf.is_none() && torch_l.is_none()).then(|| {
         let guard = matches!(fighter.action, Action::Windup { .. } | Action::Strike { .. } | Action::Recovery { .. });
         Vec3::Y * (eye - 0.25) + aim * if guard { Vec3::new(-0.16, -0.08, -0.28) } else { Vec3::new(-0.2, -0.18, -0.3) }
     });
@@ -1227,10 +1256,10 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
         lean,
         time: m.time,
         right_grip: Some(sword_tf.transform_point(right)),
-        left_grip: left.map(|l| sword_tf.transform_point(l)).or(shield_tf.map(|s| s.transform_point(SHIELD_GRIP))).or(fist_l),
+        left_grip: left.map(|l| sword_tf.transform_point(l)).or(shield_tf.map(|s| s.transform_point(SHIELD_GRIP))).or(torch_l.map(|t| t.0)).or(fist_l),
         // Кулак обхватывает рукоять/древко по оси оружия, щит — за горизонтальную ручку.
         right_axis: Some(sword_tf.rotation * Vec3::Y),
-        left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
+        left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(torch_l.map(|t| t.1)).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
         sit: 0.0,
         foot_rest: 0.0,
     };
@@ -1304,7 +1333,7 @@ fn animate_remote(
         let crouch_target = if r.crouching { 1.0 } else { 0.0 };
         r.crouch += (crouch_target - r.crouch) * (1.0 - (-10.0 * dt).exp());
 
-        let (want_hilt, want_dir) = combat::weapon_pose(&r.fighter.action, r.fighter.weapon, now);
+        let (want_hilt, want_dir) = combat::shown_weapon_pose(&r.fighter.action, r.fighter.weapon, r.fighter.has_shield, now);
         // Сглаживаем смену фаз (комбо, отбитый удар, снимок сервера пришёл с опозданием).
         let k = 1.0 - (-30.0 * dt).exp();
         let (hilt, dir) = match r.weapon_smooth {
@@ -1338,7 +1367,7 @@ fn animate_remote(
             *shield = shield_pose(&r.fighter.action, r.crouch, *shield, t * 1.5);
             shield_tf = Some(*shield);
         }
-        let motion = BodyMotion { crouch: r.crouch, walk_phase: r.walk_phase, walk: r.walk, speed: r.speed, pitch: r.pitch, time: now + r.id as f32 };
+        let motion = r.motion(now);
         let (solved_pose, sword_tf) = solve_fighter_body(&r.fighter, hilt, dir, &motion, shield_tf, now);
         if let Some(e) = rig_entity
             && let Ok(mut pose) = rigs.get_mut(e)

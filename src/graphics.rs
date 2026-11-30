@@ -962,15 +962,16 @@ pub struct Flicker {
     pub phase: f32,
 }
 
-pub fn spawn_flame(commands: &mut Commands, mesh: Handle<Mesh>, material: Handle<FlameMaterial>, pos: Vec3, out: Vec3, phase: f32) {
-    commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_translation(pos), Billboard, NotShadowCaster, NotShadowReceiver));
-    // Свет чуть отодвинут от стены, чтобы стена освещалась ровнее.
-    let intensity = 45_000.0;
-    commands.spawn((
-        PointLight { color: Color::srgb(1.0, 0.58, 0.28), intensity, range: 13.0, radius: 0.15, shadow_maps_enabled: false, ..default() },
-        Transform::from_translation(pos + out * 0.35 + Vec3::Y * 0.1),
-        Flicker { base: intensity, phase },
-    ));
+/// Настенный факел: огонь факела (torch.rs) на гнезде у верха факела; свет чуть отодвинут
+/// от стены, чтобы стена освещалась ровнее.
+/// `pos` — чаша скобы, `out` — от стены (ноль — факел на столбе). Факел в скобе чуть
+/// отклонён от стены, как его и вставляли, чтобы огонь не лизал кладку.
+pub fn spawn_flame(commands: &mut Commands, cup: Vec3, out: Vec3, phase: f32) {
+    let axis = (Vec3::Y + out * 0.22).normalize();
+    // Кулак модели — в чаше; голова (гнездо огня) — выше по древку.
+    let head = cup + axis * crate::torch::HEAD_ABOVE_GRIP;
+    let fire = crate::torch::TorchFire::new(crate::torch::FireKind::Wall, (phase * 1000.0) as u32).with_light_offset(out * 0.55 - Vec3::Y * 0.22).in_holder(axis);
+    commands.spawn((Transform::from_translation(head), Visibility::default(), fire));
 }
 
 /// Камера, которая сейчас рисует (для снимков `MRPG_CAM` камера игрока выключена — небо и

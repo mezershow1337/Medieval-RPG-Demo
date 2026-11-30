@@ -509,10 +509,23 @@ pub struct Bed {
     pub along: Vec3,
 }
 
+/// Модель обстановки из `assets/models/props/<model>.glb` (сделана в Blender,
+/// `tools/models/build_props.py`): низ модели в `pos`, её ось +X смотрит по `along`,
+/// размеры модели умножаются на `scale` (x — вдоль, z — поперёк). Коллизии — отдельно.
+#[derive(Clone, Copy, Debug)]
+pub struct PropSpec {
+    pub model: &'static str,
+    pub pos: Vec3,
+    pub along: Vec3,
+    pub scale: Vec3,
+}
+
 #[derive(Clone)]
 pub struct Layout {
     /// Постели (на них жители спят ночью, больные лежат в ксеноне).
     pub beds: Vec<Bed>,
+    /// Модели обстановки (рисует клиент, см. [`spawn_level_props`]).
+    pub props: Vec<PropSpec>,
     pub doors: Vec<DoorSpec>,
     pub containers: Vec<ContainerSpec>,
     pub residents: Vec<Resident>,
@@ -766,6 +779,7 @@ impl Opening {
 
 struct Builder {
     beds: Vec<Bed>,
+    props: Vec<PropSpec>,
     doors: Vec<DoorSpec>,
     containers: Vec<ContainerSpec>,
     residents: Vec<Resident>,
@@ -815,6 +829,7 @@ impl Builder {
     fn new() -> Self {
         Self {
             beds: Vec::new(),
+            props: Vec::new(),
             doors: Vec::new(),
             containers: Vec::new(),
             residents: Vec::new(),
@@ -850,6 +865,7 @@ impl Builder {
     fn finish(self) -> Layout {
         let mut layout = Layout {
             beds: self.beds,
+            props: self.props,
             doors: self.doors,
             containers: self.containers,
             residents: self.residents,
@@ -939,6 +955,7 @@ impl Builder {
         let (d0, c0) = (self.doors.len() as u32, self.containers.len() as u32);
         self.doors.extend(t.doors.into_iter().map(|d| DoorSpec { center: pt(d.center), along_x: d.along_x != odd, gate: d.gate.map(|g| GateSpec { inward: dir(g.inward), ..g }), ..d }));
         self.beds.extend(t.beds.into_iter().map(|d| Bed { pos: pt(d.pos), along: dir(d.along) }));
+        self.props.extend(t.props.into_iter().map(|p| PropSpec { pos: pt(p.pos), along: dir(p.along), ..p }));
         self.containers.extend(t.containers.into_iter().map(|c| ContainerSpec { pos: pt(c.pos), ..c }));
         let e0 = self.estates.len() as u16;
         for mut e in t.estates {
@@ -1029,6 +1046,11 @@ impl Builder {
     /// Постель: середина и ось вдоль ложа.
     fn bed(&mut self, pos: Vec3, along: Vec3) {
         self.beds.push(Bed { pos, along });
+    }
+
+    /// Модель обстановки (см. [`PropSpec`]).
+    fn prop(&mut self, model: &'static str, pos: Vec3, along: Vec3, scale: Vec3) {
+        self.props.push(PropSpec { model, pos, along, scale });
     }
 
     /// Дальнейшие декоративные меши относятся к участку карты вокруг точки (x, z).
@@ -1727,12 +1749,52 @@ pub fn npc_spawn_hints() -> Vec<Vec3> {
 }
 
 /// Клиент: создаёт меши, материалы и свет для уровня.
+/// Модели обстановки уровня ([`Layout::props`]): одна загрузка glb на вид, экземпляры делят
+/// меш и текстуры.
+pub fn spawn_level_props(mut commands: Commands, server: Res<AssetServer>) {
+    let mut loaded: HashMap<&'static str, Handle<bevy::world_serialization::WorldAsset>> = HashMap::new();
+    for p in &shared_full().props {
+        let h = loaded.entry(p.model).or_insert_with(|| server.load(GltfAssetLabel::Scene(0).from_asset(format!("models/props/{}.glb", p.model)))).clone();
+        let rot = Quat::from_rotation_arc(Vec3::X, p.along.normalize_or(Vec3::X));
+        commands.spawn((bevy::world_serialization::WorldAssetRoot(h), Transform { translation: p.pos, rotation: rot, scale: p.scale }, LevelProp));
+    }
+}
+
+/// Корень модели обстановки.
+#[derive(Component)]
+pub struct LevelProp;
+
+/// Дерево и ткань не блестят: у материалов из glb отражение по умолчанию как у пластика
+/// (0.5), и в комнате рама койки серебрилась от неба. Подменяем один раз на каждый материал.
+pub fn matte_level_props(
+    mut cache: Local<HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>>,
+    props: Query<(), With<LevelProp>>,
+    parents: Query<&ChildOf>,
+    mut added: Query<(Entity, &mut MeshMaterial3d<StandardMaterial>), Added<MeshMaterial3d<StandardMaterial>>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (e, mut m) in &mut added {
+        if !parents.iter_ancestors(e).any(|a| props.contains(a)) {
+            continue;
+        }
+        if let Some(h) = cache.get(&m.0.id()) {
+            m.0 = h.clone();
+            continue;
+        }
+        let Some(mut sm) = materials.get(&m.0).cloned() else { continue };
+        sm.reflectance = 0.2;
+        let h = materials.add(sm);
+        cache.insert(m.0.id(), h.clone());
+        cache.insert(h.id(), h.clone());
+        m.0 = h;
+    }
+}
+
 pub fn spawn_level(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>,
     mut glass_mats: ResMut<Assets<crate::graphics::GlassMaterial>>,
-    mut flame_mats: ResMut<Assets<crate::graphics::FlameMaterial>>,
     mut smoke_mats: ResMut<Assets<crate::smoke::SmokeMaterial>>,
     mut window_mats: ResMut<Assets<StandardMaterial>>,
 ) {
@@ -1859,10 +1921,9 @@ pub fn spawn_level(
     if !holders.is_empty() {
         commands.spawn((Mesh3d(meshes.add(holders.build())), MeshMaterial3d(surfaces.add(crate::graphics::surface_material(Mat::Iron)))));
     }
-    let flame_mesh = meshes.add(Rectangle::new(0.42, 0.75));
-    let flame = flame_mats.add(crate::graphics::FlameMaterial::default());
     for (i, t) in layout.torches.iter().enumerate() {
-        crate::graphics::spawn_flame(&mut commands, flame_mesh.clone(), flame.clone(), t.pos + Vec3::Y * 0.12, t.out, i as f32 * 1.7);
+        // Чаша скобы — верх держателя (см. выше: основание на 0.35 ниже, чаша 0.02..0.14).
+        crate::graphics::spawn_flame(&mut commands, t.pos - Vec3::Y * 0.27, t.out, i as f32 * 1.7);
     }
     // Ночью в части окон горит свет: тёплое свечение за деревянной решёткой (не у всех — кто-то спит).
     let mut glow = MeshBuilder::default();

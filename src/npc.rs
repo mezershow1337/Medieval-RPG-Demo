@@ -237,6 +237,26 @@ pub fn find_free_spot(level: &LevelColliders, pos: Vec3) -> Vec3 {
     pos + Vec3::Y * 3.0
 }
 
+/// Как `find_free_spot`, но и не ближе `apart` (по горизонтали) к местам, где уже стоят
+/// другие люди (`taken`): торговцы, учителя. Иначе двое, поставленные к одной точке места,
+/// стоят друг в друге.
+pub fn find_free_spot_apart(level: &LevelColliders, pos: Vec3, taken: &[Vec3], apart: f32) -> Vec3 {
+    let clear = |p: Vec3| taken.iter().all(|t| t.xz().distance(p.xz()) >= apart);
+    for radius in [0.0f32, 0.75, 1.5, 2.25, 3.0, 4.0, 5.0, 6.0, 8.0] {
+        let steps = if radius == 0.0 { 1 } else { 16 };
+        for i in 0..steps {
+            let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+            for dy in [0.1f32, 0.6, 1.2, 2.5] {
+                let p = pos + Vec3::new(a.cos() * radius, dy, a.sin() * radius);
+                if clear(p) && level.body_is_free(&Body::STANDING, p) {
+                    return p;
+                }
+            }
+        }
+    }
+    find_free_spot(level, pos)
+}
+
 /// Краткая сводка о другом бойце, которую видит ИИ.
 #[derive(Clone, Copy)]
 pub struct Seen {
