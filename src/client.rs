@@ -293,7 +293,7 @@ fn shot_tour(
             }
         }
     }
-    let tour = std::env::var("MRPG_TOUR").unwrap_or_default();
+    let tour = tour_spec();
     let views: Vec<(&str, Option<f64>, Transform)> = tour
         .split(';')
         .filter_map(|v| {
@@ -341,6 +341,20 @@ fn shot_tour(
         *i += 1;
         *n = 0;
     }
+}
+
+/// Точки обхода: `MRPG_TOUR` или, если там `@файл`, — из файла (по точке на строку или через `;`):
+/// сотни точек в переменную окружения не влезают.
+fn tour_spec() -> String {
+    static SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| {
+        let v = std::env::var("MRPG_TOUR").unwrap_or_default();
+        match v.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path.trim()).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.trim_end_matches(';')).collect::<Vec<_>>().join(";"),
+            None => v,
+        }
+    })
+    .clone()
 }
 
 fn spawn_waiting_camera(mut commands: Commands) {

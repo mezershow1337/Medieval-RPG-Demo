@@ -268,12 +268,15 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
         for i in 0..=n {
             let t = i as f32 / n as f32;
             for sgn in [-1.0f32, 1.0] {
+                // Середина лежит на жгуте конька (его верх — `top + 0.16`), концы вдавлены
+                // в камыш на скате (раньше жерди висели на 4–20 см над кровлей).
+                let (y0, y1) = (top + 0.14, top - slope.y * 0.75 - 0.02);
                 let (a, c) = if ridge_x {
                     let x = ro.x0 + 0.15 + (len - 0.3) * t;
-                    (Vec3::new(x, top + 0.2, r.cz()), Vec3::new(x, top + 0.2 - slope.y * 0.75, r.cz() + sgn * slope.x * 0.75))
+                    (Vec3::new(x, y0, r.cz()), Vec3::new(x, y1, r.cz() + sgn * slope.x * 0.75))
                 } else {
                     let z = ro.z0 + 0.15 + (len - 0.3) * t;
-                    (Vec3::new(r.cx(), top + 0.2, z), Vec3::new(r.cx() + sgn * slope.x * 0.75, top + 0.2 - slope.y * 0.75, z))
+                    (Vec3::new(r.cx(), y0, z), Vec3::new(r.cx() + sgn * slope.x * 0.75, y1, z))
                 };
                 m.beam(a, c, 0.025, 0.025, Vec3::Y);
             }
@@ -346,10 +349,16 @@ fn stele(b: &mut Builder, p: Vec3, cross: bool) {
 
 /// Плитовая могила: перекрыта известняковыми плитами, обложена камнем; стела — в головах (на западе).
 fn slab_grave(b: &mut Builder, p: Vec2, rng: &mut Rng) {
-    let y = ground_y(p.x, p.y);
+    // На склоне — по верхнему углу (иначе рельеф проступал сквозь обкладку), а обкладка
+    // уходит в землю ниже нижнего угла.
+    let corners = [(-1.15f32, -0.5f32), (1.15, -0.5), (-1.15, 0.5), (1.15, 0.5), (0.0, 0.0)].map(|(dx, dz)| ground_y(p.x + dx, p.y + dz));
+    let y = corners.iter().copied().fold(f32::MIN, f32::max);
+    let low = corners.iter().copied().fold(f32::MAX, f32::min);
     let base = Vec3::new(p.x, y, p.y);
     let m = b.mesh(Mat::Rubble);
-    m.cuboid(base + Vec3::new(-1.15, -0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
+    m.cuboid(base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
+    // Твердь под плитами: по могиле можно пройти, и трава не прорастает сквозь камень.
+    kit::hidden(b, base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.2, 0.5));
     let m = b.mesh(Mat::Limestone);
     let n = 3;
     for k in 0..n {
@@ -386,9 +395,13 @@ fn sarcophagus(b: &mut Builder, p: Vec2, rng: &mut Rng) {
 fn crypt(b: &mut Builder, p: Vec2) {
     let y = ground_y(p.x, p.y);
     let base = Vec3::new(p.x, y, p.y);
-    b.solid([p.x - 1.6, y - 0.6, p.y - 1.3], [p.x + 1.2, y + 1.2, p.y + 1.3], Mat::Rubble);
+    // Камера — под холмиком, снаружи её не видно; раньше бутовый короб углами торчал
+    // из холмика. Опора для ног — невидимый короб целиком внутри холмика.
+    kit::hidden(b, Vec3::new(p.x - 1.4, y - 0.6, p.y - 1.0), Vec3::new(p.x + 1.0, y + 0.7, p.y + 1.0));
     // Невысокий земляной холмик над камерой.
-    let mound = [(2.6, -0.3), (2.3, 0.2), (1.8, 0.75), (1.1, 1.15), (0.4, 1.32), (0.0, 1.35)];
+    // Пологий, чтобы склоны оставались травяными: у крутого холмика шейдер рельефа рисовал
+    // нижний пояс скалой, и курган выглядел валуном с травяной шапкой.
+    let mound = [(2.7, -0.3), (2.4, 0.05), (1.9, 0.4), (1.3, 0.72), (0.7, 0.92), (0.3, 0.98), (0.0, 1.0)];
     b.mesh(Mat::Terrain).lathe(base - Vec3::new(0.2, 0.0, 0.0), &mound, 14);
     // Фасад-портал с плитой-закладом.
     let f = base + Vec3::new(1.2, 0.0, 0.0);
@@ -477,8 +490,8 @@ fn kleros(b: &mut Builder) {
         kit::wall_x(t, tw.x0, tw.x1, tw.z1 - 0.4, 0.8, 8.0, &[Op::Door { s: 3.6, w: 1.1, h: 2.1 }], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x0 + 0.4, 0.8, 8.0, &[], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x1 - 0.4, 0.8, 8.0, &[Op::Window { s: 3.6, w: 0.5, sill: 5.0, top: 5.9 }], Mat::Limestone);
-        kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, 8.0, 0.8);
-        kit::hip_roof(t, tw.inset(-0.3), 8.0, 1.6);
+        kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, -1.0, -1.0, 8.0, 0.8);
+        kit::hip_roof(t, tw, 8.0, 1.6, 0.3);
         for k in 0..3 {
             kit::pithos(t, Vec3::new(2.0 + k as f32 * 1.4, 0.0, 2.3), 1.4, 0.3);
         }
@@ -564,8 +577,9 @@ fn spring(b: &mut Builder) {
 /// прежние гранёные «шары» на столбе.
 fn willow(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = (rng.range(0.0, TAU), (rng.range(0.0, 3.0)) as u32);
-    b.plant(PlantKind::Oak, p - Vec3::Y * 0.15, h * 1.35, yaw, v);
-    kit::hidden(b, p - Vec3::new(0.3, 0.2, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3));
+    if b.plant(PlantKind::Oak, p - Vec3::Y * 0.15, h * 1.35, yaw, v) {
+        kit::hidden(b, p - Vec3::new(0.3, 0.2, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3));
+    }
 }
 
 // ---------------- готское селение ----------------
@@ -1224,8 +1238,9 @@ fn wilderness(b: &mut Builder, roads: &[Vec<Vec2>]) {
             let q = g(p.x, p.y) - Vec3::Y * 0.15;
             // Каждая четвёртая ель — великан: бор с ровной кромкой издали похож на забор.
             let h = 9.0 + size * 8.5 + if variant % 4 == 0 { 3.0 + size * 5.0 } else { 0.0 };
-            b.plant(PlantKind::Fir, q, h, yaw, variant);
-            b.invisible.push(Aabb::new(q - Vec3::new(0.25, 0.0, 0.25), q + Vec3::new(0.25, h * 0.5, 0.25)));
+            if b.plant(PlantKind::Fir, q, h, yaw, variant) {
+                b.invisible.push(Aabb::new(q - Vec3::new(0.25, 0.0, 0.25), q + Vec3::new(0.25, h * 0.5, 0.25)));
+            }
         }
         z += 7.0;
     }
@@ -1419,3 +1434,4 @@ fn camp_forge(b: &mut Builder, r: Rect, name: &'static str) {
         kit::forge_set(t, name, Vec3::new(l.x0 + 1.3, 0.0, l.cz() + 0.15), Vec3::X, true);
     });
 }
+

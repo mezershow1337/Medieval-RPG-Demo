@@ -10,6 +10,7 @@
 // Построение геометрии естественно принимает много чисел (границы, высоты, толщины).
 #![allow(clippy::too_many_arguments)]
 
+pub mod audit;
 mod castle;
 mod city;
 mod geom;
@@ -959,8 +960,15 @@ impl Builder {
         debug_assert!(self.variant < VARIANTS);
     }
     /// Дерево, куст или камень-модель с основанием в `pos`.
-    fn plant(&mut self, kind: PlantKind, pos: Vec3, height: f32, yaw: f32, variant: u32) {
+    /// Посадить растение. За городом на почти отвесной круче деревья и кусты не растут (на гладкой
+    /// стене обрыва они казались приклеенными, а в тени — чёрными пятнами): тогда `false`, и
+    /// коллизию ствола тоже не ставят.
+    fn plant(&mut self, kind: PlantKind, pos: Vec3, height: f32, yaw: f32, variant: u32) -> bool {
+        if too_steep_for(kind, pos) {
+            return false;
+        }
         self.plants.push(Plant { kind, pos, height, yaw, variant });
+        true
     }
     fn invisible(&mut self, (min, max): (Vec3, Vec3)) {
         self.invisible.push(Aabb::new(min, max));
@@ -1375,6 +1383,21 @@ pub fn prebuild() {
     let _ = std::thread::Builder::new().name("level".into()).stack_size(16 * 1024 * 1024).spawn(|| {
         shared();
     });
+}
+
+/// Круча для растения: подъём земли на 1,5 м в сторону больше 2,2 м (≈56°), для можжевельника,
+/// который цепляется за скалы, — больше 3 м (≈63°). Камни, растения в городе и не на земле
+/// (на крыше, на террасе) не проверяются.
+fn too_steep_for(kind: PlantKind, pos: Vec3) -> bool {
+    if kind == PlantKind::Rock || inside_city(pos.x, pos.z) {
+        return false;
+    }
+    let y = ground_y(pos.x, pos.z);
+    if (pos.y - y).abs() > 1.5 {
+        return false;
+    }
+    let rise = [(1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)].iter().map(|(dx, dz)| (ground_y(pos.x + dx, pos.z + dz) - y).abs()).fold(0.0f32, f32::max);
+    rise > if kind == PlantKind::Juniper { 3.0 } else { 2.2 }
 }
 
 /// Общая раскладка активного уровня без декоративных мешей (строится при первом вызове).

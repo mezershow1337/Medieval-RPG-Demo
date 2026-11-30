@@ -240,9 +240,97 @@ pub fn city_layout() -> Layout {
     b.ground = Some(terrain::heightfield(holes));
     b.water_y = Some(WATER_Y);
     let mut layout = b.finish();
+    settle_residents(&mut layout);
     let lamps = door_lamps(&layout);
     layout.torches.extend(lamps);
     layout
+}
+
+/// Жители не стоят в мебели: кого обстановка, расставленная уже после него (ложе, лавка,
+/// котёл), накрыла, тот отходит на ближайшее свободное место в той же комнате — не дальше
+/// 0,9 м и не сквозь стену. Ученики (на скамьях) и больные (на ложах) остаются где были.
+fn settle_residents(layout: &mut Layout) {
+    use super::Role;
+    use crate::collision::Aabb;
+    use std::collections::HashMap;
+    let boxes: Vec<Aabb> = layout
+        .blocks
+        .iter()
+        .filter(|k| k.solid)
+        .map(|k| k.aabb)
+        .chain(layout.invisible.iter().copied())
+        .chain(layout.roofs.iter().map(|k| k.aabb))
+        .filter(|a| a.max.x - a.min.x < 300.0 && a.max.z - a.min.z < 300.0)
+        .collect();
+    const CELL: f32 = 2.0;
+    let key = |x: f32, z: f32| ((x / CELL).floor() as i32, (z / CELL).floor() as i32);
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, a) in boxes.iter().enumerate() {
+        let (x0, z0) = key(a.min.x, a.min.z);
+        let (x1, z1) = key(a.max.x, a.max.z);
+        if (x1 - x0) * (z1 - z0) > 400 {
+            continue;
+        }
+        for gx in x0..=x1 {
+            for gz in z0..=z1 {
+                grid.entry((gx, gz)).or_default().push(i);
+            }
+        }
+    }
+    let near = |p: Vec3| {
+        let (cx, cz) = key(p.x, p.z);
+        let mut v: Vec<usize> = (-1..=1).flat_map(|dx| (-1..=1).map(move |dz| (cx + dx, cz + dz))).filter_map(|k| grid.get(&k)).flatten().copied().collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    // Тело от колена до макушки: пол, ковры и пороги под ногами не мешают.
+    let body = |q: Vec3| Aabb::new(q + Vec3::new(-0.25, 0.3, -0.25), q + Vec3::new(0.25, 1.7, 0.25));
+    let free = |q: Vec3, ids: &[usize]| ids.iter().all(|&i| !boxes[i].overlaps(&body(q)));
+    // Путь на высоте пояса (над ложами и лавками) — чтобы не перешагнуть сквозь стену.
+    let clear = |a: Vec3, c: Vec3, ids: &[usize]| {
+        let (a, c) = (a + Vec3::Y * 1.0, c + Vec3::Y * 1.0);
+        ids.iter().all(|&i| {
+            let bx = &boxes[i];
+            let d = c - a;
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            for k in 0..3 {
+                if d[k].abs() < 1e-6 {
+                    if a[k] <= bx.min[k] || a[k] >= bx.max[k] {
+                        return true;
+                    }
+                    continue;
+                }
+                let (u, v) = ((bx.min[k] - a[k]) / d[k], (bx.max[k] - a[k]) / d[k]);
+                t0 = t0.max(u.min(v));
+                t1 = t1.min(u.max(v));
+            }
+            t0 >= t1
+        })
+    };
+    let seated = |r: Role| matches!(r, Role::Student | Role::Patient);
+    for i in 0..layout.residents.len() {
+        let r = layout.residents[i];
+        if seated(r.role) {
+            continue;
+        }
+        let ids = near(r.pos);
+        if free(r.pos, &ids) {
+            continue;
+        }
+        let others: Vec<Vec3> = layout.residents.iter().enumerate().filter(|(j, o)| *j != i && o.pos.distance(r.pos) < 2.0).map(|(_, o)| o.pos).collect();
+        let found = (1..=9).find_map(|ring| {
+            let rad = ring as f32 * 0.1;
+            (0..16).find_map(|k| {
+                let a = k as f32 * std::f32::consts::TAU / 16.0;
+                let q = r.pos + Vec3::new(a.cos(), 0.0, a.sin()) * rad;
+                (free(q, &ids) && clear(r.pos, q, &ids) && others.iter().all(|o| o.distance(q) > 0.6)).then_some(q)
+            })
+        });
+        if let Some(q) = found {
+            layout.residents[i].pos = q;
+        }
+    }
 }
 
 /// Факелы у дверей лавок и домов на мощёной главной улице и агоре (у каждой второй двери):

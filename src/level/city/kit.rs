@@ -182,7 +182,11 @@ fn socle(b: &mut Builder, f: WallFrame, s0: f32, s1: f32, y0: f32, d0: f32, d1: 
         return;
     }
     let (a, c) = f.bounds((s0, s1), (y0 - 0.15, y0 + 0.42), (d0 - 0.05, d1 + 0.05));
+    // Как у угловых камней: у соседних домов цоколи общей стены совпадают гранями.
+    let keep = b.variant;
+    b.variant = 0;
     b.mesh(Mat::Limestone).cuboid(a, c);
+    b.variant = keep;
 }
 
 /// Один проём: кладка над и под ним, обрамление, решётка, дверь.
@@ -279,17 +283,30 @@ pub fn wall_z(b: &mut Builder, z0: f32, z1: f32, x: f32, t: f32, h: f32, ops: &[
 }
 
 /// Угловые камни (крупные тёсаные блоки) на углу дома.
-pub fn quoins(b: &mut Builder, x: f32, z: f32, h: f32, t: f32) {
+/// Угловые камни на углу кладки: (`x`, `z`) — пересечение осей стен толщиной `t`, (`sx`, `sz`) —
+/// куда от угла идут стены (±1). Камни лежат по наружным граням угла, заходя на стены то
+/// длинной, то короткой стороной.
+pub fn quoins(b: &mut Builder, x: f32, z: f32, sx: f32, sz: f32, h: f32, t: f32) {
+    // Один вариант текстуры у всех: у соседних домов угловые камни на общем углу ложатся друг
+    // на друга, и при разных вариантах совпадающие грани мерцали.
+    let keep = b.variant;
+    b.variant = 0;
     let m = b.mesh(Mat::Limestone);
     let mut y = 0.0;
     let mut k = 0;
     while y < h - 0.1 {
         let hh = 0.42f32.min(h - y);
         let (lx, lz) = if k % 2 == 0 { (0.9, 0.5) } else { (0.5, 0.9) };
-        m.cuboid(Vec3::new(x - t / 2.0 - 0.02 - lx * 0.0, y, z - t / 2.0 - 0.02), Vec3::new(x - t / 2.0 + lx, y + hh, z - t / 2.0 + lz));
+        // Раньше камни всегда шли в +X и +Z от угла: на трёх углах из четырёх они вылезали
+        // за стену на 0,3–0,4 м и висели в стороне от кладки.
+        let (ox, oz) = (x - sx * t / 2.0, z - sz * t / 2.0);
+        let (ax, cx) = (ox - sx * 0.02, ox + sx * lx);
+        let (az, cz) = (oz - sz * 0.02, oz + sz * lz);
+        m.cuboid(Vec3::new(ax.min(cx), y, az.min(cz)), Vec3::new(ax.max(cx), y + hh, az.max(cz)));
         y += hh;
         k += 1;
     }
+    b.variant = keep;
 }
 
 /// Двускатная черепичная крыша над прямоугольником (по наружным граням стен) со свесом.
@@ -545,19 +562,30 @@ pub fn lean_gable(b: &mut Builder, mat: Mat, a: Vec3, c: Vec3, rise_at_a: f32, f
 }
 
 /// Пирамидальная черепичная крыша (башни).
-pub fn hip_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32) {
+pub fn hip_roof(b: &mut Builder, walls: Rect, eave: f32, rise: f32, over: f32) {
+    // Свес опускает карниз: скат ложится на наружную кромку стены, а не висит над ней щелью.
+    let r = walls.inset(-over);
+    let half = (walls.w().min(walls.d()) / 2.0).max(0.1);
+    let eave = eave - rise / half * over;
+    let rise = rise + rise / half * over;
     let c = r.center(eave);
     let pts = [Vec3::new(r.x0, eave, r.z0), Vec3::new(r.x1, eave, r.z0), Vec3::new(r.x1, eave, r.z1), Vec3::new(r.x0, eave, r.z1)];
     let apex = c + Vec3::Y * rise;
-    b.roof(Mat::Tile, |m| {
+    let faces = |m: &mut MeshBuilder, lift: f32| {
         for i in 0..4 {
-            let (a, bb) = (pts[i], pts[(i + 1) % 4]);
+            let (a, bb) = (pts[i] - Vec3::Y * lift, pts[(i + 1) % 4] - Vec3::Y * lift);
+            let top = apex - Vec3::Y * lift;
             let out = ((a + bb) / 2.0 - c).normalize() + Vec3::Y * 0.5;
             let w = a.distance(bb);
-            let sl = ((a + bb) / 2.0).distance(apex);
-            m.quad_uv([a, bb, apex, apex], [Vec2::new(0.0, sl), Vec2::new(w, sl), Vec2::new(w / 2.0, 0.0), Vec2::new(w / 2.0, 0.0)], out);
+            let sl = ((a + bb) / 2.0).distance(top);
+            m.quad_uv([a, bb, top, top], [Vec2::new(0.0, sl), Vec2::new(w, sl), Vec2::new(w / 2.0, 0.0), Vec2::new(w / 2.0, 0.0)], out);
         }
-    });
+    };
+    b.roof(Mat::Tile, |m| faces(m, 0.0));
+    // Снизу — дощатый настил (иначе из-под свеса крыша видна насквозь).
+    let mut under = MeshBuilder::default();
+    faces(&mut under, ROOF_T);
+    b.mesh(Mat::Wood).append(under.flipped());
 }
 
 /// Лестница вдоль X или Z из ступеней 0.4 × 0.6 м, от `start` в сторону `dir`, до высоты `h`.
@@ -576,15 +604,24 @@ pub fn stairs(b: &mut Builder, start: Vec3, dir: Vec3, width: f32, h: f32, mat: 
 
 // ---------------- утварь ----------------
 
-/// Амфора: тело вращения с ручками. `tilt` — наклон (лежит в штабеле ≈ π/2).
-pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
-    // Профили по типам: 0 — LR2 (шаровидная, рифлёная), 1 — херсонесская узкогорлая, 2 — LR1 (цилиндрическая).
-    let prof: &[(f32, f32)] = match kind % 3 {
+/// Профили амфор по типам: 0 — LR2 (шаровидная, рифлёная), 1 — херсонесская узкогорлая,
+/// 2 — LR1 (цилиндрическая).
+fn amphora_profile(kind: u32) -> &'static [(f32, f32)] {
+    match kind % 3 {
         0 => &[(0.0, 0.0), (0.04, 0.01), (0.1, 0.06), (0.17, 0.16), (0.2, 0.3), (0.19, 0.42), (0.13, 0.52), (0.06, 0.57), (0.05, 0.66), (0.06, 0.68), (0.0, 0.69)],
         1 => &[(0.0, 0.0), (0.025, 0.0), (0.06, 0.08), (0.12, 0.22), (0.15, 0.38), (0.14, 0.5), (0.09, 0.6), (0.045, 0.66), (0.035, 0.8), (0.05, 0.82), (0.0, 0.83)],
         _ => &[(0.0, 0.0), (0.05, 0.0), (0.1, 0.05), (0.14, 0.15), (0.15, 0.4), (0.13, 0.55), (0.07, 0.62), (0.05, 0.7), (0.06, 0.72), (0.0, 0.73)],
-    };
+    }
+}
+
+/// Амфора: тело вращения с ручками. `tilt` — наклон (лежит в штабеле ≈ π/2).
+pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
+    let prof = amphora_profile(kind);
     let scaled: Vec<(f32, f32)> = prof.iter().map(|&(r, y)| (r * scale, y * scale)).collect();
+    // Твёрдая: сквозь амфору не проходят, и житель не встаёт в неё у кладовой.
+    let rmax = scaled.iter().fold(0.0f32, |a, s| a.max(s.0)) * 0.85;
+    let top = scaled.last().map_or(0.0, |s| s.1);
+    hidden(b, p - Vec3::new(rmax, 0.0, rmax), p + Vec3::new(rmax, top, rmax));
     let m = b.mesh(Mat::Ceramic);
     m.lathe(p, &scaled, 16);
     let neck_y = scaled[scaled.len() - 3].1;
@@ -597,18 +634,34 @@ pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
     }
 }
 
-/// Лежащая амфора (в штабеле): упрощённое тело вдоль X или Z.
-pub fn amphora_lying(b: &mut Builder, p: Vec3, along_x: bool, scale: f32) {
-    let m = b.mesh(Mat::Ceramic);
-    let len = 0.7 * scale;
-    let dir = if along_x { Vec3::X } else { Vec3::Z };
-    let r = 0.17 * scale;
-    let segs: Vec<Vec3> = (0..=6).map(|k| p + dir * (k as f32 / 6.0 - 0.5) * len).collect();
-    for (k, w) in segs.windows(2).enumerate() {
-        let t = (k as f32 + 0.5) / 6.0;
-        let rr = r * (1.0 - (2.0 * t - 0.8).powi(2) * 0.55).max(0.25);
-        m.beam(w[0], w[1], rr, rr, Vec3::Y);
+/// Радиус тулова амфоры `kind` масштаба `scale` на высоте `y` над её дном.
+pub fn amphora_radius(kind: u32, scale: f32, y: f32) -> f32 {
+    let prof = amphora_profile(kind);
+    let y = y / scale;
+    for w in prof.windows(2) {
+        if y >= w[0].1 && y <= w[1].1 && w[1].1 > w[0].1 {
+            let t = (y - w[0].1) / (w[1].1 - w[0].1);
+            return (w[0].0 + (w[1].0 - w[0].0) * t) * scale;
+        }
     }
+    0.0
+}
+
+/// Лежащая амфора (в штабеле): тело вращения на боку вдоль X или Z, горлом в +X/+Z.
+/// `p` — середина тела, нижний бок — на 0,17·scale ниже.
+pub fn amphora_lying(b: &mut Builder, p: Vec3, along_x: bool, scale: f32) {
+    let len = 0.7 * scale;
+    let r = 0.17 * scale;
+    // Узкогорлая херсонесская: пяточка, тулово, плечо, горло с венчиком.
+    let prof: Vec<(f32, f32)> = [(0.0, 0.0), (0.06, 0.02), (0.6, 0.18), (0.95, 0.38), (1.0, 0.55), (0.82, 0.74), (0.34, 0.86), (0.26, 0.97), (0.32, 1.0), (0.0, 1.0)]
+        .iter()
+        .map(|&(k, t)| (k * r, t * len))
+        .collect();
+    let mut body = MeshBuilder::default();
+    let base = p - Vec3::Y * (len / 2.0);
+    body.lathe(base, &prof, 12);
+    let rot = if along_x { Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2) } else { Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) };
+    b.mesh(Mat::Ceramic).append(body.rotated(p, rot));
 }
 
 /// Пифос — большой зерновой или винный сосуд. `buried` — врыт в землю на столько метров.
@@ -937,6 +990,12 @@ pub fn loom(b: &mut Builder, p: Vec3, along_x: bool) {
         let q = lo - side * 0.6 + side * (k as f32 * 0.17) - Vec3::Y * 0.2;
         w.lathe(q, &[(0.0, 0.0), (0.05, 0.02), (0.04, 0.1), (0.0, 0.12)], 6);
     }
+    // Пучки нитей основы, к которым привязаны грузила (сантиметр-два внутрь полотна и грузила).
+    let threads = b.mesh(Mat::Canvas);
+    for k in 0..8 {
+        let q = lo - side * 0.6 + side * (k as f32 * 0.17);
+        threads.beam(q + Vec3::Y * 0.02, q - Vec3::Y * 0.095, 0.006, 0.006, side);
+    }
     b.invisible.push(Aabb::new(p - side * 0.85 - Vec3::new(side.z, 0.0, side.x) * 0.1, p + side * 0.85 + Vec3::new(side.z, 1.9, side.x) * 0.4));
 }
 
@@ -993,23 +1052,26 @@ fn look_of(rng: &mut Rng, draws: usize) -> (f32, u32) {
 /// Инжир (смоковница) — обычное дерево херсонесских дворов.
 pub fn fig_tree(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = look_of(rng, 16);
-    b.plant(PlantKind::Fig, p, h, yaw, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.18, 0.0, 0.18), p + Vec3::new(0.18, h * 0.5, 0.18)));
+    if b.plant(PlantKind::Fig, p, h, yaw, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.18, 0.0, 0.18), p + Vec3::new(0.18, h * 0.5, 0.18)));
+    }
 }
 
 /// Кипарис.
 pub fn cypress(b: &mut Builder, p: Vec3, h: f32) {
     let v = ((p.x * 7.3 + p.z * 3.1).abs() as u32) % 16;
-    b.plant(PlantKind::Cypress, p, h, (p.x * 0.37 + p.z * 0.11) % TAU, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.6, 0.3)));
+    if b.plant(PlantKind::Cypress, p, h, (p.x * 0.37 + p.z * 0.11) % TAU, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.6, 0.3)));
+    }
 }
 
 /// Можжевельник высокий (Juniperus excelsa) — кустарник или невысокое дерево крымских склонов.
 pub fn juniper(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let n = 3 + rng.int(3);
     let (yaw, v) = look_of(rng, 3 * n);
-    b.plant(PlantKind::Juniper, p, h, yaw, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.5, 0.25)));
+    if b.plant(PlantKind::Juniper, p, h, yaw, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.5, 0.25)));
+    }
 }
 
 /// Крымская сосна.
@@ -1017,19 +1079,18 @@ pub fn pine(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = look_of(rng, 3);
     // В бору сосны стройные, конусом, с хвоей до земли (три из четырёх); старые одиночные —
     // зонтиком. Вид берём из номера варианта — лишних чисел из `rng` не тянем.
-    if v % 4 != 0 {
-        b.plant(PlantKind::Fir, p, h * 1.3, yaw, v / 4 + v);
-    } else {
-        b.plant(PlantKind::Pine, p, h, yaw, v);
+    let grown = if v % 4 != 0 { b.plant(PlantKind::Fir, p, h * 1.3, yaw, v / 4 + v) } else { b.plant(PlantKind::Pine, p, h, yaw, v) };
+    if grown {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.6, 0.25)));
     }
-    b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.6, 0.25)));
 }
 
 /// Дуб пушистый (предгорья).
 pub fn oak(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = look_of(rng, 17);
-    b.plant(PlantKind::Oak, p, h, yaw, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3)));
+    if b.plant(PlantKind::Oak, p, h, yaw, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3)));
+    }
 }
 
 /// Кочан в розетке листьев (капуста, свёкла, салат): округлая голова, вокруг неё три листа
@@ -1114,10 +1175,14 @@ pub fn vine_row(b: &mut Builder, a: Vec3, c: Vec3, h: f32) {
         m.beam(p, p + Vec3::Y * h, 0.03, 0.03, Vec3::X);
     }
     m.beam(a + Vec3::Y * h, c + Vec3::Y * h, 0.01, 0.01, Vec3::Y);
-    let leaves = b.mesh(Mat::Leaves);
-    for k in 0..n {
-        let p = a + dir * (k as f32 + 0.5) + Vec3::Y * (h * 0.7);
-        leaves.lathe(p, &[(0.0, -0.35), (0.45, -0.1), (0.4, 0.25), (0.0, 0.35)], 6);
+    // Лоза — кусты-модели с листвой (как на шпалерах усадьбы), по одному между столбами:
+    // раньше здесь были гладкие зелёные «шапки», висевшие под проволокой.
+    // Шаг — как у шпалер усадьбы (2–2,6 м): кусты смыкаются кронами, а растений не слишком много.
+    let along = (c - a).normalize_or_zero();
+    let mut t = 0.7;
+    while t < len - 0.3 {
+        shrub(b, a + along * t, h * 1.15);
+        t += 2.3;
     }
 }
 

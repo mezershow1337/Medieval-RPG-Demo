@@ -710,6 +710,11 @@ pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
 /// Сдвиг грани по нормали за номер варианта текстуры, м (вариантов до 9: 1,04 мм < [`RANK_STEP`]).
 pub const VARIANT_STEP: f32 = 0.00013;
 
+/// Сдвиг вершин варианта `variant` (для аудита мерцания, как в [`push_along_normals`]).
+pub fn variant_push(variant: u8) -> f32 {
+    variant as f32 * VARIANT_STEP
+}
+
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
 /// `None` — остаётся чисто процедурным (мозаика, листва, вода, угли, знамёна, лепестки).
 fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
