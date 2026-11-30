@@ -364,6 +364,22 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
             kit::pole(b, at(d0), at(d1), 0.055);
         }
     }
+    // Обрешётка: тонкие жерди поперёк стропил через ~0,32 м — к ним привязан камыш. Снизу
+    // видны ряды жердей и между ними — комли снопов, а не сплошной гладкий пласт.
+    let span = if ridge_x { (r.x0 + 0.12, r.x1 - 0.12) } else { (r.z0 + 0.12, r.z1 - 0.12) };
+    let nlath = ((half - 0.35) / 0.32).floor().max(1.0) as usize;
+    for i in 0..=nlath {
+        let d = 0.2 + (half - 0.55) * i as f32 / nlath as f32;
+        for sgn in [-1.0f32, 1.0] {
+            let y = under_y(d) - 0.025;
+            let (a, c) = if ridge_x {
+                (Vec3::new(span.0, y, r.cz() + sgn * d), Vec3::new(span.1, y, r.cz() + sgn * d))
+            } else {
+                (Vec3::new(r.cx() + sgn * d, y, span.0), Vec3::new(r.cx() + sgn * d, y, span.1))
+            };
+            kit::pole(b, a, c, 0.022);
+        }
+    }
     let ry = top - 0.25 - 0.11;
     if ridge_x {
         kit::pole(b, Vec3::new(r.x0 + 0.1, ry, r.cz()), Vec3::new(r.x1 - 0.1, ry, r.cz()), 0.09);

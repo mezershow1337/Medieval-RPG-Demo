@@ -1213,6 +1213,7 @@ mod seam_probe {
                 println!("side x={x:.1} z={z:.1}: yard {:.2} ground_in {:.2} ground_out {:.2}", models::yard_y(x, z), ground_y(x + 0.01, z), ground_y(x - 0.01, z));
             }
         }
+        println!("cabin {:?} floor {:.2} fire {:?}", hut_rect(), hut_floor(), mine_fire_pos());
         for k in 0..=6 {
             let x = hole.x0 + hole.w() * k as f32 / 6.0;
             println!("front x={x:.1}: yard {:.2} ground {:.2}", models::yard_y(x, hole.z0), ground_y(x, hole.z0 - 0.01));

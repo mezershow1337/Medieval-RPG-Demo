@@ -686,10 +686,37 @@ pub fn bed(b: &mut Builder, r: Rect) {
     // Шерстяное одеяло на две трети тюфяка: голый тюфяк в полутьме читался белой доской, а
     // светлый войлок — тоже. Одеяла крашеные (вайда, марена) — у каждой кровати своё.
     let pick = ((r.x0 * 7.3 + r.z0 * 3.1).abs() as u32) % 3;
-    pillow(b, if pick == 0 { Mat::Rug } else { Mat::Cloth }, foot, MATTRESS_TOP - 0.02, 0.06);
+    let blanket = if pick == 0 { Mat::Rug } else { Mat::Cloth };
+    pillow(b, blanket, foot, MATTRESS_TOP - 0.02, 0.07);
+    // Одеяло свисает с тюфяка по бокам и в ногах складками (край не висит в воздухе над
+    // скруглённым боком тюфяка).
+    let y = MATTRESS_TOP - 0.02;
+    let (c0, c1, c2, c3) = (Vec3::new(foot.x0, y, foot.z0), Vec3::new(foot.x1, y, foot.z0), Vec3::new(foot.x1, y, foot.z1), Vec3::new(foot.x0, y, foot.z1));
+    let sides: [(Vec3, Vec3, Vec3); 3] = if along_x { [(c0, c1, -Vec3::Z), (c2, c3, Vec3::Z), (c1, c2, Vec3::X)] } else { [(c3, c0, -Vec3::X), (c1, c2, Vec3::X), (c2, c3, Vec3::Z)] };
+    for (k, (a, e, out)) in sides.into_iter().enumerate() {
+        drape(b, blanket, a, e, out, 0.24, k as f32);
+    }
     pillow(b, Mat::Canvas, head, MATTRESS_TOP - 0.01, 0.12);
     let along = if along_x { Vec3::X } else { Vec3::Z };
     b.bed(r.center(0.62), along);
+}
+
+/// Свисающий край ткани (одеяла, покрывала) от `a` до `e`: полоса глубиной ~`depth` складками,
+/// низ гуляет внутрь-наружу. Видна с обеих сторон (изнанка — та же ткань).
+pub fn drape(b: &mut Builder, mat: Mat, a: Vec3, e: Vec3, out: Vec3, depth: f32, phase: f32) {
+    let m = b.mesh(mat);
+    let n = ((a.distance(e) / 0.1).ceil() as usize).max(2);
+    let f = |j: usize| {
+        let u = j as f32 / n as f32;
+        let fold = ((u * n as f32 * 0.5 + phase) * std::f32::consts::PI).sin();
+        let top = a.lerp(e, u) + out * 0.012;
+        (top, top + out * (0.02 + 0.015 * fold) - Vec3::Y * (depth + 0.025 * fold))
+    };
+    for i in 0..n {
+        let ((t0, b0), (t1, b1)) = (f(i), f(i + 1));
+        m.quad([t0, t1, b1, b0], out);
+        m.quad([t1, t0, b0, b1], -out);
+    }
 }
 
 /// Верх тюфяка на кровати.
@@ -1098,15 +1125,25 @@ pub fn hearth(b: &mut Builder, p: Vec3) {
 /// Зола и сажа под костром: неровное пятно (не круг), к краю светлее.
 pub fn ash_bed(b: &mut Builder, p: Vec3, r: f32, rng: &mut Rng) {
     let n = 14;
-    let pts: Vec<Vec3> = (0..n).map(|k| {
-        let a = TAU * k as f32 / n as f32;
-        let rr = r * rng.range(0.85, 1.12);
-        p + Vec3::new(a.cos() * rr, 0.012, a.sin() * rr)
-    }).collect();
+    // Под открытым небом зола лежит по склону (ровный диск на скате торчал «жерновом» с
+    // толстым краем); в доме пол ровный.
+    let local = b.local;
+    let lay = move |q: Vec3, lift: f32| if local { Vec3::new(q.x, p.y + lift, q.z) } else { Vec3::new(q.x, crate::level::ground_y(q.x, q.z) + lift, q.z) };
+    let rim: Vec<f32> = (0..n).map(|_| r * rng.range(0.85, 1.12)).collect();
+    let ring = |f: f32, lift: f32| -> Vec<Vec3> {
+        (0..n).map(|k| {
+            let a = TAU * k as f32 / n as f32;
+            lay(p + Vec3::new(a.cos(), 0.0, a.sin()) * (rim[k] * f), lift)
+        }).collect()
+    };
+    let (outer, inner) = (ring(1.0, 0.012), ring(0.5, 0.02));
+    let c = lay(p, 0.024);
     let m = b.mesh(Mat::Soot);
-    let c = p + Vec3::Y * 0.02;
     for k in 0..n {
-        m.tri(c, pts[(k + 1) % n], pts[k], Vec3::Y);
+        let j = (k + 1) % n;
+        m.tri(c, inner[j], inner[k], Vec3::Y);
+        m.tri(inner[k], inner[j], outer[j], Vec3::Y);
+        m.tri(inner[k], outer[j], outer[k], Vec3::Y);
     }
 }
 
@@ -1206,8 +1243,8 @@ pub fn campfire(b: &mut Builder, p: Vec3, ring: f32) {
         let top = p + d * 0.06 + Vec3::Y * (ring * 0.62);
         charred_log(b, foot, top, rng.range(0.04, 0.06), 7000 + k);
     }
-    b.torch(p.x, p.y + 0.45, p.z, Vec3::ZERO);
-    b.lamp(p + Vec3::Y * 1.0, Color::srgb(1.0, 0.6, 0.3), 30_000.0, 14.0);
+    // Огонь — языки пламени прямо над углями, без держателя (раньше факел на подставке).
+    b.fire(p + Vec3::Y * 0.06, ring * 0.42);
     hidden(b, p - Vec3::new(ring, 0.0, ring), p + Vec3::new(ring, 0.3, ring));
 }
 
@@ -1216,6 +1253,10 @@ pub fn campfire(b: &mut Builder, p: Vec3, ring: f32) {
 /// снизу, с толстым краем, внутри — варево.
 pub fn tripod_cauldron(b: &mut Builder, p: Vec3) {
     let mut rng = Rng::new(((p.x * 11.0 + p.z * 5.0) as i32 as u32) ^ 0x7121);
+    // Под котлом огонь невысокий: языки лижут дно, а не встают сквозь котёл.
+    if let Some(f) = b.torches.iter_mut().rev().find(|t| t.fire > 0.0 && Vec2::new(t.pos.x - p.x, t.pos.z - p.z).length() < 0.3) {
+        f.fire = f.fire.min(0.2);
+    }
     let apex = p + Vec3::Y * 1.65;
     for k in 0..3 {
         let a = TAU * k as f32 / 3.0 + 0.35 + rng.range(-0.08, 0.08);
@@ -1244,7 +1285,8 @@ pub fn tripod_cauldron(b: &mut Builder, p: Vec3) {
     // Изнанка стенок и край — чтобы сверху был виден толстый обод, а не лист.
     b.mesh(Mat::Iron).lathe_arc(base, &[(0.0, 0.03), (0.2, 0.07), (0.265, 0.2), (0.27, 0.34), (0.272, 0.38), (0.295, 0.395)], 0.0, TAU, 18, true);
     b.mesh(Mat::Soot).lathe(base - Vec3::Y * 0.003, &[(0.0, 0.0), (0.123, 0.004), (0.223, 0.049), (0.283, 0.14), (0.296, 0.2)], 18);
-    b.mesh(Mat::Bread).lathe(base + Vec3::Y * 0.27, &[(0.0, 0.0), (0.268, 0.0), (0.262, 0.004), (0.0, 0.01)], 16);
+    // Похлёбка — бурая, не жёлтая (хлебный цвет в котле светился).
+    b.mesh(Mat::Leather).lathe(base + Vec3::Y * 0.27, &[(0.0, 0.0), (0.268, 0.0), (0.262, 0.004), (0.0, 0.01)], 16);
     // Ушки и дужка: дуга от ушка до ушка, на крюке цепи.
     let m = b.mesh(Mat::Iron);
     let ear = |s: f32| base + Vec3::new(s * 0.3, 0.36, 0.0);
@@ -1405,23 +1447,32 @@ pub fn log(b: &mut Builder, a: Vec3, c: Vec3, r0: f32, r1: f32, seed: u32) {
             m.index_tri(a0, b1, a1);
         }
     }
-    // Торцы: плоские срезы с кольцами.
+    // Торцы: срез топором — не плоский диск, а пологий скос к краю (кромка снята), с кольцами.
     for (t, out) in [(0.0f32, -d), (1.0, d)] {
         let ctr = center(t);
         let r = r0 + (r1 - r0) * t;
-        let cv = m.vert(ctr, out, Vec2::new(1000.0, r));
-        let rim: Vec<u32> = (0..=sides)
-            .map(|k| {
-                let ang = k as f32 / sides as f32 * TAU;
-                let dir = s * ang.cos() + w * ang.sin();
-                m.vert(ctr + dir * ring_r(t, k % sides), out, Vec2::new(1001.0, r))
-            })
-            .collect();
+        let cv = m.vert(ctr + out * (r * 0.1), out, Vec2::new(1000.0, r));
+        let ring = |m: &mut MeshBuilder, f: f32, lift: f32, tilt: f32| -> Vec<u32> {
+            (0..=sides)
+                .map(|k| {
+                    let ang = k as f32 / sides as f32 * TAU;
+                    let dir = s * ang.cos() + w * ang.sin();
+                    let n = (out + dir * tilt).normalize();
+                    m.vert(ctr + dir * (ring_r(t, k % sides) * f) + out * (r * lift), n, Vec2::new(1000.0 + f, r))
+                })
+                .collect()
+        };
+        let mid = ring(m, 0.72, 0.07, 0.15);
+        let rim = ring(m, 1.0, 0.0, 0.55);
         for k in 0..sides {
             if t == 0.0 {
-                m.index_tri(cv, rim[k], rim[k + 1]);
+                m.index_tri(cv, mid[k], mid[k + 1]);
+                m.index_tri(mid[k], rim[k], rim[k + 1]);
+                m.index_tri(mid[k], rim[k + 1], mid[k + 1]);
             } else {
-                m.index_tri(cv, rim[k + 1], rim[k]);
+                m.index_tri(cv, mid[k + 1], mid[k]);
+                m.index_tri(mid[k], rim[k + 1], rim[k]);
+                m.index_tri(mid[k], mid[k + 1], rim[k + 1]);
             }
         }
     }

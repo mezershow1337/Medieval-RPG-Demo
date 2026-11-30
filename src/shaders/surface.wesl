@@ -889,8 +889,11 @@ fn fragment(
                     color = mix(base_b, base_b * vec3<f32>(0.7, 0.6, 0.48), late * 0.55);
                     color = mix(color, base_a * 0.5, crack * 0.7);
                     color = mix(color, base_a * 0.65, rim);
-                    // Старый срез сереет и темнеет пятнами.
-                    color *= 0.82 + 0.2 * fbm(vec2<f32>(wp.x + wp.z, wp.y) * 2.5);
+                    // Старый срез сереет и темнеет пятнами: свежий светлый срез на улице
+                    // за лето уходит в серо-бурый (яркий диск читался пластиком).
+                    let weather = 0.45 + 0.3 * fbm(vec2<f32>(wp.x - wp.z, wp.y) * 1.3);
+                    color = mix(color, vec3<f32>(0.085, 0.075, 0.062), weather);
+                    color *= 0.62 + 0.2 * fbm(vec2<f32>(wp.x + wp.z, wp.y) * 2.5);
                     rough = 0.92;
                     break;
                 }

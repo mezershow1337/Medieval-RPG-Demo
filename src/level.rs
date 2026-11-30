@@ -170,6 +170,9 @@ pub struct Torch {
     pub pos: Vec3,
     /// Направление от стены (куда смотрит факел). Ноль — факел на столбе.
     pub out: Vec3,
+    /// Костёр, а не факел: радиус огня (м), 0 — факел. Костёр горит без держателя,
+    /// несколькими языками разной высоты (см. [`crate::graphics::spawn_fire`]).
+    pub fire: f32,
 }
 
 /// Дополнительный источник света (люстры, горн).
@@ -809,7 +812,7 @@ impl Builder {
         self.invisible.extend(t.invisible.into_iter().map(shift));
         self.roofs.extend(t.roofs.into_iter().map(|b| Block { aabb: shift(b.aabb), ..b }));
         self.windows.extend(t.windows.into_iter().map(shift));
-        self.torches.extend(t.torches.into_iter().map(|x| Torch { pos: pt(x.pos), out: dir(x.out) }));
+        self.torches.extend(t.torches.into_iter().map(|x| Torch { pos: pt(x.pos), out: dir(x.out), ..x }));
         self.lamps.extend(t.lamps.into_iter().map(|x| Lamp { pos: pt(x.pos), ..x }));
         self.hearths.extend(t.hearths.into_iter().map(pt));
         self.forges.extend(t.forges.into_iter().map(|f| ForgeSpec { fire: pt(f.fire), anvil: pt(f.anvil), trough: pt(f.trough), grind: pt(f.grind), ..f }));
@@ -1030,7 +1033,11 @@ impl Builder {
         }
     }
     fn torch(&mut self, x: f32, y: f32, z: f32, out: Vec3) {
-        self.torches.push(Torch { pos: Vec3::new(x, y, z), out });
+        self.torches.push(Torch { pos: Vec3::new(x, y, z), out, fire: 0.0 });
+    }
+    /// Открытый огонь костра (`p` — середина углей на земле, `r` — радиус огня).
+    fn fire(&mut self, p: Vec3, r: f32) {
+        self.torches.push(Torch { pos: p, out: Vec3::ZERO, fire: r });
     }
     fn lamp(&mut self, pos: Vec3, color: Color, intensity: f32, range: f32) {
         self.lamps.push(Lamp { pos, color, intensity, range });
@@ -1620,7 +1627,7 @@ pub fn spawn_level(
 
     // Факелы: железный держатель, пламя-билборд и мерцающий свет.
     let mut holders = MeshBuilder::default();
-    for t in &layout.torches {
+    for t in layout.torches.iter().filter(|t| t.fire == 0.0) {
         let base = t.pos - Vec3::Y * 0.35;
         if t.out != Vec3::ZERO {
             let wall = base - t.out * 0.35;
@@ -1636,6 +1643,10 @@ pub fn spawn_level(
     let flame_mesh = meshes.add(Rectangle::new(0.42, 0.75));
     let flame = flame_mats.add(crate::graphics::FlameMaterial::default());
     for (i, t) in layout.torches.iter().enumerate() {
+        if t.fire > 0.0 {
+            crate::graphics::spawn_fire(&mut commands, flame_mesh.clone(), flame.clone(), t.pos, t.fire, i as f32 * 1.7);
+            continue;
+        }
         crate::graphics::spawn_flame(&mut commands, flame_mesh.clone(), flame.clone(), t.pos + Vec3::Y * 0.12, t.out, i as f32 * 1.7);
     }
     // Ночью в части окон горит свет: тёплое свечение за деревянной решёткой (не у всех — кто-то спит).

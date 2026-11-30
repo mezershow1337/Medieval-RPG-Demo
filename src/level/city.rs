@@ -265,7 +265,7 @@ fn door_lamps(layout: &Layout) -> Vec<super::Torch> {
         };
         let side = if d.along_x { Vec3::X } else { Vec3::Z };
         let pos = d.center + dir * (d.wall_t * 0.5 + 0.22) + side * (d.width * 0.5 + 0.4) + Vec3::Y * 2.15;
-        out.push(super::Torch { pos, out: dir });
+        out.push(super::Torch { pos, out: dir, fire: 0.0 });
     }
     out
 }

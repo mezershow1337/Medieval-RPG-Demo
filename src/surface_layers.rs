@@ -20,8 +20,8 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "roof", source: "MrpgByzRoof", meters: 1.50, mean: [0.1762, 0.0766, 0.0430] },
     // 4 — строганые доски с ясными волокнами: мебель, двери, ящики (фотоскан Poly Haven; прежний Planks039 в пятнах читался мрамором)
     Layer { name: "wood", source: "weathered_brown_planks", meters: 2.60, mean: [0.1176, 0.0726, 0.0436] },
-    // 5 — обветренное окорённое бревно: стойки, жерди, срубы (фотоскан Poly Haven, повёрнут волокнами вдоль u)
-    Layer { name: "beam", source: "wood_trunk_wall", meters: 2.00, mean: [0.0729, 0.0467, 0.0342] },
+    // 5 — обветренное окорённое дерево с трещинами усушки: брёвна срубов, стойки, жерди (фотоскан Poly Haven, повёрнут волокнами вдоль u; прежний wood_trunk_wall — стена из брёвен — на круглом бревне читался досками)
+    Layer { name: "beam", source: "rough_wood", meters: 1.60, mean: [0.1322, 0.1112, 0.0871] },
     // 6 — утоптанная сухая земля
     Layer { name: "earth", source: "Ground109", meters: 3.00, mean: [0.1922, 0.1459, 0.0840] },
     // 7 — трава

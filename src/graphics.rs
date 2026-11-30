@@ -581,7 +581,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Soot => (Color::srgb(0.075, 0.068, 0.062), Color::srgb(0.03, 0.03, 0.03), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Shingle => (Color::srgb(0.52, 0.48, 0.4), Color::srgb(0.4, 0.37, 0.31), P_EARTH, 1.0, 0.3, 0.8, 0.9, 0.0, 0.0, 0.0, 0.0),
         // Окорённое бревно: серо-бурое, обветренное; второй цвет — светлый торец.
-        Mat::Timber => (Color::srgb(0.36, 0.27, 0.19), Color::srgb(0.62, 0.5, 0.36), P_LOG, 1.0, 0.35, 0.8, 0.85, 0.0, 0.0, 0.0, 0.0),
+        Mat::Timber => (Color::srgb(0.4, 0.34, 0.27), Color::srgb(0.5, 0.42, 0.31), P_LOG, 1.0, 0.35, 0.8, 0.85, 0.0, 0.0, 0.0, 0.0),
         Mat::Wicker => (Color::srgb(0.5, 0.39, 0.24), Color::srgb(0.3, 0.22, 0.13), P_PLAIN, 1.0, 0.3, 0.9, 0.9, 0.0, 0.0, 0.2, 0.0),
         Mat::Limewash => (Color::srgb(0.9, 0.88, 0.82), Color::srgb(0.7, 0.66, 0.58), P_PLASTER, 1.0, 0.14, 0.3, 0.9, 0.0, 0.03, 0.7, 0.0),
         Mat::PlasterOchre => (Color::srgb(0.8, 0.68, 0.48), Color::srgb(0.62, 0.5, 0.32), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.03, 0.75, 0.0),
@@ -747,7 +747,7 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::Soot => (L_SOIL, L_SOIL, 0.95, 0.9),
         Mat::Shingle => (L_GRAVEL, L_GRAVEL, 0.45, 0.9),
         // Дерево без швов: волокна идут вдоль бревна (по развёртке, см. шейдер).
-        Mat::Timber => (L_BEAM, L_BEAM, 0.75, 1.0),
+        Mat::Timber => (L_BEAM, L_BEAM, 0.55, 1.0),
         _ => return None,
     })
 }
@@ -925,6 +925,32 @@ pub fn spawn_flame(commands: &mut Commands, mesh: Handle<Mesh>, material: Handle
     commands.spawn((
         PointLight { color: Color::srgb(1.0, 0.58, 0.28), intensity, range: 13.0, radius: 0.15, shadow_maps_enabled: false, ..default() },
         Transform::from_translation(pos + out * 0.35 + Vec3::Y * 0.1),
+        Flicker { base: intensity, phase },
+    ));
+}
+
+/// Костёр: несколько языков пламени разной высоты над углями (середина выше и ярче, по краям
+/// — короткие, у каждого своя фаза), один мерцающий свет. Одна карточка читалась плоским
+/// листом; языки-билборды, разнесённые по кругу, со всех сторон дают объём живого огня.
+/// `p` — середина углей, `r` — радиус огня (под котлом ~0,2: пламя лижет дно, не выше).
+pub fn spawn_fire(commands: &mut Commands, mesh: Handle<Mesh>, material: Handle<FlameMaterial>, p: Vec3, r: f32, phase: f32) {
+    // Карточка пламени 0,42 × 0,75 м с серединой в начале координат.
+    let tongue = |commands: &mut Commands, at: Vec3, s: Vec3| {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), Transform::from_translation(at + Vec3::Y * (0.75 * 0.5 * s.y - 0.04)).with_scale(s), Billboard, NotShadowCaster, NotShadowReceiver));
+    };
+    let k = (r / 0.3).clamp(0.5, 1.6);
+    tongue(commands, p, Vec3::new(1.45 * k, 1.15 * k, 1.0));
+    let n = 7;
+    for i in 0..n {
+        let a = std::f32::consts::TAU * i as f32 / n as f32 + phase * 0.37;
+        let d = r * (0.2 + 0.32 * ((i * 7 + 3) % 5) as f32 / 4.0);
+        let h = k * (0.45 + 0.5 * ((i * 3 + 1) % 4) as f32 / 3.0);
+        tongue(commands, p + Vec3::new(a.cos() * d, 0.0, a.sin() * d), Vec3::new(0.95 * k, h, 1.0));
+    }
+    let intensity = 60_000.0 * k;
+    commands.spawn((
+        PointLight { color: Color::srgb(1.0, 0.55, 0.25), intensity, range: 14.0, radius: r.max(0.15), shadow_maps_enabled: false, ..default() },
+        Transform::from_translation(p + Vec3::Y * (0.55 * k)),
         Flicker { base: intensity, phase },
     ));
 }

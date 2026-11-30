@@ -909,7 +909,11 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
         let (dz0, dz1) = (-0.5, 0.5);
         let door_h = 1.95;
         let ix = l.x1 - 0.15;
-        // Венцы: вдоль X и вдоль Z сдвинуты на полбревна (замок «в обло»).
+        // Венцы: вдоль X и вдоль Z сдвинуты на полбревна (замок «в обло»). Выпуски — по
+        // 0,4 м за угол (с обеих сторон угла видны торцы обоих венцов).
+        let ov = 0.25;
+        // Волоковое оконце в южной стене (z1): два венца разрезаны, проём 0,6 × 0,5 м.
+        let (wx0, wx1, wy0, wy1) = (-0.35, 0.25, 1.04, 1.56);
         let mut k = 0u32;
         let mut y = r;
         while y < ht {
@@ -917,17 +921,23 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
             let yy = y;
             if along_x {
                 for z in [l.z0 + 0.15, l.z1 - 0.15] {
-                    log(t, Vec3::new(l.x0 - 0.12, yy, z), Vec3::new(l.x1 + 0.12, yy + 0.01, z), r, r * 0.92, 6000 + k * 2 + (z > 0.0) as u32);
+                    let seed = 6000 + k * 2 + (z > 0.0) as u32;
+                    if z > 0.0 && yy > wy0 && yy < wy1 {
+                        log(t, Vec3::new(l.x0 - ov, yy, z), Vec3::new(wx0, yy + 0.005, z), r, r * 0.95, seed);
+                        log(t, Vec3::new(wx1, yy, z), Vec3::new(l.x1 + ov, yy + 0.005, z), r, r * 0.95, seed + 50);
+                    } else {
+                        log(t, Vec3::new(l.x0 - ov, yy, z), Vec3::new(l.x1 + ov, yy + 0.01, z), r, r * 0.92, seed);
+                    }
                 }
             } else {
                 let x = l.x0 + 0.15;
-                log(t, Vec3::new(x, yy, l.z0 - 0.12), Vec3::new(x, yy + 0.01, l.z1 + 0.12), r, r * 0.92, 6100 + k);
+                log(t, Vec3::new(x, yy, l.z0 - ov), Vec3::new(x, yy + 0.01, l.z1 + ov), r, r * 0.92, 6100 + k);
                 // Стена с дверью: ниже притолоки — два бревна по сторонам проёма.
                 if yy < door_h {
-                    log(t, Vec3::new(ix, yy, l.z0 - 0.12), Vec3::new(ix, yy, dz0 - 0.08), r, r * 0.95, 6200 + k);
-                    log(t, Vec3::new(ix, yy, dz1 + 0.08), Vec3::new(ix, yy, l.z1 + 0.12), r, r * 0.95, 6300 + k);
+                    log(t, Vec3::new(ix, yy, l.z0 - ov), Vec3::new(ix, yy, dz0 - 0.08), r, r * 0.95, 6200 + k);
+                    log(t, Vec3::new(ix, yy, dz1 + 0.08), Vec3::new(ix, yy, l.z1 + ov), r, r * 0.95, 6300 + k);
                 } else {
-                    log(t, Vec3::new(ix, yy, l.z0 - 0.12), Vec3::new(ix, yy + 0.01, l.z1 + 0.12), r, r * 0.92, 6400 + k);
+                    log(t, Vec3::new(ix, yy, l.z0 - ov), Vec3::new(ix, yy + 0.01, l.z1 + ov), r, r * 0.92, 6400 + k);
                 }
             }
             y += r * 1.0;
@@ -935,8 +945,24 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
         }
         // Конопатка: мох с глиной в пазах между венцами — сквозь стены не светит.
         let ch = 0.06;
-        for z in [l.z0 + 0.15, l.z1 - 0.15] {
-            t.decor([l.x0 + 0.1, 0.02, z - ch], [l.x1 - 0.1, ht, z + ch], Mat::Earth);
+        let zs = l.z1 - 0.15;
+        t.decor([l.x0 + 0.1, 0.02, l.z0 + 0.15 - ch], [l.x1 - 0.1, ht, l.z0 + 0.15 + ch], Mat::Earth);
+        t.decor([l.x0 + 0.1, 0.02, zs - ch], [wx0, ht, zs + ch], Mat::Earth);
+        t.decor([wx1, 0.02, zs - ch], [l.x1 - 0.1, ht, zs + ch], Mat::Earth);
+        t.decor([wx0, 0.02, zs - ch], [wx1, wy0, zs + ch], Mat::Earth);
+        t.decor([wx0, wy1, zs - ch], [wx1, ht, zs + ch], Mat::Earth);
+        // Колода оконца: тёсаные косяки и подоконник с обеих сторон стены, волоковая
+        // задвижка-доска сдвинута наполовину.
+        {
+            let m = t.mesh(Mat::Wood);
+            for (z0, z1) in [(zs - r - 0.02, zs - r + 0.03), (zs + r - 0.03, zs + r + 0.02)] {
+                m.cuboid(Vec3::new(wx0 - 0.07, wy0 - 0.06, z0), Vec3::new(wx1 + 0.07, wy0, z1));
+                m.cuboid(Vec3::new(wx0 - 0.07, wy1, z0), Vec3::new(wx1 + 0.07, wy1 + 0.06, z1));
+                for x in [wx0 - 0.07, wx1] {
+                    m.cuboid(Vec3::new(x, wy0, z0), Vec3::new(x + 0.07, wy1, z1));
+                }
+            }
+            m.cuboid(Vec3::new(wx0 - 0.05, wy0 + 0.02, zs - r - 0.05), Vec3::new(wx0 + 0.28, wy1 - 0.02, zs - r - 0.025));
         }
         t.decor([l.x0 + 0.15 - ch, 0.02, l.z0 + 0.1], [l.x0 + 0.15 + ch, ht, l.z1 - 0.1], Mat::Earth);
         t.decor([ix - ch, 0.02, l.z0 + 0.1], [ix + ch, ht, dz0 - 0.1], Mat::Earth);
@@ -994,9 +1020,57 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
                 k += 1;
             }
         }
-        // Внутри: лежанка, очаг.
-        kit::bed(t, Rect::new(l.x0 + 0.35, l.z0 + 0.35, l.x0 + 1.15, l.z1 - 0.35));
-        kit::hearth(t, Vec3::new(l.x1 - 1.2, 0.0, l.z0 + 0.9));
+        // Внутри (пол — от стены до стены по ±2,2 × ±1,95): лежанка с ларём в ногах, очаг с
+        // огнём, под оконцем — лавка и стол, на стене — полка с посудой и светильником,
+        // колышки с плащом, у двери — кайло, лопата и ведро, в углу — пифос с водой.
+        let (fx0, fx1, fz0, fz1) = (l.x0 + 0.28, ix - 0.13, l.z0 + 0.28, l.z1 - 0.28);
+        kit::bed(t, Rect::new(fx0 + 0.05, fz0 + 0.05, fx0 + 0.85, fz0 + 2.05));
+        crate::level::city::interior::chest(t, Rect::new(fx0 + 0.05, fz0 + 2.15, fx0 + 0.65, fz0 + 2.75), "Ларь рудокопа");
+        let hp = Vec3::new(fx1 - 0.95, 0.0, fz0 + 0.75);
+        kit::hearth(t, hp);
+        t.fire(hp + Vec3::Y * 0.05, 0.2);
+        kit::bench(t, Rect::new(-1.0, fz1 - 0.34, 0.9, fz1 - 0.02));
+        kit::table(t, Rect::new(-0.65, fz1 - 1.05, 0.45, fz1 - 0.45), 0.74);
+        let mut rng = Rng::new(6901);
+        kit::jug(t, Vec3::new(-0.3, 0.74, fz1 - 0.75), 0.24, Mat::Ceramic);
+        crate::level::city::cozy::loaf(t, Vec3::new(0.15, 0.74, fz1 - 0.8));
+        // Полка на западной стене: доска на двух кронштейнах.
+        {
+            let (y, z0, z1) = (1.5, fz1 - 1.35, fz1 - 0.15);
+            let m = t.mesh(Mat::Wood);
+            m.cuboid(Vec3::new(fx0, y - 0.04, z0), Vec3::new(fx0 + 0.28, y, z1));
+            for z in [z0 + 0.12, z1 - 0.12] {
+                m.cuboid(Vec3::new(fx0, y - 0.3, z - 0.025), Vec3::new(fx0 + 0.05, y - 0.04, z + 0.025));
+                m.beam(Vec3::new(fx0 + 0.02, y - 0.28, z), Vec3::new(fx0 + 0.24, y - 0.05, z), 0.02, 0.02, Vec3::Z);
+            }
+            for (k, dz) in [0.15f32, 0.42, 0.66].into_iter().enumerate() {
+                kit::jug(t, Vec3::new(fx0 + 0.14, y, z0 + dz), rng.range(0.16, 0.26), if k == 1 { Mat::Wood } else { Mat::Ceramic });
+            }
+            // Глиняный светильник с фитилём — горит и днём (в срубе темно).
+            let lp = Vec3::new(fx0 + 0.14, y, z1 - 0.22);
+            t.mesh(Mat::Ceramic).lathe(lp, &[(0.0, 0.0), (0.05, 0.0), (0.06, 0.025), (0.045, 0.035), (0.0, 0.03)], 10);
+            t.mesh(Mat::Coals).cuboid(lp + Vec3::new(0.05, 0.025, -0.006), lp + Vec3::new(0.075, 0.04, 0.006));
+            t.lamp(lp + Vec3::new(0.2, 0.15, 0.0), Color::srgb(1.0, 0.66, 0.36), 2_500.0, 5.0);
+        }
+        crate::level::city::interior::pegs(t, Vec3::new(-0.7, 1.65, fz0 + 0.01), Vec3::Z, Mat::Cloth);
+        kit::grain_sack(t, Vec3::new(fx0 + 1.15, 0.0, fz0 + 0.3), 0.62, None, 6911);
+        kit::woodpile(t, Rect::new(fx1 - 0.45, fz0 + 1.45, fx1 - 0.02, fz0 + 2.25), 0.55);
+        kit::pithos(t, Vec3::new(fx1 - 0.4, 0.0, fz1 - 0.4), 0.95, 0.0);
+        kit::bucket(t, Vec3::new(fx1 - 0.3, 0.0, 0.85));
+        // Кайло и лопата прислонены к стене у двери.
+        for (k, z) in [-0.95f32, -1.2].into_iter().enumerate() {
+            let foot = Vec3::new(fx1 - 0.35, 0.0, z);
+            let top = Vec3::new(fx1 - 0.03, 1.2, z + 0.05);
+            kit::pole(t, foot, top, 0.018);
+            let d = (top - foot).normalize();
+            if k == 0 {
+                let h = top - d * 0.05;
+                t.mesh(Mat::Iron).beam(h - Vec3::Z * 0.22 + Vec3::Y * 0.02, h + Vec3::Z * 0.22, 0.03, 0.025, d);
+            } else {
+                let c = foot + d * 0.16;
+                t.mesh(Mat::Iron).beam(c - d * 0.14, c + d * 0.12, 0.11, 0.008, Vec3::X);
+            }
+        }
     });
 }
 
@@ -1040,31 +1114,8 @@ pub(super) fn basket(b: &mut Builder, p: Vec3, r: f32, h: f32, fill: Option<Mat>
 /// Костёр рудокопов: кольцо камней, зола, угли, шалашик из поленьев, огонь и свет; вокруг —
 /// брёвна-сиденья и чурбак.
 pub(super) fn fire_pit(b: &mut Builder, p: Vec3) {
-    b.at(p.x, p.z);
-    b.hearths.push(p);
-    let mut rng = Rng::new((p.x * 7.0 + p.z * 3.0) as i32 as u32);
-    b.mesh(Mat::Soot).disc(p + Vec3::Y * 0.025, 0.75, 14, true);
-    for k in 0..11 {
-        let a = TAU * k as f32 / 11.0 + rng.range(-0.1, 0.1);
-        let (x, z) = (p.x + a.cos() * 0.85, p.z + a.sin() * 0.85);
-        b.plant(PlantKind::Rock, Vec3::new(x, ground_y(x, z) - 0.015, z), rng.range(0.32, 0.45), rng.range(0.0, TAU), rng.int(64) as u32);
-    }
-    b.mesh(Mat::Coals).disc(p + Vec3::Y * 0.045, 0.38, 10, true);
-    for k in 0..5 {
-        let a = TAU * k as f32 / 5.0 + 0.3;
-        let d = Vec3::new(a.cos(), 0.0, a.sin());
-        log(b, p + d * 0.56 + Vec3::Y * 0.03, p + d * 0.07 + Vec3::Y * 0.56, 0.065, 0.045, 7000 + k);
-    }
-    // Обугленные головни с краю.
-    for _ in 0..3 {
-        let a = rng.range(0.0, TAU);
-        let q = p + Vec3::new(a.cos() * 0.45, 0.06, a.sin() * 0.45);
-        let t = Vec3::new(-a.sin(), 0.0, a.cos()) * 0.18;
-        rod(b, Mat::Soot, q - t, q + t, 0.035, 6);
-    }
-    b.torch(p.x, p.y + 0.5, p.z, Vec3::ZERO);
-    b.lamp(p + Vec3::Y * 1.0, Color::srgb(1.0, 0.6, 0.3), 30_000.0, 14.0);
-    kit::hidden(b, p - Vec3::new(0.75, 0.0, 0.75), p + Vec3::new(0.75, 0.3, 0.75));
+    // Костёр — общий (кольцо камней, зола по рельефу, шалашик, языки огня без подставки).
+    kit::campfire(b, p, 0.85);
     // Сиденья: бревно на камнях-подкладках и чурбак.
     for (k, ang) in [(0u32, 1.0f32), (1, 3.1)] {
         let c = p + Vec3::new(ang.cos(), 0.0, ang.sin()) * 2.2;
