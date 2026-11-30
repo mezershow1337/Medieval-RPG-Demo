@@ -578,12 +578,17 @@ pub fn episcopium(b: &mut Builder) {
         let z = c.z0 + 1.0 + k as f32 * (c.d() - 2.0) / 3.0;
         let bed = Rect::new(c.x0 + 1.0, z - 0.5, c.x1 - 1.0, z + 0.5);
         b.mesh(Mat::Earth).cuboid(bed.min3(0.0), bed.max3(0.2));
-        let mats = [Mat::HerbSilver, Mat::HerbGreen, Mat::PetalYellow, Mat::PetalPurple];
-        let n = (bed.w() / 0.6) as usize;
+        // На каждой грядке два вида (модели трав из Blender, как в диких зарослях): шалфей и
+        // полынь, мята и мальва, зверобой и тысячелистник, чабрец и подорожник — то, чем лечат
+        // в ксеноне. Кусты в два ряда вразбежку, виды чередуются отрезками.
+        let kinds = [("salvia", "artemisia"), ("mentha", "malva"), ("hypericum", "achillea"), ("thymus", "plantago")][k];
+        let step = if k == 3 { 0.32 } else { 0.45 };
+        let n = ((bed.w() - 0.3) / step) as usize;
         for i in 0..n {
-            let p = Vec3::new(bed.x0 + 0.3 + i as f32 * 0.6, 0.2, bed.cz());
-            b.mesh(Mat::HerbGreen).lathe(p, &[(0.0, 0.0), (0.2, 0.1), (0.14, 0.3), (0.0, 0.35)], 6);
-            b.mesh(mats[k]).lathe(p + Vec3::Y * 0.32, &[(0.0, 0.0), (0.06, 0.03), (0.0, 0.07)], 5);
+            let row = if i % 2 == 0 { -0.2 } else { 0.2 };
+            let p = Vec3::new(bed.x0 + 0.25 + i as f32 * step, 0.18, bed.cz() + row);
+            let herb = if (i / 4) % 2 == 0 { kinds.0 } else { kinds.1 };
+            super::outside::herb_plant(b, p, herb, 0.85, &mut rng);
         }
     }
     kit::cistern_mouth(b, Vec3::new(peri.court.cx(), 0.0, c.z1 + 1.0));

@@ -92,9 +92,17 @@ struct Near {
 }
 
 /// Полуширина дороги в точке `s` вдоль неё: кромка не по линейке, дорога то шире, то уже.
-fn half_at(spec: &RoadSpec, s: f32, id: u32, total: f32) -> f32 {
+/// `dead` — тупиковые концы (начало, конец): там дорога сходит на нет клином, а не
+/// обрывается круглым «языком» (облёт QA: road0208, road0283).
+fn half_at(spec: &RoadSpec, s: f32, id: u32, total: f32, dead: (bool, bool)) -> f32 {
     let seed = 7100 + id * 13;
-    match spec.kind {
+    let reach = match spec.kind {
+        RoadKind::Cart => 16.0,
+        _ => 7.0,
+    };
+    let fade = |d: f32| 0.08 + 0.92 * smoothstep(0.0, reach, d);
+    let end = if dead.0 { fade(s) } else { 1.0 } * if dead.1 { fade(total - s) } else { 1.0 };
+    end * match spec.kind {
         RoadKind::Cart => spec.half * (0.86 + 0.32 * fbm(s * 0.045, 3.1, seed)),
         RoadKind::Trail | RoadKind::Footpath => {
             // Как у прежней ленты тропы: ширина гуляет и сходит на нет к концам.
@@ -180,14 +188,32 @@ fn bake(specs: &[RoadSpec]) -> RoadMask {
         c: Vec2,
         s0: f32,
         total: f32,
+        dead: (bool, bool),
     }
+    // Конец дороги тупиковый, если рядом нет другой дороги (иначе он вливается в неё).
+    let joins = |id: usize, p: Vec2| {
+        specs.iter().enumerate().any(|(k, o)| {
+            k != id
+                && o.pts.windows(2).any(|w| {
+                    let (a, c) = (w[0], w[1]);
+                    let l = a.distance(c).max(1e-3);
+                    let t = ((p - a).dot(c - a) / (l * l)).clamp(0.0, 1.0);
+                    p.distance(a + (c - a) * t) < o.half + specs[id].half + 1.0
+                })
+        })
+    };
     let mut segs = Vec::new();
     for (id, spec) in specs.iter().enumerate() {
         let total: f32 = spec.pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let dead = match (spec.pts.first(), spec.pts.last()) {
+            // У городских ворот дорога входит в город во всю ширину.
+            (Some(a), Some(c)) => (!joins(id, *a) && terrain::city_distance(a.x, a.y) > 25.0, !joins(id, *c) && terrain::city_distance(c.x, c.y) > 25.0),
+            _ => (false, false),
+        };
         let mut s0 = 0.0;
         for w in spec.pts.windows(2) {
             if w[0].distance(w[1]) > 1e-3 {
-                segs.push(Seg { road: id as u32, a: w[0], c: w[1], s0, total });
+                segs.push(Seg { road: id as u32, a: w[0], c: w[1], s0, total, dead });
             }
             s0 += w[0].distance(w[1]);
         }
@@ -223,7 +249,7 @@ fn bake(specs: &[RoadSpec]) -> RoadMask {
                             continue;
                         }
                         let s = sg.s0 + t;
-                        let half = half_at(spec, s, sg.road, sg.total);
+                        let half = half_at(spec, s, sg.road, sg.total, sg.dead);
                         let sd = d - half;
                         if best.is_none_or(|n| sd < n.sd) {
                             best = Some(Near { sd, across: d / half.max(0.05), d, s, kind: spec.kind, road: sg.road });
@@ -338,6 +364,38 @@ pub fn road_edge_distance(x: f32, z: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Дорога в готское селение не идёт сквозь ограду загона (облёт QA, кадр town3418).
+    #[test]
+    fn goth_road_misses_the_pen() {
+        let m = road_mask().expect("у Херсонеса есть дороги");
+        let pen = city::outside::goth_pen();
+        for k in 0..=40 {
+            let t = k as f32 / 40.0;
+            for p in [
+                Vec2::new(pen.x0 + (pen.x1 - pen.x0) * t, pen.z0),
+                Vec2::new(pen.x0 + (pen.x1 - pen.x0) * t, pen.z1),
+                Vec2::new(pen.x0, pen.z0 + (pen.z1 - pen.z0) * t),
+                Vec2::new(pen.x1, pen.z0 + (pen.z1 - pen.z0) * t),
+            ] {
+                assert!(m.edge_distance(p.x, p.y) > 0.5, "ограда загона на дороге у {p}");
+            }
+        }
+    }
+
+    /// Тупиковые концы дорог: `cargo test print_dead_ends -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_dead_ends() {
+        let specs = city::outside::road_specs();
+        let m = road_mask().expect("дороги");
+        for s in &specs {
+            for p in [s.pts[0], *s.pts.last().unwrap()] {
+                // Тупик: в 1 м за концом уже не дорога, а в 6 м до конца — ещё дорога.
+                println!("{:?} end {:.1},{:.1} at_end {:.2} city {:.1}", s.kind, p.x, p.y, m.edge_distance(p.x, p.y), terrain::city_distance(p.x, p.y));
+            }
+        }
+    }
 
     #[test]
     fn roads_are_baked_into_the_ground() {

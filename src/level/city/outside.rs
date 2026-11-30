@@ -556,7 +556,7 @@ fn goth_village(b: &mut Builder) {
     m.cuboid(cr + Vec3::new(-0.08, 2.1, -0.6), cr + Vec3::new(0.08, 2.3, 0.6));
     kit::hidden(b, cr + Vec3::new(-0.12, -0.3, -0.12), cr + Vec3::new(0.12, 3.0, 0.12));
     // Загон.
-    let pen = Rect::new(c.x + 26.0, c.z - 8.0, c.x + 40.0, c.z + 6.0);
+    let pen = goth_pen();
     b.at(pen.cx(), pen.cz());
     low_wall(b, Vec2::new(pen.x0, pen.z0), Vec2::new(pen.x1, pen.z0));
     low_wall(b, Vec2::new(pen.x1, pen.z0), Vec2::new(pen.x1, pen.z1));
@@ -566,6 +566,13 @@ fn goth_village(b: &mut Builder) {
     let hay = g(pen.x1 - 3.0, pen.z1 - 3.0);
     b.roof(Mat::Thatch, |m| m.lathe(hay - Vec3::Y * 0.2, &[(1.3, 0.0), (1.4, 0.8), (1.0, 1.8), (0.0, 2.4)], 10));
     kit::hidden(b, hay - Vec3::new(1.0, 0.2, 1.0), hay + Vec3::new(1.0, 2.0, 1.0));
+}
+
+/// Загон готов — к югу от въезда: прежде он стоял прямо на дороге в селение, и дорога
+/// проходила сквозь его ограду.
+pub(crate) fn goth_pen() -> Rect {
+    let c = GOTH_VILLAGE;
+    Rect::new(c.x + 26.0, c.z - 24.0, c.x + 40.0, c.z - 10.0)
 }
 
 fn goth_house(b: &mut Builder, p: Vec2, front: kit::Side, k: usize, rng: &mut Rng) {
@@ -950,7 +957,7 @@ fn herbs(b: &mut Builder) {
 }
 
 /// `k` — множитель роста (середина куртины выше края).
-fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, k: f32, rng: &mut Rng) {
+pub(crate) fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, k: f32, rng: &mut Rng) {
     match herb {
         "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
         "quercus" => {
