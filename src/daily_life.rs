@@ -2422,7 +2422,8 @@ mod tests {
             for (i, p) in plans.people.iter().enumerate() {
                 for s in &p.segs {
                     let Seg::Stay(st) = s else { continue };
-                    if !matches!(st.act, Act::Sleep | Act::Away | Act::Lie) && !(seated(i) && st.act == Act::Write) {
+                    // Комит на приёме сидит на троне (тело в сиденье — так и задумано).
+                    if !matches!(st.act, Act::Sleep | Act::Away | Act::Lie | Act::Rule) && !(seated(i) && st.act == Act::Write) {
                         add(st.pos, format!("{i} {:?} {:?}", town.residents[i].role, st.act));
                     }
                     for e in st.rounds.iter().flat_map(|r| &r.errands) {

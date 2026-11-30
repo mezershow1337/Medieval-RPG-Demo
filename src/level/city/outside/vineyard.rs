@@ -317,7 +317,16 @@ fn stone_bank(b: &mut Builder, a: Vec2, c: Vec2, base_half: f32, top_half: f32, 
             let uu = u * (0.85 + 0.15 * end) + u.signum() * out;
             let vv = if v < 0.0 { v } else { v * end + up };
             let q = p + side * uu;
-            grid.push(Vec3::new(q.x, ground + vv, q.y));
+            // Верх вала — не ниже земли под самой точкой: поперёк склона земля выше середины,
+            // и дёрн проступал сквозь верх вала.
+            let g = if (2..=4).contains(&j) {
+                // и между соседними сечениями (земля там бывает выпуклой).
+                let half = dir * (step * 0.5);
+                [q, q + half, q - half].iter().fold(ground, |m, r| m.max(terrain::mesh_y(r.x, r.y)))
+            } else {
+                ground
+            };
+            grid.push(Vec3::new(q.x, g + vv, q.y));
         }
     }
     let w = prof.len();

@@ -104,7 +104,7 @@ pub fn hall(b: &mut Builder) {
     for (x, z) in [(h.x0, h.z0), (h.x1, h.z0), (h.x0, h.z1), (h.x1, h.z1)] {
         let sx = if x > cx { -1.0 } else { 1.0 };
         let sz = if z > h.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, x + sx * t / 2.0, z + sz * t / 2.0, HALL_H, t);
+        kit::quoins(b, x + sx * t / 2.0, z + sz * t / 2.0, sx, sz, HALL_H, t);
     }
     // Карниз под крышей и пояс над окнами — тёсаный известняк.
     let m = b.mesh(lime);
