@@ -148,7 +148,7 @@ fn hut_rect() -> Rect {
     Rect::new(mx - 25.0, fz - 10.0, mx - 20.0, fz - 5.5)
 }
 
-/// Пол землянки: посередине между нижним и верхним краем склона (на треть в земле).
+/// Пол избушки: посередине между нижним и верхним краем склона (выше срезано, ниже — цоколь).
 fn hut_floor() -> f32 {
     let (lo, hi) = terrace_levels(hut_rect());
     (lo + hi) * 0.5
@@ -334,16 +334,21 @@ pub fn mines(b: &mut Builder) {
 
 /// Плоский круг, лежащий по рельефу (каждая вершина — на земле).
 fn ground_disc(b: &mut Builder, mat: Mat, c: Vec3, r: f32, lift: f32) {
-    let n = 20;
-    let rings = ((r / 1.2).ceil() as usize).max(3);
+    // По самому мешу рельефа и мелко (кольца ~0,6 м): крупные кольца по гладкой высоте на
+    // буграх уходили под землю, и сквозь пятно проступала трава.
+    let n = 28;
+    let rings = ((r / 0.6).ceil() as usize).max(3);
     let m = b.mesh(mat);
     // Край рваный: радиус гуляет по углу (шум по окружности, без шва).
     let seed = (c.x * 13.0 + c.z * 7.0) as i32 as u32;
+    // Пятна одного материала ложатся друг на друга (кучки у ям): меньшее — чуть выше, и у каждого
+    // свой миллиметровый сдвиг, иначе на нахлёсте они мерцали.
+    let lift = lift + 0.004 / r.max(0.3) + (seed % 8) as f32 * 0.0015;
     let at = |rr: f32, a: f32| {
         let wob = 0.82 + 0.36 * terrain::fbm(a.cos() * 1.6 + 5.0, a.sin() * 1.6 + 5.0, seed);
         let rr = rr * wob;
         let (x, z) = (c.x + a.cos() * rr, c.z + a.sin() * rr);
-        Vec3::new(x, ground_y(x, z) + lift, z)
+        Vec3::new(x, terrain::mesh_y(x, z) + lift, z)
     };
     for ring in 0..rings {
         let (r0, r1) = (r * ring as f32 / rings as f32, r * (ring + 1) as f32 / rings as f32);
@@ -482,7 +487,8 @@ fn mine(b: &mut Builder) {
     models::face_cliff(b, mx, y, fz, x0, x1, brow);
     // Бока выемки смотрят внутрь (на площадку), иначе снаружи видна щель в небо.
     for (x, n) in [(x0, Vec3::X), (x1, Vec3::NEG_X)] {
-        let lo = |p: Vec2| ground_y(p.x, p.y).min(inner_y(p.x, p.y));
+        // До уступа низ борта — пол площадки: иначе между полом и рельефом у кромки щель в небо.
+        let lo = |p: Vec2| { let g = ground_y(p.x, p.y).min(inner_y(p.x, p.y)); if p.y < fz { g.min(models::yard_y(p.x, p.y) - 0.05) } else { g } };
         let hi = |p: Vec2| ground_y(p.x, p.y).max(inner_y(p.x, p.y));
         // Две части — до уступа и за ним: иначе квадрат через линию уступа срезает угол (щель).
         for (za, zb) in [(hole.z0, fz - 0.001), (fz + 0.001, hole.z1)] {
@@ -607,7 +613,7 @@ fn mine(b: &mut Builder) {
         t.decor([-3.0, 0.0, -2.75], [3.0, 0.03, 2.75], Mat::Earth);
         kit::bloomery(t, "Сыродутный горн рудника", Vec3::new(-1.0, 0.0, 0.0), Vec3::Z);
     });
-    // Землянка рудокопов: сруб из круглого леса, наполовину в земле, кровля из дёрна.
+    // Избушка рудокопов: сруб из круглого леса на площадке, врезанной в склон, на бутовом цоколе.
     models::dugout(b, hut_rect(), hut_floor());
     models::fire_pit(b, mine_fire_pos());
     // Шурф с воротом наверху горки.
@@ -615,37 +621,9 @@ fn mine(b: &mut Builder) {
     knoll_dressing(b, &mut rng);
 }
 
-/// Натоптанная тропа по рельефу (лента шириной `w`): края рваные (каждый — свой шум),
-/// к концам тропа сходит на нет, без тупых прямоугольных торцов.
-pub(crate) fn path_ribbon(b: &mut Builder, pts: &[Vec2], w: f32) {
-    let mut samples: Vec<(Vec2, Vec2)> = Vec::new();
-    for seg in pts.windows(2) {
-        let (a, c) = (seg[0], seg[1]);
-        let n = (a.distance(c) / 0.5).ceil().max(1.0) as usize;
-        let dir = (c - a).normalize_or_zero();
-        let side = Vec2::new(-dir.y, dir.x);
-        for k in 0..n {
-            samples.push((a + (c - a) * (k as f32 / n as f32), side));
-        }
-    }
-    if let (Some(&last), Some(&(_, side))) = (pts.last(), samples.last()) {
-        samples.push((last, side));
-    }
-    let total = samples.len().max(2) - 1;
-    let m = b.mesh(Mat::Earth);
-    let at = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.05, p.y);
-    let half = |k: usize, p: Vec2, seed: u32| {
-        let t = k as f32 / total as f32;
-        let taper = terrain::smoothstep(0.0, 0.12, t) * terrain::smoothstep(0.0, 0.12, 1.0 - t);
-        let n = terrain::fbm(p.x * 0.55, p.y * 0.55, seed);
-        w * 0.5 * (0.55 + 0.9 * n) * (0.25 + 0.75 * taper)
-    };
-    for (k, pair) in samples.windows(2).enumerate() {
-        let ((p0, s0), (p1, s1)) = (pair[0], pair[1]);
-        let (l0, l1) = (half(k, p0, 301), half(k + 1, p1, 301));
-        let (r0, r1) = (half(k, p0, 307), half(k + 1, p1, 307));
-        m.quad([at(p0 - s0 * l0), at(p1 - s1 * l1), at(p1 + s1 * r1), at(p0 + s0 * r0)], Vec3::Y);
-    }
+/// Натоптанные тропинки рудника: (ось, ширина) — для карты дорог (`level::roads`).
+pub fn footpaths() -> Vec<(Vec<Vec2>, f32)> {
+    vec![(shaft_trail().to_vec(), 1.3), (roast_trail().to_vec(), 1.2)]
 }
 
 /// Горка не голая: выходы породы и осыпи по склонам, тропа к шурфу, крепёжный лес у устья,
@@ -699,11 +677,13 @@ fn knoll_dressing(b: &mut Builder, rng: &mut Rng) {
         }
         ground_disc(b, Mat::Earth, g(mx + side * 11.5, fz - 1.5), 2.2, 0.03);
     }
-    // Тропа к шурфу (по ней носят бадьи) и тропа от площадки к обжигу.
-    path_ribbon(b, &trail, 1.3);
-    path_ribbon(b, &roast_trail(), 1.2);
+    // Тропа к шурфу (по ней носят бадьи) и тропа от площадки к обжигу — их рисует земля
+    // по карте дорог (`footpaths`).
     // Крепёжный лес у устья: штабель окорённых стоек на подкладках.
-    let ts = g(mx - 6.2, fz - 3.6);
+    // Стоит на полу площадки (он ниже рельефа карты высот — вырез в горке), а не на рельефе.
+    // По нижнему из концов подкладок: от середины на уклоне площадки край висел на 12 см.
+    let ty = [(-1.1f32, -0.75f32), (1.1, -0.75), (-1.1, 0.75), (1.1, 0.75)].iter().map(|&(dx, dz)| models::yard_y(mx - 6.2 + dx, fz - 3.6 + dz)).fold(f32::MAX, f32::min);
+    let ts = Vec3::new(mx - 6.2, ty - 0.03, fz - 3.6);
     b.at(ts.x, ts.z);
     for sx in [-1.1f32, 1.1] {
         models::log(b, ts + Vec3::new(sx, 0.07, -0.75), ts + Vec3::new(sx, 0.07, 0.75), 0.075, 0.07, 3000 + (sx > 0.0) as u32);
@@ -793,7 +773,7 @@ fn charcoal_camp(b: &mut Builder) {
             continue;
         }
         let foot = hp + Vec3::new(a.cos() * 2.0, -0.1, a.sin() * 2.0);
-        b.mesh(Mat::Wood).beam(foot, hp + Vec3::Y * 3.4, 0.05, 0.05, Vec3::Y);
+        kit::pole(b, foot, hp + Vec3::Y * 3.4, 0.05);
     }
     b.roof(Mat::Earth, |m| m.lathe(hp - Vec3::Y * 0.05, &[(2.05, 0.0), (1.55, 1.0), (0.85, 2.2), (0.25, 3.0), (0.0, 3.05)], 12));
     b.roof(Mat::Thatch, |m| m.lathe(hp + Vec3::Y * 2.2, &[(0.9, 0.0), (0.3, 0.8), (0.0, 0.85)], 10));
@@ -847,12 +827,12 @@ fn charcoal_camp(b: &mut Builder) {
     billet_cord(b, cord, 0.1, 3.2, &mut rng);
     let sh = g(c.x + 6.0, c.y + 4.5);
     b.at(sh.x, sh.z);
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for sx in [-0.6f32, 0.6] {
-        m.beam(sh + Vec3::new(sx - 0.3, 0.0, -0.3), sh + Vec3::new(sx + 0.3, 0.9, 0.3), 0.04, 0.04, Vec3::Y);
-        m.beam(sh + Vec3::new(sx + 0.3, 0.0, -0.3), sh + Vec3::new(sx - 0.3, 0.9, 0.3), 0.04, 0.04, Vec3::Y);
+        m.beam_along(sh + Vec3::new(sx - 0.3, 0.0, -0.3), sh + Vec3::new(sx + 0.3, 0.9, 0.3), 0.04, 0.04, Vec3::Y);
+        m.beam_along(sh + Vec3::new(sx + 0.3, 0.0, -0.3), sh + Vec3::new(sx - 0.3, 0.9, 0.3), 0.04, 0.04, Vec3::Y);
     }
-    m.beam(sh + Vec3::new(-1.1, 0.7, 0.0), sh + Vec3::new(1.2, 0.72, 0.05), 0.12, 0.12, Vec3::Y);
+    m.beam_along(sh + Vec3::new(-1.1, 0.7, 0.0), sh + Vec3::new(1.2, 0.72, 0.05), 0.12, 0.12, Vec3::Y);
     kit::hidden(b, sh - Vec3::new(0.9, 0.0, 0.4), sh + Vec3::new(0.9, 0.85, 0.4));
     // Корзины с готовым углём и лестница: на кучу влезают пробивать отдушины, а пока куча
     // не горит — лестница лежит у поленницы, одним концом на штабеле.
@@ -865,12 +845,12 @@ fn charcoal_camp(b: &mut Builder) {
     // Грабли (выгребать уголь из разобранной кучи) лежат зубьями вверх.
     let rk = g(c.x + 0.5, c.y + 5.5) + Vec3::Y * 0.03;
     let rd = Vec3::new(0.5, 0.0, 0.86);
-    b.mesh(Mat::Wood).beam(rk, rk + rd * 1.7, 0.02, 0.02, Vec3::Y);
+    kit::pole(b, rk, rk + rd * 1.7, 0.02);
     let head = Vec3::new(rd.z, 0.0, -rd.x);
     b.mesh(Mat::Wood).beam(rk - head * 0.28, rk + head * 0.28, 0.03, 0.025, Vec3::Y);
     for k in 0..7 {
         let q = rk + head * (-0.24 + k as f32 * 0.08);
-        b.mesh(Mat::Wood).beam(q, q + Vec3::Y * 0.12 - rd * 0.03, 0.008, 0.008, rd);
+        kit::pole(b, q, q + Vec3::Y * 0.12 - rd * 0.03, 0.008);
     }
     campfire(b, g(c.x - 3.0, c.y - 3.5));
     // Дубовый лес вокруг поляны (уголь жгут там, где рубят), просвет — к тропе.
@@ -963,6 +943,13 @@ fn burnt_patch(b: &mut Builder, c: Vec3, r: f32, rng: &mut Rng) {
 /// Штабель нарезанного дёрна (пласты травой вниз) — им укрывают кучу.
 fn sod_stack(b: &mut Builder, p: Vec3, yaw: f32, rng: &mut Rng) {
     let (dir, side) = (Vec3::new(yaw.sin(), 0.0, yaw.cos()), Vec3::new(yaw.cos(), 0.0, -yaw.sin()));
+    // На склоне штабель ложится нижним краем на землю (верхний край уходит в склон),
+    // а не висит углом над ним.
+    let low = [(-0.8f32, -0.4f32), (0.8, -0.4), (-0.8, 0.4), (0.8, 0.4)]
+        .map(|(s, d)| { let q = p + side * s + dir * d; crate::level::ground_y(q.x, q.z) })
+        .into_iter()
+        .fold(p.y, f32::min);
+    let p = Vec3::new(p.x, low, p.z);
     for layer in 0..3 {
         let n = 3 - layer;
         for k in 0..n {
@@ -1024,7 +1011,7 @@ fn log_stack(b: &mut Builder, p: Vec3, yaw: f32, len: f32, rows: usize, rng: &mu
     for s in [-1.0f32, 1.0] {
         for e in [-0.5f32, 0.5] {
             let q = p + side * (s * 0.62) + dir * (len * e * 0.8);
-            b.mesh(Mat::Wood).beam(q - Vec3::Y * 0.1, q + Vec3::Y * (top + 0.15) + side * (s * 0.05), 0.035, 0.035, dir);
+            kit::pole(b, q - Vec3::Y * 0.1, q + Vec3::Y * (top + 0.15) + side * (s * 0.05), 0.035);
         }
     }
     let (a, c) = (p - dir * (len / 2.0) - side * 0.7, p + dir * (len / 2.0) + side * 0.7);
@@ -1051,7 +1038,7 @@ fn billet_cord(b: &mut Builder, p: Vec3, yaw: f32, len: f32, rng: &mut Rng) {
     for e in [-0.5f32, 0.5] {
         for s in [-1.0f32, 1.0] {
             let q = p + dir * (len * e + 0.08 * e.signum()) + side * (s * 0.3);
-            b.mesh(Mat::Wood).beam(q - Vec3::Y * 0.1, q + Vec3::Y * (h + 0.2), 0.04, 0.04, side);
+            kit::pole(b, q - Vec3::Y * 0.1, q + Vec3::Y * (h + 0.2), 0.04);
         }
     }
     let (a, c) = (p - dir * (len / 2.0) - side * 0.4, p + dir * (len / 2.0) + side * 0.4);
@@ -1063,14 +1050,14 @@ fn ladder(b: &mut Builder, foot: Vec3, top: Vec3, width: f32) {
     let dir = (top - foot).normalize_or(Vec3::Y);
     let side = dir.cross(Vec3::Y).normalize_or(Vec3::X) * (width / 2.0);
     let up = side.cross(dir).normalize_or(Vec3::Y);
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for s in [-1.0f32, 1.0] {
-        m.beam(foot + side * s, top + side * s, 0.03, 0.03, up);
+        m.beam_along(foot + side * s, top + side * s, 0.03, 0.03, up);
     }
     let n = ((top - foot).length() / 0.35) as usize;
     for k in 1..n {
         let q = foot.lerp(top, k as f32 / n as f32);
-        m.beam(q - side * 1.1, q + side * 1.1, 0.018, 0.018, up);
+        m.beam_along(q - side * 1.1, q + side * 1.1, 0.018, 0.018, up);
     }
 }
 
@@ -1186,8 +1173,33 @@ fn quarry(b: &mut Builder) {
     let apex = t + Vec3::Y * 3.6;
     for k in 0..3 {
         let a = k as f32 / 3.0 * TAU;
-        b.mesh(Mat::Wood).beam(t + Vec3::new(a.cos() * 1.4, 0.0, a.sin() * 1.4), apex, 0.07, 0.07, Vec3::Y);
+        kit::pole(b, t + Vec3::new(a.cos() * 1.4, 0.0, a.sin() * 1.4), apex, 0.07);
     }
-    b.mesh(Mat::Canvas).beam(apex, t + Vec3::Y * 1.2, 0.015, 0.015, Vec3::X);
+    b.mesh(Mat::Rope).beam(apex, t + Vec3::Y * 1.2, 0.015, 0.015, Vec3::X);
     pick_tool(b, Vec3::new(c.x - 1.0, y, c.y - 0.3), Vec3::new(c.x - 0.9, y + 1.0, c.y - 0.05), Vec3::X);
+}
+
+#[cfg(test)]
+mod seam_probe {
+    use super::*;
+
+    /// Шов между своей землёй площадки рудника и картой высот вокруг выреза.
+    #[test]
+    #[ignore]
+    fn print_yard_seams() {
+        let hole = mine_hole();
+        let (_, fz) = MINE_FACE;
+        println!("hole {:?} fz {fz} floor {}", hole, mine_floor());
+        for k in 0..=12 {
+            let z = hole.z0 + (fz - hole.z0) * k as f32 / 12.0;
+            for x in [hole.x0, hole.x1] {
+                println!("side x={x:.1} z={z:.1}: yard {:.2} ground_in {:.2} ground_out {:.2}", models::yard_y(x, z), ground_y(x + 0.01, z), ground_y(x - 0.01, z));
+            }
+        }
+        println!("cabin {:?} floor {:.2} fire {:?}", hut_rect(), hut_floor(), mine_fire_pos());
+        for k in 0..=6 {
+            let x = hole.x0 + hole.w() * k as f32 / 6.0;
+            println!("front x={x:.1}: yard {:.2} ground {:.2}", models::yard_y(x, hole.z0), ground_y(x, hole.z0 - 0.01));
+        }
+    }
 }

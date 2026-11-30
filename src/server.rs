@@ -174,10 +174,12 @@ pub fn run(socket: UdpSocket, with_logging: bool) {
         .add_plugins(crate::civil_server::CivilServerPlugin)
         .add_plugins(crate::world_clock::ClockServerPlugin)
         .add_plugins(crate::daily_life::LifeServerPlugin)
+        .add_plugins(crate::torch_server::TorchServerPlugin)
         .insert_resource(SnapshotTimer { timer: Timer::from_seconds((1.0 / SNAPSHOT_RATE_HZ) as f32, TimerMode::Repeating), tick: 0 })
         .add_observer(on_server_event)
         .add_plugins(crate::loot_server::LootServerPlugin)
         .add_plugins(crate::doors::DoorServerPlugin)
+        .add_plugins(crate::gates::GatesServerPlugin)
         .add_plugins(crate::shop_hours::ShopHoursServerPlugin)
         .add_plugins(crate::map::MapServerPlugin)
         .add_plugins(crate::trade_server::TradeServerPlugin)
@@ -389,6 +391,10 @@ fn receive_client_messages(
                 civil.answers.push((id, answer));
                 continue;
             }
+            if let ClientMessage::Audience(ask) = msg {
+                civil.audience.push((id, ask));
+                continue;
+            }
             // Сохранить можно и мёртвым, и в карцере.
             if let ClientMessage::SaveGame { slot, token } = msg {
                 saves.0.push(crate::saves_server::SaveRequest { player: id, slot, token });
@@ -415,7 +421,7 @@ fn receive_client_messages(
                     actor.fighter.set_guard(on);
                 }
                 ClientMessage::Holster { on } => actor.holstered = on,
-                ClientMessage::Law(_) | ClientMessage::PlayerState { .. } | ClientMessage::SaveGame { .. } => {}
+                ClientMessage::Law(_) | ClientMessage::Audience(_) | ClientMessage::PlayerState { .. } | ClientMessage::SaveGame { .. } => {}
             }
         }
         // Положение.

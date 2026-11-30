@@ -509,10 +509,10 @@ fn house(b: &mut Builder, f: Frame, shops: bool, special: Shop, rng: &mut Rng, m
         stair_rect = Some(f.rect(stair_u - 0.75, stair_u + 0.75, FRONT_D, FRONT_D + n * 0.6 + 1.2));
         // Перильца из жердей вдоль открытой стороны.
         let side = Vec3::new(dir.z, 0.0, -dir.x) * 0.55;
-        b.mesh(Mat::Wood).beam(foot + side + Vec3::Y * 0.9, foot + side + dir * (n * 0.6) + Vec3::Y * (top + 0.9), 0.03, 0.03, Vec3::Y);
+        kit::pole(b, foot + side + Vec3::Y * 0.9, foot + side + dir * (n * 0.6) + Vec3::Y * (top + 0.9), 0.03);
         for k in [0.0, 0.5, 1.0] {
             let q = foot + side + dir * (n * 0.6 * k);
-            b.mesh(Mat::Wood).beam(q + Vec3::Y * (top * k).max(0.0), q + Vec3::Y * (top * k + 0.9), 0.025, 0.025, Vec3::X);
+            kit::pole(b, q + Vec3::Y * (top * k).max(0.0), q + Vec3::Y * (top * k + 0.9), 0.025);
         }
         let m = b.mesh(Mat::Wood);
         let n = (w / 1.1) as usize;
@@ -554,7 +554,7 @@ fn house(b: &mut Builder, f: Frame, shops: bool, special: Shop, rng: &mut Rng, m
         let p = f.p(u, 0.0, v);
         let sx = if p.x > f.r.cx() { -1.0 } else { 1.0 };
         let sz = if p.z > f.r.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, h_front, OUTER_T);
+        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, sx, sz, h_front, OUTER_T);
     }
     // Навесы над лавками.
     let mut frng = Rng::new(if shape.seed != 0 { shape.seed.wrapping_mul(131) } else { (f.r.x0 * 7.0 + f.r.z0 * 131.0) as i32 as u32 } ^ 0x5eed);
@@ -945,7 +945,7 @@ fn townhouse(b: &mut Builder, f: Frame, shop: bool, rng: &mut Rng, mode: LotMode
         let p = f.p(u, 0.0, v);
         let sx = if p.x > f.r.cx() { -1.0 } else { 1.0 };
         let sz = if p.z > f.r.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, h, OUTER_T);
+        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, sx, sz, h, OUTER_T);
     }
     if shop {
         let cloth = [Mat::Canvas, Mat::Canvas, Mat::Rug, Mat::Felt, Mat::Cloth][frng.int(5)];
@@ -1155,7 +1155,7 @@ fn square(b: &mut Builder, r: Rect, seed: u32) {
         kit::hidden(b, well + Vec3::new(1.03, 0.0, -1.17), well + Vec3::new(1.17, 2.5, -1.03));
         kit::hidden(b, well + Vec3::new(-1.17, 0.0, 1.03), well + Vec3::new(-1.03, 2.5, 1.17));
         kit::hidden(b, well + Vec3::new(1.03, 0.0, 1.03), well + Vec3::new(1.17, 2.5, 1.17));
-        kit::hip_roof(b, Rect::new(well.x - 1.5, well.z - 1.5, well.x + 1.5, well.z + 1.5), 2.5, 0.8);
+        kit::hip_roof(b, Rect::new(well.x - 1.5, well.z - 1.5, well.x + 1.5, well.z + 1.5), 2.5, 0.8, 0.0);
     }
     // Дерево в углу, скамьи по краям.
     let corner = Vec3::new(if rng.chance(0.5) { r.x0 + 2.6 } else { r.x1 - 2.6 }, 0.0, if rng.chance(0.5) { r.z0 + 2.6 } else { r.z1 - 2.6 });
@@ -1322,21 +1322,23 @@ fn finish(b: &mut Builder, f: &Frame, windows: &[(f32, f32, f32, f32)], fin: &Fi
             }
             2 => {
                 // Жердь из окна, на ней сохнет бельё: рубахи, полотно, покрывало.
-                let a = f.p(u, top - 0.25, 0.25);
-                let c = f.p(u, top - 0.2, -1.5);
-                b.mesh(Mat::Wood).beam(a, c, 0.018, 0.018, Vec3::Y);
+                // Комлем жердь лежит на подоконнике в толще стены, наружу поднимается
+                // (раньше висела в середине проёма, ни на что не опираясь).
+                let (y_in, y_out) = (sill + 0.02, (top - 0.08).max(sill + 0.5));
+                let pole_y = |d: f32| y_in + (y_out - y_in) * (0.25 - d) / 1.75;
+                let a = f.p(u, y_in, 0.25);
+                let c = f.p(u, y_out, -1.5);
+                kit::pole(b, a, c, 0.018);
                 let mut v = 0.25;
                 while v < 1.35 {
                     let len = rng.range(0.28, 0.45);
                     let drop = rng.range(0.45, 0.85);
                     let cloth = [Mat::Canvas, Mat::Canvas, Mat::Canvas, Mat::Canvas, Mat::Felt, Mat::Cloth][rng.int(6)];
-                    let top0 = f.p(u, top - 0.21, -v);
-                    let top1 = f.p(u, top - 0.21, -v - len);
+                    let top0 = f.p(u, pole_y(-v) + 0.01, -v);
+                    let top1 = f.p(u, pole_y(-v - len) + 0.01, -v - len);
                     let sag = along * rng.range(-0.012, 0.012);
                     let q = [top0, top1, top1 - Vec3::Y * drop + sag, top0 - Vec3::Y * (drop * rng.range(0.85, 1.0)) + sag];
-                    let m = b.mesh(cloth);
-                    m.quad(q, along);
-                    m.quad(q, -along);
+                    kit::laundry(b, cloth, q[0], q[1], drop, along, (q[0].x * 31.0 + q[0].z * 17.0 + q[0].y * 5.0) as i32 as u32);
                     v += len + 0.08;
                 }
             }
@@ -1493,8 +1495,7 @@ fn basket(b: &mut Builder, p: Vec3, r: f32, fill: Mat) {
 
 /// Мешок из грубого холста, завязанный у горла.
 fn sack(b: &mut Builder, p: Vec3, h: f32) {
-    let r = h * 0.36;
-    b.mesh(Mat::Felt).lathe(p, &[(0.0, 0.0), (r * 0.9, 0.0), (r * 1.05, h * 0.3), (r, h * 0.62), (r * 0.55, h * 0.85), (r * 0.18, h * 0.9), (r * 0.3, h), (0.0, h)], 10);
+    kit::grain_sack(b, p, h, None, (p.x * 13.0 + p.z * 7.0) as i32 as u32);
 }
 
 /// Настенная полка на кронштейнах (без коллизии) с кувшинами, мисками и кружками.
@@ -1504,7 +1505,7 @@ fn wall_shelf(b: &mut Builder, a: Vec3, c: Vec3, n: Vec3, rng: &mut Rng) {
     b.mesh(Mat::Wood).beam(a + n * 0.14, c + n * 0.14, 0.13, 0.02, Vec3::Y);
     for t in [0.12, 0.88] {
         let q = a + (c - a) * t;
-        b.mesh(Mat::Wood).beam(q + n * 0.02 - Vec3::Y * 0.25, q + n * 0.24 - Vec3::Y * 0.02, 0.02, 0.02, along);
+        kit::pole(b, q + n * 0.02 - Vec3::Y * 0.25, q + n * 0.24 - Vec3::Y * 0.02, 0.02);
     }
     let k = (len / 0.2) as usize;
     for i in 0..k {
@@ -1523,13 +1524,14 @@ fn wall_shelf(b: &mut Builder, a: Vec3, c: Vec3, n: Vec3, rng: &mut Rng) {
 
 /// Шест под потолком с подвешенными связками (лук, чеснок, травы, колбасы).
 fn hanging_wares(b: &mut Builder, a: Vec3, c: Vec3, mats: &[Mat], rng: &mut Rng) {
-    b.mesh(Mat::Wood).beam(a, c, 0.025, 0.025, Vec3::Y);
+    kit::pole(b, a, c, 0.025);
     let len = (c - a).length();
     let n = (len / 0.35) as usize;
     for i in 0..n {
-        let q = a + (c - a) * ((i as f32 + 0.5) / n as f32);
+        // Точка на оси самой жерди (kit::pole гнётся, прямая a→c до неё не доставала).
+        let q = kit::pole_at(a, c, (i as f32 + 0.5) / n as f32);
         let drop = rng.range(0.18, 0.34);
-        b.mesh(Mat::Wood).beam(q, q - Vec3::Y * 0.12, 0.004, 0.004, Vec3::X);
+        b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.12, 0.004, 0.004, Vec3::X);
         let m = mats[rng.int(mats.len())];
         b.mesh(m).lathe(q - Vec3::Y * (0.12 + drop), &[(0.0, 0.0), (0.035, 0.04), (0.045, drop * 0.5), (0.03, drop), (0.0, drop)], 7);
     }
@@ -1643,10 +1645,12 @@ fn shop_fittings(b: &mut Builder, f: &Frame, u0: f32, u1: f32, kind: Shop, front
             kit::shelf(b, back, 3, rng, Mat::Ceramic);
             kit::jug(b, p + Vec3::new(-0.3, 0.0, 0.0), 0.16, Mat::Bronze);
             b.mesh(Mat::Limestone).lathe(p + Vec3::new(0.3, 0.0, 0.0), &[(0.0, 0.0), (0.16, 0.0), (0.18, 0.15), (0.12, 0.15), (0.08, 0.06), (0.0, 0.06)], 10);
+            // Пучки висят на жерди от стены до стены (без неё бечёвки уходили в пустоту под кровлей).
+            b.mesh(Mat::Wood).beam(Vec3::new(r.x0 - 0.15, H1 - 0.05, r.cz()), Vec3::new(r.x1 + 0.15, H1 - 0.05, r.cz()), 0.025, 0.025, Vec3::Y);
             for k in 0..6 {
                 let t = (k as f32 + 0.5) / 6.0;
                 let q = Vec3::new(r.x0 + r.w() * t, H1 - 0.6, r.cz());
-                b.mesh(Mat::Wood).beam(q + Vec3::Y * 0.55, q + Vec3::Y * 0.2, 0.01, 0.01, Vec3::X);
+                kit::pole(b, q + Vec3::Y * 0.55, q + Vec3::Y * 0.2, 0.01);
                 b.mesh(if k % 2 == 0 { Mat::HerbSilver } else { Mat::HerbGreen }).lathe(q, &[(0.0, -0.1), (0.1, 0.0), (0.06, 0.2), (0.0, 0.25)], 6);
             }
             b.lamp(r.center(2.6), Color::srgb(1.0, 0.75, 0.45), 6_000.0, 6.0);
@@ -1720,7 +1724,7 @@ fn courtyard(b: &mut Builder, f: &Frame, (u0, u1): (f32, f32), (v0, v1): (f32, f
     let corner = f.p(u1 - 1.4, 0.0, v1 - 1.4);
     let corner_free = back_door.is_none_or(|door_u| door_u < u1 - 3.6) && side_gate.is_none_or(|gv| gv < v1 - 4.4);
     match if corner_free { rng.int(5) } else { rng.int(5) + 5 } {
-        0 => kit::bread_oven(b, corner, 0.8),
+        0 => kit::bread_oven(b, corner, 0.8, f.p(u1 - 2.4, 0.0, v1 - 2.4) - corner),
         1 => kit::wine_press(b, f.rect(u1 - 2.4, u1 - 0.6, v1 - 2.2, v1 - 0.4).inset(0.0)),
         2 => kit::hand_mill(b, corner),
         3 => kit::woodpile(b, f.rect(u1 - 0.9, u1 - 0.2, v1 - 3.2, v1 - 0.8), 0.8),
@@ -1767,34 +1771,40 @@ fn pergola(b: &mut Builder, f: &Frame, u0: f32, u1: f32, v: f32, rng: &mut Rng) 
         let dv = deep * j as f32 / 4.0;
         m.beam(f.p(u0 - 0.3, h + 0.07, v + dv), f.p(u1 + 0.3, h + 0.07, v + dv), 0.022, 0.022, Vec3::Y);
     }
-    // Лоза: узловатый ствол вьётся по столбу.
-    let mut seed = Rng::new(((u0 * 53.0 + v * 29.0 + f.r.x0 * 7.0) as i32 as u32) ^ 0x71e5);
+    // Столбы твёрдые: сквозь них не проходят и у них не встают.
     for k in 0..=n {
-        if seed.chance(0.25) {
-            continue;
-        }
         let u = u0 + (u1 - u0) * k as f32 / n as f32;
-        let dv = if seed.chance(0.5) { 0.0 } else { deep };
-        let pts: Vec<Vec3> = (0..=6).map(|i| {
-            let t = i as f32 / 6.0;
-            let a = t * 5.0 + k as f32;
-            f.p(u + a.cos() * 0.07, t * (h + 0.05), v + dv + a.sin() * 0.07)
-        }).collect();
-        b.mesh(Mat::Timber).beam_path(&pts, 0.025, 0.025, Vec3::X);
-    }
-    // Шапка листвы: низкие неровные подушки внахлёст, местами свисают плети.
-    let leaves = b.mesh(Mat::Leaves);
-    let count = ((u1 - u0) * 1.6) as usize + 2;
-    for _ in 0..count {
-        let (u, dv) = (seed.range(u0 - 0.1, u1 + 0.1), seed.range(-0.1, deep + 0.1));
-        let r = seed.range(0.45, 0.8);
-        let top = seed.range(0.16, 0.3);
-        let p = f.p(u, h + 0.06, v + dv);
-        leaves.lathe(p, &[(0.0, -0.1), (r * 0.7, -0.08), (r, 0.02), (r * 0.8, top * 0.7), (r * 0.4, top), (0.0, top * 1.05)], 7);
-        if seed.chance(0.3) {
-            let q = f.p(u + seed.range(-0.3, 0.3), h - 0.35, v + dv + seed.range(-0.3, 0.3));
-            leaves.lathe(q, &[(0.0, -0.25), (0.12, -0.1), (0.16, 0.2), (0.0, 0.4)], 5);
+        for dv in [0.0, deep] {
+            let q = f.p(u, 0.0, v + dv);
+            kit::hidden(b, q - Vec3::new(0.06, 0.0, 0.06), q + Vec3::new(0.06, h, 0.06));
         }
+    }
+    // Лоза (модель из Blender, `tools/vegetation/blender_vine_arbor.py`): у каждого столба по
+    // кусту, то в одном ряду, то в другом. Штамб поднимается рядом со столбом, рукава и
+    // побеги лежат на жердях пологом, за краем свисают плети, грозди — сквозь просветы.
+    // Размеры беседки выше (столб 2,35, жерди через 0,45 на глубину 1,8) — те же, что в модели.
+    let mut seed = Rng::new(((u0 * 53.0 + v * 29.0 + f.r.x0 * 7.0) as i32 as u32) ^ 0x71e5);
+    let along = (f.p(u0 + 1.0, 0.0, v) - f.p(u0, 0.0, v)).normalize_or_zero();
+    for k in 0..=n {
+        let u = u0 + (u1 - u0) * k as f32 / n as f32;
+        let far = seed.chance(0.5);
+        let (dv, inward) = if far { (deep, -1.0) } else { (0.0, 1.0) };
+        let d = (f.p(u, 0.0, v + dv + inward) - f.p(u, 0.0, v + dv)).normalize_or_zero();
+        // Модель смотрит внутрь беседки своей осью −Z.
+        let yaw = (-d.x).atan2(-d.z);
+        let local_x = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+        let plus = local_x.dot(along) > 0.0;
+        // У крайних столбов — модель с короткой стороной наружу (там кончаются жерди).
+        let model = if k == 0 {
+            if plus { 2 } else { 3 }
+        } else if k == n {
+            if plus { 3 } else { 2 }
+        } else {
+            seed.int(2) as u32
+        };
+        // Во дворах — чёрный столовый виноград (белый снизу, против неба, выходил бледным пятном).
+        let variant = model | crate::vegetation::VINE_ARBOR | (255 << 8) | (1 << 24);
+        b.plant(super::super::PlantKind::Vine, f.p(u, 0.0, v + dv), 1.0, yaw, variant);
     }
     let _ = rng;
 }
@@ -1819,10 +1829,7 @@ fn clothesline(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
         let drop = rng.range(0.5, 1.05);
         let cloth = [Mat::Canvas, Mat::Canvas, Mat::Canvas, Mat::Felt, Mat::Cloth, Mat::Rug][rng.int(6)];
         let (p0, p1) = (rope(t), rope(t + w));
-        let q = [p0, p1, p1 - Vec3::Y * drop, p0 - Vec3::Y * (drop * rng.range(0.9, 1.0))];
-        let m = b.mesh(cloth);
-        m.quad(q, side);
-        m.quad(q, -side);
+        kit::laundry(b, cloth, p0, p1, drop * rng.range(0.9, 1.0), side, (p0.x * 31.0 + p0.z * 17.0) as i32 as u32);
         t += w + rng.range(0.02, 0.06);
     }
 }
@@ -2060,7 +2067,7 @@ fn kitchen_garden(b: &mut Builder, r: Rect, inside: &impl Fn(f32, f32) -> bool, 
             continue;
         }
         let hgt = rng.range(0.1, 0.17);
-        b.mesh(Mat::Earth).cuboid(bed.min3(0.0), bed.max3(hgt));
+        b.mesh(Mat::Tilled).cuboid(bed.min3(0.0), bed.max3(hgt));
         let crop = rng.int(6);
         // Шаг посадки ~0,55 м; меш скромный — огородов много, а кадр должен держать 60 FPS.
         let n = ((s1 - s0) / 0.55) as usize;
@@ -2102,7 +2109,7 @@ fn kitchen_garden(b: &mut Builder, r: Rect, inside: &impl Fn(f32, f32) -> bool, 
                     let top = p + Vec3::new(rng.range(-0.08, 0.08), rng.range(1.1, 1.4), rng.range(-0.08, 0.08));
                     for d in [-0.25f32, 0.25] {
                         let foot = p + if along_x { Vec3::new(0.0, 0.0, d) } else { Vec3::new(d, 0.0, 0.0) };
-                        b.mesh(Mat::Wood).beam(foot, top, 0.015, 0.015, Vec3::Y);
+                        kit::pole(b, foot, top, 0.015);
                     }
                     // Плети у тычин: куст пониже, кое-где побеги уже поднялись выше.
                     if rng.chance(0.65) {
@@ -2120,7 +2127,7 @@ fn kitchen_garden(b: &mut Builder, r: Rect, inside: &impl Fn(f32, f32) -> bool, 
             }
             // Вскопано под посев: бороздки.
             _ => {
-                let m = b.mesh(Mat::Earth);
+                let m = b.mesh(Mat::Tilled);
                 let k_n = 3;
                 for k in 0..k_n {
                     let v = t + wdt * (k as f32 + 0.5) / k_n as f32;
@@ -2136,7 +2143,7 @@ fn kitchen_garden(b: &mut Builder, r: Rect, inside: &impl Fn(f32, f32) -> bool, 
     if inside(p.x, p.z) {
         kit::jug(b, p, 0.45, Mat::Ceramic);
         let q = p + Vec3::new(0.6, 0.0, 0.2);
-        b.mesh(Mat::Wood).beam(q, q + Vec3::new(0.15, 1.2, 0.3), 0.02, 0.02, Vec3::X);
+        kit::pole(b, q, q + Vec3::new(0.15, 1.2, 0.3), 0.02);
         b.mesh(Mat::Iron).beam(q + Vec3::new(-0.1, 0.02, 0.0), q + Vec3::new(0.1, 0.02, 0.0), 0.012, 0.08, Vec3::Z);
     }
 }
@@ -2161,19 +2168,26 @@ fn vine_hedge(b: &mut Builder, a: Vec3, c: Vec3, h: f32, rng: &mut Rng) {
     m.beam(a + Vec3::Y * h, c + Vec3::Y * h, 0.012, 0.012, Vec3::Y);
     // Кусты лозы вдоль шпалеры — разной силы, где-то лоза выпала.
     let mut t = rng.range(0.3, 0.8);
+    let mut bushes = Vec::new();
     while t < len - 0.2 {
         if !rng.chance(0.1) {
             let p = a + dir * t + side * rng.range(-0.1, 0.1);
             kit::shrub(b, p, h * rng.range(0.95, 1.15));
+            bushes.push(t);
         }
         t += rng.range(2.0, 2.6);
     }
-    // Грозди под листвой.
-    let n = (len / 1.6) as usize;
-    for _ in 0..n {
-        if rng.chance(0.5) {
-            let p = a + dir * rng.range(0.3, len - 0.3) + side * (if rng.chance(0.5) { 0.22 } else { -0.22 }) + Vec3::Y * (h * 0.55);
-            b.mesh(Mat::PetalPurple).lathe(p - Vec3::Y * 0.16, &[(0.0, 0.0), (0.05, 0.05), (0.07, 0.13), (0.0, 0.17)], 6);
+    // Грозди — у кустов, под листвой, на плодоножке от проволоки (раньше висели в воздухе
+    // между кустами).
+    for &bt in &bushes {
+        for _ in 0..2 {
+            if rng.chance(0.5) {
+                let t = (bt + rng.range(-0.45, 0.45)).clamp(0.2, len - 0.2);
+                let wire = a + dir * t + Vec3::Y * h;
+                let p = a + dir * t + side * (if rng.chance(0.5) { 0.12 } else { -0.12 }) + Vec3::Y * (h - rng.range(0.22, 0.35));
+                b.mesh(Mat::HerbGreen).beam(p - Vec3::Y * 0.02, wire, 0.006, 0.006, dir);
+                b.mesh(Mat::PetalPurple).lathe(p - Vec3::Y * 0.16, &[(0.0, 0.0), (0.05, 0.05), (0.07, 0.13), (0.0, 0.17)], 6);
+            }
         }
     }
 }

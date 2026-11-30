@@ -251,4 +251,7 @@ pub const ITEM_ART: &[(&str, &str)] = &[
     ("Золотая монета", "gold_coin"),
     ("Серебряная монета", "silver_coin"),
     ("Медная монета", "copper_coin"),
+    ("Факел", "torch"),
+    ("Догоревший факел", "torch_burnt"),
+    ("Огниво", "fire_steel"),
 ];

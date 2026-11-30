@@ -28,6 +28,9 @@ pub const MODEL_PATH: &str = "models/humans.glb";
 /// Доспехи игроков сверх тех, что носят враги (поддоспешник, перчатки, наручи, поножи,
 /// гребенчатый шлем): собирает `tools/models/build_armor.py` на том же скелете.
 pub const ARMOR_PATH: &str = "models/armor.glb";
+/// Щиты (овальный и круглый): сделаны в Blender по `tools/models/blender_shields.py`,
+/// грузятся последними и заменяют одноимённые старые щиты из humans.glb.
+pub const SHIELDS_PATH: &str = "models/shields.glb";
 
 // ---------------------------------------------------------------------------------------------
 // Кости
@@ -84,6 +87,10 @@ pub enum Tunic {
     Gothic,
     /// Кафтан кочевника с запахом и меховой оторочкой.
     Kaftan,
+    /// Придворное платье сановника: белая туника с золотыми клавами и сегментами и белая
+    /// хламида с пурпурным таблионом на золотой арбалетовидной фибуле (как у сановников
+    /// на мозаиках Сан-Витале).
+    Court,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,21 +306,35 @@ impl Outfit {
 
     /// Детали glb (скинованные на весь скелет), из которых собран персонаж.
     pub fn layers(&self) -> Vec<&'static str> {
-        let mut l = vec!["body.head", "body.hands", "eyes", "brows", "belt"];
+        // В перчатках кисти не рисуем: перчатка — тонкая оболочка той же кисти, и на сгибах
+        // пальцев кожа проступала сквозь неё пятнами.
+        let mut l = vec!["body.head", "eyes", "brows", "belt"];
+        if self.arms != ArmGear::Gloves {
+            l.insert(1, "body.hands");
+        }
         l.push(match self.tunic {
             Tunic::Byzantine => "tunic.byz",
             Tunic::Gothic => "tunic.goth",
             Tunic::Kaftan => "tunic.kaftan",
+            Tunic::Court => "tunic.court",
         });
+        // Хламиду носят поверх доспеха (если он есть) — она последняя из «одежды на торсе».
+        let cloak = self.tunic == Tunic::Court;
         match self.armor {
             BodyArmor::None => {}
             BodyArmor::Gambeson => l.push("gambeson"),
             BodyArmor::Mail => l.push("mail"),
             BodyArmor::Lamellar => l.push("lamellar"),
         }
-        l.push("trousers");
+        if cloak {
+            l.push("chlamys");
+        }
+        // С обмотками — штаны без голени (её закрывают обмотки, иначе штаны проступают сквозь них).
         if self.legs == LegGear::Wrapped {
+            l.push("trousers.short");
             l.push("wraps");
+        } else {
+            l.push("trousers");
         }
         l.push(match self.feet {
             FootGear::Shoes => "shoes",
@@ -490,6 +511,10 @@ impl CharacterModels {
             if !targets.is_empty() {
                 let shape = outfit.map(|o| o.shape).unwrap_or_default();
                 e.insert(MeshMorphWeights::Value { weights: targets.iter().map(|t| shape.weight(t)).collect() });
+                // Ткань сидя (хламида комита): вес цели ставит поза, см. drive_sit_morph.
+                if let Some(i) = targets.iter().position(|t| t == "sit") {
+                    e.insert(SitMorph(i));
+                }
             }
             if let Some(joints) = skin {
                 // Рамка для отсечения — одна на все позы, в системе корня скелета (суставы —
@@ -527,7 +552,7 @@ impl CharacterModels {
 }
 
 fn load_models(mut commands: Commands, server: Res<AssetServer>) {
-    commands.insert_resource(ModelsHandle(vec![server.load(MODEL_PATH), server.load(ARMOR_PATH)]));
+    commands.insert_resource(ModelsHandle(vec![server.load(MODEL_PATH), server.load(ARMOR_PATH), server.load(SHIELDS_PATH)]));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -598,7 +623,7 @@ pub struct NeedsRig(pub Outfit);
 pub struct LegsOnly;
 
 fn is_leg_layer(layer: &str) -> bool {
-    matches!(layer, "trousers" | "wraps" | "shoes" | "boots" | "greaves")
+    matches!(layer, "trousers" | "trousers.short" | "wraps" | "shoes" | "boots" | "greaves")
 }
 
 /// Готовый скелет: сущности суставов.
@@ -752,6 +777,32 @@ fn attach_rigs(
     }
 }
 
+/// Номер цели «sit» у детали: как ткань лежит, когда человек сидит в кресле.
+#[derive(Component)]
+pub struct SitMorph(pub usize);
+
+/// Насколько человек сидит в кресле (0..1) — по тому, насколько таз позади стоп.
+pub fn sit_share(pose: &RigPose) -> f32 {
+    let t = ((pose.pelvis.z - REST[0].z - 0.15) / 0.3).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Вес цели «sit» по позе скелета, которому принадлежит деталь.
+fn drive_sit_morph(poses: Query<&RigPose>, mut parts: Query<(&SitMorph, &ChildOf, &mut MeshMorphWeights)>) {
+    for (sit, parent, mut w) in &mut parts {
+        let Ok(pose) = poses.get(parent.parent()) else { continue };
+        let k = sit_share(pose);
+        if let MeshMorphWeights::Value { weights } = w.bypass_change_detection() {
+            if let Some(v) = weights.get_mut(sit.0) {
+                if (*v - k).abs() > 1e-3 {
+                    *v = k;
+                    w.set_changed();
+                }
+            }
+        }
+    }
+}
+
 fn apply_poses(rigs: Query<(&Rig, &RigPose, Option<&RigBulk>), Changed<RigPose>>, mut joints: Query<&mut Transform>) {
     for (rig, pose, bulk) in &rigs {
         let bulk = bulk.map_or(0.0, |b| b.0);
@@ -835,6 +886,10 @@ pub struct PoseInput {
     /// Если не задано, кисть продолжает предплечье.
     pub right_axis: Option<Vec3>,
     pub left_axis: Option<Vec3>,
+    /// Сидит в кресле: таз на столько метров позади стоп (над сиденьем), стопы вместе впереди.
+    pub sit: f32,
+    /// Сидя стопы стоят на подножии такой высоты, м (0 — на полу).
+    pub foot_rest: f32,
 }
 
 /// Результат: поза и куда кулаки дотянулись на самом деле.
@@ -1003,7 +1058,7 @@ pub fn solve_pose(inp: &PoseInput) -> Solved {
     let sway_walk = (cyc - TAU * stance_mid).cos();
     let shift = (t * 0.31).sin() * 0.7 + (t * 0.53 + 1.3).sin() * 0.3;
     let pelvis_x = 0.028 * walk * (1.0 - 0.5 * run) * sway_walk + 0.022 * idle * shift * (1.0 - crouch);
-    let pelvis = Vec3::new(pelvis_x, PELVIS_HEIGHT - 0.5 * crouch - bob - 0.008 * idle * shift.abs(), REST[0].z + 0.08 * crouch);
+    let pelvis = Vec3::new(pelvis_x, PELVIS_HEIGHT - 0.5 * crouch - bob - 0.008 * idle * shift.abs(), REST[0].z + 0.08 * crouch + inp.sit);
     let hip_roll = 0.045 * walk * sway_walk + 0.04 * idle * shift * (1.0 - crouch);
     let hip_yaw = (0.1 - 0.03 * run) * walk * cyc.cos();
     local[0] = Quat::from_rotation_y(-inp.twist * 0.3 + hip_yaw) * Quat::from_rotation_z(hip_roll);
@@ -1073,9 +1128,10 @@ pub fn solve_pose(inp: &PoseInput) -> Solved {
         // Стоя ноги чуть разные: одна немного впереди, носки врозь.
         let stand_z = if side == 0 { -0.035 } else { 0.03 };
         // При приседе одна нога выставлена вперёд, другая отставлена.
-        let crouch_offset = crouch * if side == 0 { -0.18 } else { 0.2 };
+        let crouch_offset = if inp.sit > 0.0 { -0.03 } else { crouch * if side == 0 { -0.18 } else { 0.2 } };
         let z = step.z * walk + stand_z * idle + crouch_offset;
-        let ankle = Vec3::new((0.11 + 0.01 * idle) * sign, ANKLE_HEIGHT + step.lift * walk, z);
+        let rest_y = if inp.sit > 0.0 { inp.foot_rest } else { 0.0 };
+        let ankle = Vec3::new((0.11 + 0.01 * idle) * sign, ANKLE_HEIGHT + rest_y + step.lift * walk, z);
         let pole = world[0] * Vec3::new(0.15 * sign, 0.0, -1.0);
         let (knee, ankle) = two_bone(hip, ankle, THIGH, SHIN, pole);
         let up = (knee - hip).normalize_or(Vec3::NEG_Y);
@@ -1170,7 +1226,7 @@ impl Plugin for RigPlugin {
             .add_systems(Update, finish_models.run_if(resource_exists::<ModelsHandle>))
             .add_systems(PostUpdate, (apply_look_tints, keep_view_arm_drawn.before(crate::settings::SettingsSet)))
             .add_systems(Update, attach_rigs.run_if(resource_exists::<CharacterModels>).before(PoseSet))
-            .add_systems(Update, apply_poses.after(PoseSet).in_set(ApplyPoseSet));
+            .add_systems(Update, (apply_poses, drive_sit_morph).after(PoseSet).in_set(ApplyPoseSet));
     }
 }
 
@@ -1318,7 +1374,7 @@ mod tests {
             let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
             String::from_utf8_lossy(&glb[20..20 + len]).to_string()
         };
-        let json = json_of(MODEL_PATH) + &json_of(ARMOR_PATH);
+        let json = json_of(MODEL_PATH) + &json_of(ARMOR_PATH) + &json_of(SHIELDS_PATH);
         let mut names: Vec<String> = Outfit::for_actor(ActorKind::Player, 1).layers().iter().map(|s| s.to_string()).collect();
         for kind in ActorKind::ENEMIES {
             for id in 0..8 {

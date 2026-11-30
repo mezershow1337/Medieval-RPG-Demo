@@ -27,11 +27,32 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Размер клетки навигационной сетки.
 pub const CELL: f32 = 0.5;
+/// Где в мире проходят границы клеток сетки: `x = NAV_PHASE.x + k·CELL`, `z = NAV_PHASE.y + k·CELL`.
+pub const NAV_PHASE: Vec2 = Vec2::new(0.1, 0.4);
 /// Наибольший перепад пола между соседними клетками (ступенька).
 const STEP: f32 = 0.42;
 /// Тело для проверки прохода (чуть уже игрока, чтобы проходить в двери).
 const NAV_BODY: Body = Body { half_width: 0.22, height: 1.7 };
+/// Тело с запасом на присест, наклон и руки: где человек останавливается за делом.
+const ROOMY_BODY: Body = Body { half_width: 0.4, height: 1.7 };
 const UNREACHED: u16 = u16::MAX;
+
+/// Ученик на своём месте сидит на школьной скамье (она без столкновений): и в свободный час,
+/// и за едой он сидит с табличкой, а не стоит в скамье и не бродит между рядами.
+fn students_sit(role: Role, home: Vec3, segs: &mut [Seg]) {
+    if role != Role::Student {
+        return;
+    }
+    for s in segs {
+        if let Seg::Stay(st) = s
+            && st.pos.distance(home) < 0.05
+            && matches!(st.act, Act::Idle | Act::Write | Act::Eat | Act::Drink)
+        {
+            st.act = Act::Write;
+            st.rounds = None;
+        }
+    }
+}
 
 /// Где можно ходить: высота пола в каждой клетке (NaN — нельзя).
 pub struct Nav {
@@ -40,6 +61,10 @@ pub struct Nav {
     nx: i32,
     nz: i32,
     floor: Vec<f32>,
+    /// Просторно: вокруг клетки ни стены, ни мебели на ширину плеч с запасом — здесь можно
+    /// остановиться за делом (у сундука, очага, в паре шагов от места), не уткнувшись лицом
+    /// в стену, откос двери или висящие на стене пучки трав.
+    roomy: Vec<bool>,
 }
 
 const DIRS: [(i32, i32, u16); 8] = [(1, 0, 2), (-1, 0, 2), (0, 1, 2), (0, -1, 2), (1, 1, 3), (1, -1, 3), (-1, 1, 3), (-1, -1, 3)];
@@ -59,7 +84,16 @@ impl Nav {
                 }
             }
         }
-        Nav { x0: min.x, z0: min.y, nx, nz, floor }
+        let roomy = floor
+            .iter()
+            .enumerate()
+            .map(|(c, y)| {
+                let (i, k) = (c as i32 % nx, c as i32 / nx);
+                let p = Vec3::new(min.x + (i as f32 + 0.5) * CELL, *y + 0.05, min.y + (k as f32 + 0.5) * CELL);
+                !y.is_nan() && level.body_is_free(&ROOMY_BODY, p)
+            })
+            .collect();
+        Nav { x0: min.x, z0: min.y, nx, nz, floor, roomy }
     }
 
     fn idx(&self, i: i32, k: i32) -> Option<usize> {
@@ -76,6 +110,10 @@ impl Nav {
 
     pub fn walkable(&self, c: usize) -> bool {
         !self.floor[c].is_nan()
+    }
+
+    pub fn roomy(&self, c: usize) -> bool {
+        self.roomy[c]
     }
 
     fn point(&self, c: usize) -> Vec3 {
@@ -488,6 +526,10 @@ pub enum Act {
     Quench,
     /// Присел и закрыл голову: рядом драка.
     Cower,
+    /// Сидит в кресле судьи: принимает просителей, выслушивает, решает (комит).
+    Rule,
+    /// Проводит смотр гарнизона на плацу.
+    Review,
 }
 
 impl Act {
@@ -523,6 +565,8 @@ impl Act {
             Act::Stoke => "греет заготовку в горне",
             Act::Quench => "закаляет поковку",
             Act::Cower => "прячется",
+            Act::Rule => "принимает просителей",
+            Act::Review => "проводит смотр",
         }
     }
 }
@@ -753,6 +797,9 @@ pub struct Town {
     street_of: Vec<Option<usize>>,
     /// Места по соседству с рабочим местом каждого жителя: кладовая, очаг, горн, корыто.
     stations: Vec<Vec<Station>>,
+    /// Комит (номер жителя) и его телохранители (живут при нём, в претории).
+    komes: Option<usize>,
+    escorts: Vec<usize>,
 }
 
 /// Что стоит у места, куда житель отходит от основного дела.
@@ -780,19 +827,19 @@ struct Station {
 }
 
 /// Проходимая клетка у предмета в `target` на полу высоты `floor_y`: не вплотную и не дальше `reach` м.
-fn stand_near(nav: &Nav, target: Vec3, floor_y: f32, reach: f32) -> Option<Vec3> {
+fn stand_near(nav: &Nav, target: Vec3, floor_y: f32, near: f32, reach: f32, roomy: bool) -> Option<Vec3> {
     let (ci, ck) = (((target.x - nav.x0) / CELL).floor() as i32, ((target.z - nav.z0) / CELL).floor() as i32);
     let n = (reach / CELL).ceil() as i32;
     let mut best: Option<(f32, usize)> = None;
     for dk in -n..=n {
         for di in -n..=n {
             let Some(c) = nav.idx(ci + di, ck + dk) else { continue };
-            if !nav.walkable(c) || (nav.floor[c] - floor_y).abs() > 0.45 {
+            if !nav.walkable(c) || (nav.floor[c] - floor_y).abs() > 0.45 || (roomy && !nav.roomy(c)) {
                 continue;
             }
             let p = nav.point(c);
             let d = Vec2::new(p.x - target.x, p.z - target.z).length();
-            if !(0.45..=reach).contains(&d) {
+            if !(near..=reach).contains(&d) {
                 continue;
             }
             if best.is_none_or(|(b, _)| d < b) {
@@ -822,7 +869,13 @@ impl Station {
     fn new(nav: &Nav, from: Vec3, target: Vec3, kind: Kind) -> Option<Station> {
         // Угли горна — в глубине кладки: к ним тянутся клещами с края.
         let reach = if kind == Kind::Fire { 2.3 } else { 1.6 };
-        let stand = stand_near(nav, target, from.y, reach)?;
+        // Очаг — каменное кольцо в 0,6 м: на корточках у края, а не ногами в углях. У горна
+        // мастер тянется клещами сквозь кладку — ему простор не нужен.
+        // Шкаф: его точка — у самых створок на высоте груди; присевший тянется руками на
+        // полметра вперёд, и с 0,45 м руки уходили сквозь закрытые створки внутрь шкафа.
+        let cupboard = kind == Kind::Store && target.y - from.y > 0.85;
+        let near = if kind == Kind::Hearth || cupboard { 0.8 } else { 0.45 };
+        let stand = stand_near(nav, target, from.y, near, reach, kind != Kind::Fire)?;
         // К горну — хоть шаг; к остальному ближе метра не «ходят»: и так под рукой.
         if kind != Kind::Fire && from.distance(stand) < 0.9 {
             return None;
@@ -837,7 +890,7 @@ impl Station {
             let a = (unit(seed, k) + k as f32 / 12.0) * std::f32::consts::TAU;
             let r = 2.0 + 1.5 * unit(seed, k + 50);
             let q = from + Vec3::new(a.cos(), 0.0, a.sin()) * r;
-            let c = nav.cell_at(q.x, q.z).filter(|c| nav.walkable(*c) && (nav.floor[*c] - from.y).abs() < 0.3)?;
+            let c = nav.cell_at(q.x, q.z).filter(|c| nav.walkable(*c) && nav.roomy(*c) && (nav.floor[*c] - from.y).abs() < 0.3)?;
             let q = nav.point(c);
             nav.straight(from, q).then(|| {
                 let d = from.distance(q);
@@ -936,7 +989,11 @@ fn nav_bounds(residents: &[Resident]) -> (Vec2, Vec2) {
             add(r.pos, &mut min, &mut max);
         }
     }
-    (min - Vec2::splat(30.0), max + Vec2::splat(30.0))
+    // Начало сетки — на постоянной фазе: границы клеток в мире всегда на одних и тех же
+    // местах (на них поставлены подступенки трибунала в зале комита). Фаза та, что
+    // получалась у города и раньше, — дороги жителей от этого не поменялись.
+    let snap = |v: Vec2| ((v - NAV_PHASE) / CELL).floor() * CELL + NAV_PHASE;
+    (snap(min - Vec2::splat(30.0)), max + Vec2::splat(30.0))
 }
 
 impl Town {
@@ -950,6 +1007,11 @@ impl Town {
         let (min, max) = nav_bounds(&residents);
         let level = crate::level::colliders(layout);
         level.set_all_doors(true);
+        // Сетка проходов — как будто створок нет: жители сами открывают двери, а полуметровые
+        // клетки иначе «теряют» узкий проём, к откосу которого прижата створка.
+        for d in 0..level.door_count() {
+            level.set_door_leafless(d, true);
+        }
         for i in 0..residents.len() {
             level.set_body_gone(i, true);
         }
@@ -1077,7 +1139,21 @@ impl Town {
                 v
             })
             .collect();
-        Town { nav, residents, home_cell, bed, anvil, job, fields, spots, fishing, street, street_of, stations }
+        let komes = residents.iter().position(|r| r.role == Role::Komes).filter(|&k| home_cell[k].is_some());
+        let escorts: Vec<usize> = match komes {
+            Some(k) => {
+                let mut e: Vec<(f32, usize)> = residents
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, r)| r.role == Role::Guardsman && home_cell[*i].is_some() && r.pos.distance(residents[k].pos) < 20.0)
+                    .map(|(i, r)| (r.pos.distance(residents[k].pos), i))
+                    .collect();
+                e.sort_by(|a, b| a.0.total_cmp(&b.0));
+                e.into_iter().take(2).map(|(_, i)| i).collect()
+            }
+            None => Vec::new(),
+        };
+        Town { nav, residents, home_cell, bed, anvil, job, fields, spots, fishing, street, street_of, stations, komes, escorts }
     }
 
     /// Чем житель занят по соседству с основным делом `act` на месте `pos` (у места `dest`).
@@ -1201,7 +1277,14 @@ impl Town {
     pub fn plan_day(&self, day: u32) -> DayPlans {
         let wishes: Vec<Vec<Wish>> = (0..self.residents.len()).map(|i| self.wishes(i, day)).collect();
         let places = self.allocate(day, &wishes);
-        let people = (0..self.residents.len()).map(|i| self.build_plan(i, day, &wishes[i], &places[i])).collect();
+        let mut people: Vec<Plan> = (0..self.residents.len()).map(|i| self.build_plan(i, day, &wishes[i], &places[i])).collect();
+        // Телохранители — по плану комита.
+        if let Some(k) = self.komes {
+            for (n, &e) in self.escorts.iter().enumerate() {
+                let plan = self.escort_plan(e, n, &people[k], &people[e]);
+                people[e] = plan;
+            }
+        }
         DayPlans { day, people }
     }
 
@@ -1296,11 +1379,14 @@ impl Town {
                 };
                 segs.push(Seg::Stay(Stay { t0, t1, pos, yaw, act, partner: None, lie, rounds: None }));
             }
+            students_sit(r.role, home, &mut segs);
             return Plan { segs };
         };
         let speed = match r.role {
             Role::Child => 1.55,
-            Role::Noble | Role::Priest | Role::Patient => 1.05,
+            Role::Noble | Role::Priest | Role::Patient | Role::Komes => 1.05,
+            // Свита идёт в ногу с комитом.
+            Role::Guardsman if self.escort_of(i).is_some() => 1.05,
             _ => 1.25,
         };
         // Сейчас: где стоит и у какого места.
@@ -1337,6 +1423,7 @@ impl Town {
                     Some((s, partner)) => (s.pos, s.yaw, Some(d), partner, if w.act == Act::Talk && partner.is_none() { Act::Idle } else { w.act }),
                     None => (home, r.yaw, None, None, Act::Idle),
                 },
+                Target::At(p, yaw) => (p, yaw, None, None, w.act),
             };
             let start = want_t.max(t);
             if start >= DAY - 60.0 && k + 1 < wishes.len() {
@@ -1384,6 +1471,7 @@ impl Town {
             // День всегда начинается на месте (на случай, если первым шагом оказалась дорога).
             segs.insert(0, Seg::Stay(Stay { t0: 0.0, t1: 0.0, pos: home, yaw: r.yaw, act: Act::Idle, partner: None, lie: None, rounds: None }));
         }
+        students_sit(r.role, home, &mut segs);
         Plan { segs }
     }
 
@@ -1488,7 +1576,8 @@ fn street_spots(nav: &Nav, agora: Option<&Field>) -> Vec<Spot> {
             let q = p + Vec3::new(a.cos(), 0.0, a.sin()) * 1.3;
             let Some(qc) = nav.nearest(q, 0.3) else { continue };
             let q = nav.point(qc);
-            if nav.straight(p, q) {
+            // Собеседник тоже стоит на просторе, а не в дверном проёме.
+            if nav.roomy(qc) && nav.straight(p, q) {
                 out.push(Spot { pos: p, yaw: yaw_to(p, q), partner: q });
             }
         }
@@ -1570,6 +1659,8 @@ enum Target {
     Anvil,
     Fishing,
     Dest(Dest),
+    /// Своё место (кресло в зале приёмов, конторка): точка и куда смотреть.
+    At(Vec3, f32),
 }
 
 /// Желание: с часа `at` быть там-то и делать то-то.
@@ -1605,6 +1696,9 @@ fn work_act(role: Role) -> Act {
         Role::Monk => Act::Pray,
         Role::Farmer => Act::Hoe,
         Role::Householder | Role::Noble | Role::Child => Act::Idle,
+        Role::Komes => Act::Rule,
+        Role::Guardsman => Act::Guard,
+        Role::Secretary => Act::Write,
         _ => Act::Work,
     }
 }
@@ -1797,6 +1891,21 @@ impl Town {
                 v.push(w(19.0, Home, Eat));
             }
             Role::Soldier => return self.soldier_day(i, day),
+            Role::Komes => return self.komes_day(i, day),
+            // Телохранители ходят за комитом (план строится по его плану, см. `escort_plan`);
+            // стража у дверей зала стоит на посту круглые сутки.
+            Role::Guardsman => return vec![w(0.0, Home, Guard)],
+            Role::Secretary => {
+                let (desk, yaw) = crate::level::places::komes_spots().desk;
+                v.push(w(wake, Home, Idle));
+                devout_morning(&mut v);
+                v.push(w(7.6 + j(4) * 0.3, Target::At(desk, yaw), Write));
+                v.push(w(12.2, Home, Eat));
+                v.push(w(13.4, Home, Write));
+                v.push(w(15.4, Target::At(desk, yaw), Write));
+                v.push(leisure(7, 18.0 + j(8), true));
+                v.push(w(19.6 + j(9), Home, Eat));
+            }
             Role::Officer => {
                 v.push(w(wake, Home, Guard));
                 for (h, d) in [(9.0, Dest::MainGate), (15.0, Dest::PortGate)] {
@@ -1860,6 +1969,147 @@ impl Town {
             true
         });
         v
+    }
+
+    /// Комит: утром молитва и завтрак, с восьми до полудня — приём в зале (по воскресеньям
+    /// сначала литургия), обед и отдых в покоях, смотр гарнизона на плацу, через день — выход
+    /// в город со свитой, вечерний приём, ужин, сон.
+    fn komes_day(&self, i: usize, day: u32) -> Vec<Wish> {
+        use Act::*;
+        use Target::{Bed, Dest as D, Home};
+        let ks = crate::level::places::komes_spots();
+        let throne = Target::At(ks.throne, std::f32::consts::PI);
+        let review = Target::At(ks.review, std::f32::consts::PI);
+        let pick = |n: u64| unit(0x6B0E ^ ((day as u64) << 20), n);
+        let rain = |a: f32, b: f32| rains_during(day, a, b);
+        let mut v = vec![w(0.0, Bed, Sleep), w(5.9 + 0.3 * pick(1), Home, Idle), w(6.5, Home, Pray), w(7.2, Home, Eat)];
+        let church = self.nearest_of(i, &[Dest::ChurchWest, Dest::Basilica]).filter(|d| self.dist_home(i, *d) < 420.0);
+        match church {
+            Some(c) if day.is_multiple_of(7) => {
+                v.push(w(7.6, D(c), Pray));
+                v.push(w(9.7, throne, Rule));
+            }
+            _ => v.push(w(8.0, throne, Rule)),
+        }
+        v.push(w(12.0, Home, Eat));
+        // Послеобеденный отдых в покоях.
+        v.push(w(13.0, Home, Away));
+        if !rain(14.4, 15.4) {
+            v.push(w(14.4, review, Review));
+        }
+        let out = self.nearest_of(i, &[Dest::Agora, Dest::ChurchWest, Dest::MainGate]).filter(|d| self.dist_home(i, *d) < 380.0);
+        match out {
+            Some(d) if day % 2 == 1 && !rain(15.4, 17.2) => {
+                v.push(w(15.4, D(d), Talk));
+                v.push(w(17.2, throne, Rule));
+            }
+            _ => v.push(w(15.6, throne, Rule)),
+        }
+        v.push(w(18.6, Home, Eat));
+        v.push(w(19.8, Home, Idle));
+        v.push(w(21.6, Bed, Sleep));
+        v.sort_by(|a, b| a.at.total_cmp(&b.at));
+        v
+    }
+
+    /// Какой по счёту телохранитель комита (если этот житель — телохранитель).
+    fn escort_of(&self, i: usize) -> Option<usize> {
+        self.escorts.iter().position(|&e| e == i)
+    }
+
+    /// Путь между двумя точками по сетке (или прямо, если пути не нашлось).
+    fn join(&self, a: Vec3, b: Vec3) -> Vec<Vec3> {
+        if a.distance(b) < 0.3 {
+            return vec![a, b];
+        }
+        self.route(a, None, b, None).unwrap_or_else(|| vec![a, b])
+    }
+
+    /// План телохранителя номер `n`: идёт за комитом в `1,5 + 1,2·n` м позади по его же пути,
+    /// на остановках стоит за спиной (в зале — у кресла по сторонам), пока комит у себя
+    /// в претории — на часах у своих покоев, ночью спит.
+    fn escort_plan(&self, e: usize, n: usize, komes: &Plan, own: &Plan) -> Plan {
+        let Some(k) = self.komes else { return own.clone() };
+        let ks = crate::level::places::komes_spots();
+        let khome = self.residents[k].pos;
+        let me = &self.residents[e];
+        let trail = 1.5 + 1.2 * n as f32;
+        let speed = 1.05;
+        let lag = Self::walk_time(trail, speed);
+        let bed = self.bed_spot(e);
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut cur = if matches!(komes.state(0.0).map(|s| s.act), Some(Act::Sleep)) { bed.0 } else { me.pos };
+        let stay_at = |cur: Vec3, s: &Stay, before: Option<&Walk>| -> (Vec3, f32, Act, Option<Vec3>) {
+            if s.act == Act::Sleep || s.lie.is_some() {
+                return (bed.0, bed.1, bed.2, bed.3);
+            }
+            if s.pos.distance(khome) < 0.6 {
+                return (me.pos, me.yaw, Act::Guard, None);
+            }
+            if s.act == Act::Rule {
+                return (ks.throne_guards[n % 2], std::f32::consts::PI, Act::Guard, None);
+            }
+            // За спиной: на пути комита, `trail` метров не доходя до его места.
+            match before {
+                Some(w) => {
+                    let total = *w.cum.last().unwrap_or(&0.0);
+                    let (p, _, _) = along(&w.pts, &w.cum, (total - trail).max(0.0));
+                    (p, s.yaw, Act::Guard, None)
+                }
+                None => (cur, s.yaw, Act::Guard, None),
+            }
+        };
+        let (p0, y0, a0, l0) = match komes.segs.first() {
+            Some(Seg::Stay(s)) => stay_at(cur, s, None),
+            _ => (cur, me.yaw, Act::Guard, None),
+        };
+        cur = p0;
+        segs.push(Seg::Stay(Stay { t0: 0.0, t1: DAY, pos: p0, yaw: y0, act: a0, partner: None, lie: l0, rounds: None }));
+        let mut free = 0.0f64;
+        for (idx, seg) in komes.segs.iter().enumerate() {
+            let Seg::Walk(w) = seg else { continue };
+            let Some(Seg::Stay(next)) = komes.segs.get(idx + 1) else { continue };
+            let (pos, yaw, act, lie) = stay_at(cur, next, Some(w));
+            // Дорога: к началу пути комита, по нему (не доходя `trail`), затем к своему месту.
+            let lead = self.join(cur, w.pts[0]);
+            let total = *w.cum.last().unwrap_or(&0.0);
+            let cut = (total - trail).max(0.0);
+            let mut pts: Vec<Vec3> = lead;
+            let mut d = 0.0;
+            for p in w.pts.windows(2) {
+                let l = p[0].distance(p[1]);
+                if d + l >= cut {
+                    pts.push(p[0].lerp(p[1], ((cut - d) / l.max(1e-4)).clamp(0.0, 1.0)));
+                    break;
+                }
+                pts.push(p[1]);
+                d += l;
+            }
+            let last = *pts.last().unwrap_or(&cur);
+            if last.distance(pos) > 0.3 {
+                let tail = self.join(last, pos);
+                pts.extend(tail.into_iter().skip(1));
+            }
+            pts.dedup_by(|a, b| a.distance(*b) < 0.02);
+            if pts.len() < 2 {
+                pts = vec![cur, pos];
+            }
+            let mut cum = vec![0.0];
+            for p in pts.windows(2) {
+                cum.push(cum.last().unwrap() + p[0].distance(p[1]));
+            }
+            let lead_len = pts.first().map_or(0.0, |p| p.distance(w.pts[0]));
+            let t0 = (w.t0 + lag - Self::walk_time(lead_len, speed)).max(free + 1.0).min(DAY - 2.0);
+            let t1 = (t0 + Self::walk_time(*cum.last().unwrap(), speed)).min(DAY - 1.0);
+            if let Some(Seg::Stay(prev)) = segs.last_mut() {
+                prev.t1 = t0;
+            }
+            segs.push(Seg::Walk(Walk { t0, t1, pts, cum, carry: false, patrol: false }));
+            segs.push(Seg::Stay(Stay { t0: t1, t1: DAY, pos, yaw, act, partner: None, lie, rounds: None }));
+            free = t1;
+            cur = pos;
+        }
+        Plan { segs }
     }
 
     /// Солдат: смены по восемь часов, свободные часы — в казарме, иногда в таверне.
@@ -2115,6 +2365,26 @@ mod tests {
     }
 
     #[test]
+    fn komes_holds_audience_on_the_tribunal_with_his_guards() {
+        let town = test_town();
+        let k = town.komes.expect("комит в городе");
+        assert_eq!(town.escorts.len(), 2, "два щитоносца при комите");
+        let ks = crate::level::places::komes_spots();
+        for day in [1, 2, 7] {
+            let plans = town.plan_day(day);
+            let at = |i: usize, h: f64| plans.people[i].state(h * 3600.0).unwrap();
+            let s = at(k, 10.5);
+            assert_eq!(s.act, Act::Rule, "день {day}: в 10:30 комит на приёме");
+            assert!(s.pos.distance(ks.throne) < 0.6, "день {day}: комит не у кресла: {}", s.pos);
+            for &e in &town.escorts {
+                let g = at(e, 10.5);
+                assert!(ks.throne_guards.iter().any(|p| p.distance(g.pos) < 0.8), "день {day}: телохранитель не у кресла: {}", g.pos);
+            }
+            assert_eq!(at(k, 2.0).act, Act::Sleep, "день {day}: ночью комит спит");
+        }
+    }
+
+    #[test]
     fn same_plan_everywhere() {
         // Сервер и клиент считают план независимо — он обязан совпадать до бита.
         let town = test_town();
@@ -2125,6 +2395,60 @@ mod tests {
                 assert_eq!(pa.state(t), pb.state(t));
             }
         }
+    }
+
+    /// Где люди стоят (дома, на работе, в гостях, на отлучках): ни шкаф, ни стена, ни бочка не
+    /// проходят сквозь тело. Лежащие и ушедшие в комнаты не считаются.
+    #[test]
+    fn residents_not_inside_furniture() {
+        let town = test_town();
+        let layout = crate::level::shared_full();
+        let mut pts: Vec<(Vec3, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |p: Vec3, what: String| {
+            if seen.insert(((p.x * 20.0) as i32, (p.y * 20.0) as i32, (p.z * 20.0) as i32)) {
+                pts.push((p, what));
+            }
+        };
+        // Ученики сидят на скамьях — им положено быть «в лавке».
+        let seated = |i: usize| town.residents[i].role == Role::Student;
+        for (i, r) in town.residents.iter().enumerate() {
+            if !seated(i) {
+                add(r.pos, format!("{i} {:?} дома", r.role));
+            }
+        }
+        for day in 0..3 {
+            let plans = town.plan_day(day);
+            for (i, p) in plans.people.iter().enumerate() {
+                for s in &p.segs {
+                    let Seg::Stay(st) = s else { continue };
+                    // Комит на приёме сидит на троне (тело в сиденье — так и задумано).
+                    if !matches!(st.act, Act::Sleep | Act::Away | Act::Lie | Act::Rule) && !(seated(i) && st.act == Act::Write) {
+                        add(st.pos, format!("{i} {:?} {:?}", town.residents[i].role, st.act));
+                    }
+                    for e in st.rounds.iter().flat_map(|r| &r.errands) {
+                        add(*e.pts.last().unwrap(), format!("{i} {:?} отлучка {:?}", town.residents[i].role, e.act));
+                    }
+                }
+            }
+        }
+        let feet: Vec<Vec3> = pts.iter().map(|p| p.0).collect();
+        let cut = crate::level::audit::bodies_cut(&layout, &feet, 0.2);
+        let bad: Vec<String> = pts.iter().zip(&cut).filter_map(|((p, w), c)| c.map(|(m, at)| format!("{w} в {m:?} у ({:.1},{:.1},{:.1}) / ноги ({:.2},{:.2},{:.2})", at.x, at.y, at.z, p.x, p.y, p.z))).collect();
+        // `MRPG_PROBE_PARTS=1` — ещё и границы детали, которая режет тело (найти, что это).
+        if std::env::var("MRPG_PROBE_PARTS").is_ok() {
+            for ((p, w), c) in pts.iter().zip(&cut) {
+                let Some((m, at)) = c else { continue };
+                let b = crate::level::audit::part_box_at(&layout, *m, *at);
+                eprintln!("деталь: {w} {m:?} ноги {p} -> {b:?}");
+            }
+        }
+        eprintln!("мест {}, в мебели и стенах {}", pts.len(), bad.len());
+        for b in &bad {
+            eprintln!("  {b}");
+        }
+        // Осталось: тонкие столбики (лоток на рынке, прислонённый к стене черенок) у пары мест.
+        assert!(bad.len() <= 4, "внутри мебели и стен: {:?}", &bad[..bad.len().min(10)]);
     }
 
     #[test]

@@ -156,15 +156,18 @@ fn drive(
         map.ready = false;
         map.col = 0;
     }
-    // Купол и море читают готовую панораму (drift.z — готова ли она).
+    // Купол и море читают готовую панораму (drift.z — готова ли она). Когда горы — настоящая
+    // дальняя земля (far_terrain.rs), купол их не рисует: панорама остаётся только для
+    // отражений в море.
     let flag = if on && map.ready { 1.0 } else { 0.0 };
+    let dome_flag = if crate::far_terrain::far_active() { 0.0 } else { flag };
     for h in &dome {
         if let Some(sky) = skies.get(&h.0)
-            && (sky.dome.drift.z != flag || sky.mountains != map.image)
+            && (sky.dome.drift.z != dome_flag || sky.mountains != map.image)
             && let Some(mut sky) = skies.get_mut(&h.0)
         {
             sky.mountains = map.image.clone();
-            sky.dome.drift.z = flag;
+            sky.dome.drift.z = dome_flag;
         }
     }
     let stale: Vec<_> = waters.iter().filter(|(_, w)| w.extension.dome.drift.z != flag || w.extension.mountains.as_ref() != Some(&map.image)).map(|(id, _)| id).collect();
@@ -180,6 +183,11 @@ fn drive(
 /// раньше — где кончается земля карты.
 fn view_from(eye: Vec3, settings: &crate::settings::Settings) -> MountainView {
     let dome = crate::graphics::sky_dome_radius(settings);
+    if crate::far_terrain::far_active() {
+        // Только для отражений: луч от купола, без края карты и без дымки у него (земля за
+        // краем есть везде — дальняя).
+        return MountainView { eye: eye.extend(dome), edge: Vec4::new(-1e6, 1e6, -1e6, 1e6), fade: Vec4::ZERO };
+    }
     let half = crate::level::WORLD_HALF;
     MountainView {
         eye: eye.extend(dome),

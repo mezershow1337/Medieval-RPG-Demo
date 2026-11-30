@@ -68,7 +68,7 @@ pub fn peristyle(b: &mut Builder, outer: Rect, depth: f32, h: f32, mat: Mat, ent
     for (x, z) in [(outer.x0, outer.z0), (outer.x1, outer.z0), (outer.x0, outer.z1), (outer.x1, outer.z1)] {
         let sx = if x > outer.cx() { -1.0 } else { 1.0 };
         let sz = if z > outer.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, x + sx * ot / 2.0, z + sz * ot / 2.0, h, ot);
+        kit::quoins(b, x + sx * ot / 2.0, z + sz * ot / 2.0, sx, sz, h, ot);
     }
     let mut rooms = Vec::new();
     // Северный и южный корпуса — на всю ширину; западный и восточный — между ними.
@@ -177,12 +177,18 @@ pub fn peristyle(b: &mut Builder, outer: Rect, depth: f32, h: f32, mat: Mat, ent
 }
 
 /// Ряд коек вдоль длинной стороны комнаты (палата ксенона, казарма).
+/// Полоса `r` — у стены с большей координатой: туда же изголовья.
 pub fn beds_along(b: &mut Builder, r: Rect, rng: &mut Rng) {
-    beds_along_edge(b, r, false, rng);
+    beds_row(b, r, false, true, rng);
 }
 
-/// Койки у дальней стены: `at_max` — у стороны с большей координатой (z1 или x1).
+/// Койки у дальней стены: `at_max` — у стороны с большей координатой (z1 или x1), изголовьем
+/// к ней.
 pub fn beds_along_edge(b: &mut Builder, r: Rect, at_max: bool, rng: &mut Rng) {
+    beds_row(b, r, at_max, at_max, rng);
+}
+
+fn beds_row(b: &mut Builder, r: Rect, at_max: bool, head_max: bool, rng: &mut Rng) {
     let along_x = r.w() > r.d();
     let r = if !at_max { r } else if along_x { Rect::new(r.x0, r.z1 - 2.2, r.x1, r.z1) } else { Rect::new(r.x1 - 2.2, r.z0, r.x1, r.z1) };
     let len = if along_x { r.w() } else { r.d() };
@@ -190,9 +196,14 @@ pub fn beds_along_edge(b: &mut Builder, r: Rect, at_max: bool, rng: &mut Rng) {
     for k in 0..n {
         let s = 0.4 + k as f32 * 1.3;
         let bed = if along_x { Rect::new(r.x0 + s, r.z0 + 0.15, r.x0 + s + 0.85, r.z0 + 2.05) } else { Rect::new(r.x0 + 0.15, r.z0 + s, r.x0 + 2.05, r.z0 + s + 0.85) };
-        kit::bed(b, bed);
+        kit::bunk(b, bed, head_max);
+        // Кувшин в проходе между койками, у изголовья (не в стене за ним).
         if rng.chance(0.4) {
-            let p = if along_x { Vec3::new(bed.cx(), 0.0, bed.z1 + 0.25) } else { Vec3::new(bed.x1 + 0.25, 0.0, bed.cz()) };
+            let p = if along_x {
+                Vec3::new(bed.x1 + 0.22, 0.0, if head_max { bed.z1 - 0.3 } else { bed.z0 + 0.3 })
+            } else {
+                Vec3::new(if head_max { bed.x1 - 0.3 } else { bed.x0 + 0.3 }, 0.0, bed.z1 + 0.22)
+            };
             kit::jug(b, p, 0.25, Mat::Ceramic);
         }
     }
@@ -578,12 +589,17 @@ pub fn episcopium(b: &mut Builder) {
         let z = c.z0 + 1.0 + k as f32 * (c.d() - 2.0) / 3.0;
         let bed = Rect::new(c.x0 + 1.0, z - 0.5, c.x1 - 1.0, z + 0.5);
         b.mesh(Mat::Earth).cuboid(bed.min3(0.0), bed.max3(0.2));
-        let mats = [Mat::HerbSilver, Mat::HerbGreen, Mat::PetalYellow, Mat::PetalPurple];
-        let n = (bed.w() / 0.6) as usize;
+        // На каждой грядке два вида (модели трав из Blender, как в диких зарослях): шалфей и
+        // полынь, мята и мальва, зверобой и тысячелистник, чабрец и подорожник — то, чем лечат
+        // в ксеноне. Кусты в два ряда вразбежку, виды чередуются отрезками.
+        let kinds = [("salvia", "artemisia"), ("mentha", "malva"), ("hypericum", "achillea"), ("thymus", "plantago")][k];
+        let step = if k == 3 { 0.32 } else { 0.45 };
+        let n = ((bed.w() - 0.3) / step) as usize;
         for i in 0..n {
-            let p = Vec3::new(bed.x0 + 0.3 + i as f32 * 0.6, 0.2, bed.cz());
-            b.mesh(Mat::HerbGreen).lathe(p, &[(0.0, 0.0), (0.2, 0.1), (0.14, 0.3), (0.0, 0.35)], 6);
-            b.mesh(mats[k]).lathe(p + Vec3::Y * 0.32, &[(0.0, 0.0), (0.06, 0.03), (0.0, 0.07)], 5);
+            let row = if i % 2 == 0 { -0.2 } else { 0.2 };
+            let p = Vec3::new(bed.x0 + 0.25 + i as f32 * step, 0.18, bed.cz() + row);
+            let herb = if (i / 4) % 2 == 0 { kinds.0 } else { kinds.1 };
+            super::outside::herb_plant(b, p, herb, 0.85, &mut rng);
         }
     }
     kit::cistern_mouth(b, Vec3::new(peri.court.cx(), 0.0, c.z1 + 1.0));
@@ -884,10 +900,16 @@ pub fn thermae(b: &mut Builder) {
         kit::wall_z(b, z0 + 0.8, z1 - 0.8, x, 0.7, h, &[Op::Door { s: (z0 + z1) / 2.0, w: 1.3, h: 2.4 }], mat);
     }
     // Своды над каждым залом и черепичные кровли.
-    for w in xs.windows(2) {
+    for (k, w) in xs.windows(2).enumerate() {
         let room = Rect::new(w[0] + 0.35, z0 + 0.8, w[1] - 0.35, z1 - 0.8);
         b.mesh(Mat::Plaster).barrel_vault(Vec2::new(room.x0, room.z0), Vec2::new(room.x1, room.z1), 3.4, true, 0.0);
-        kit::gable_roof(b, Rect::new(w[0], z0, w[1], z1), h + 0.1, 4.5, true, 0.4, mat);
+        // Свес — только по краям ряда: между залами кровли сходятся встык, а не внахлёст
+        // (внахлёст черепица двух скатов в одной плоскости рябила).
+        let ends = (if k == 0 { 0.4 } else { 0.0 }, if k + 2 == xs.len() { 0.4 } else { 0.0 });
+        // Торцевые полосы карнизов соседних залов заходят друг за друга на 4 см — у каждого
+        // второго зала свес на 0,6 мм длиннее, чтобы они не лежали в одной плоскости.
+        let over = 0.4 + (k % 2) as f32 * 0.0006;
+        kit::gable_roof_ends(b, Rect::new(w[0], z0, w[1], z1), h + 0.1, 4.5, true, over, ends, mat);
     }
     // Аподитерий: скамьи вдоль стен, ниши для одежды.
     let apo = Rect::new(xs[0] + 0.8, z0 + 0.8, xs[1] - 0.35, z1 - 0.8);
@@ -1210,14 +1232,9 @@ pub fn citadel(b: &mut Builder) {
     walls::round_tower(b, Vec2::new(ex, sz), 5.2, 12.5);
     b.vary(own);
     walls::rect_tower(b, Vec2::new(ex, c.cz() - 4.0), Vec2::Y, Vec2::X);
-    // Створки ворот открыты внутрь.
-    for s in [-1.0f32, 1.0] {
-        let leaf = Vec3::new(gate + s * 1.94, 2.3, c.z1 - 1.0);
-        b.mesh(Mat::Wood).obox(leaf, Vec3::new(1.1, 2.3, 0.07), std::f32::consts::FRAC_PI_2);
-        for y in [0.6, 2.3, 4.0] {
-            b.mesh(Mat::Iron).obox(leaf + Vec3::new(-s * 0.02, y - 2.3, 0.0), Vec3::new(1.05, 0.06, 0.08), std::f32::consts::FRAC_PI_2);
-        }
-    }
+    // Ворота цитадели — у наружной грани стены, распахиваются во двор; на ночь их запирают
+    // (`gates.rs`), стража ходит и ночью.
+    walls::gate(b, Vec3::new(gate, 0.0, c.z1 + t - 0.75), true, 4.0, 3.4, Vec3::NEG_Z, true);
     b.torch(gate - 3.0, 3.4, c.z1 + t + 0.3, Vec3::Z);
     b.torch(gate + 3.0, 3.4, c.z1 + t + 0.3, Vec3::Z);
     b.torch(gate - 3.0, 3.4, c.z1 - 0.3, Vec3::NEG_Z);
@@ -1247,18 +1264,32 @@ pub fn citadel(b: &mut Builder) {
         let mut rr = interior::Room::new(b, room.inset(0.05));
         let all = [Side::N, Side::S, Side::W, Side::E];
         match (side, k % 2) {
-            (Side::N, 0) => extras(b, *room, L::Wealthy, &["Шкаф с бумагами"], &[(Role::Officer, c + Vec3::Z * 1.0, c)], &mut rng),
+            // Спальня комита: ложе с покрывалом, ларец, светильник; сам он живёт здесь.
+            (Side::N, 0) => {
+                if let Some((f, _)) = rr.take(2.0, 1.0, &[Side::W, Side::E], &mut rng) {
+                    interior::bed(b, f, &mut rng);
+                }
+                b.loot(L::Wealthy);
+                if let Some((f, _)) = rr.take(1.0, 0.6, &all, &mut rng) {
+                    interior::chest(b, f, "Ларец комита");
+                }
+                extras(b, *room, L::Wealthy, &["Шкаф с бумагами"], &[(Role::Komes, c + Vec3::Z * 1.0, c)], &mut rng);
+            }
             (Side::N, _) => {
                 if let Some((f, _)) = rr.take(1.2, 0.7, &all, &mut rng) {
                     interior::desk_codex(b, f);
                 }
                 extras(b, *room, L::Library, &["Ларь с донесениями"], &[(Role::Servant, c, c + Vec3::X)], &mut rng);
             }
+            // Покои телохранителей комита: у каждого своё ложе, стойка с копьями.
             (Side::S, _) => {
                 if let Some((f, s)) = rr.take(1.6, 0.4, &all, &mut rng) {
                     interior::weapon_rack(b, f, s);
                 }
-                extras(b, *room, L::Barracks, &["Сундук"], &[(Role::Soldier, c, c + Vec3::Z)], &mut rng);
+                if let Some((f, _)) = rr.take(2.0, 0.9, &all, &mut rng) {
+                    interior::bed(b, f, &mut rng);
+                }
+                extras(b, *room, L::Barracks, &["Сундук"], &[(Role::Guardsman, c, c + Vec3::Z)], &mut rng);
             }
             _ => extras(b, *room, L::Kitchen, &["Корзина с припасами"], &[(Role::Cook, c, c + Vec3::X)], &mut rng),
         }
@@ -1280,7 +1311,7 @@ pub fn citadel(b: &mut Builder) {
         beds_along(b, Rect::new(room.x1 - 2.2, room.z0, room.x1, room.z1), &mut rng);
         for q in 0..4 {
             let z = room.z0 + 0.5 + q as f32 * 0.25;
-            b.mesh(Mat::Wood).beam(Vec3::new(room.x0 + 0.35, 0.0, z), Vec3::new(room.x0 + 0.35, 2.6, z), 0.015, 0.015, Vec3::X);
+            kit::pole(b, Vec3::new(room.x0 + 0.35, 0.0, z), Vec3::new(room.x0 + 0.35, 2.6, z), 0.015);
             b.mesh(Mat::Iron).spire(Vec3::new(room.x0 + 0.35, 2.6, z), 0.04, 0.25, 4);
         }
         let rc = room.center(0.0);
@@ -1296,27 +1327,18 @@ pub fn citadel(b: &mut Builder) {
     // Высокий край — у стены цитадели; торцы — до черепицы.
     kit::lean_fill(b, ba, Side::E, 5.0, 3.85, 0.0, 0.0, &[(ba.z0, ba.z0 + 0.6, 3.8), (ba.z1 - 0.6, ba.z1, 3.8)], Mat::Rubble);
 
-    // Горреум — зернохранилище.
-    let ho = Rect::new(c.x0 + 45.0, c.z0 + 1.5, c.x0 + 62.0, c.z0 + 12.5);
-    b.at(ho.cx(), ho.cz());
-    kit::wall_x(b, ho.x0, ho.x1, ho.z0 + 0.4, 0.8, 5.0, &[], Mat::Limestone);
-    kit::wall_x(b, ho.x0, ho.x1, ho.z1 - 0.4, 0.8, 5.0, &[Op::Door { s: ho.cx(), w: 2.2, h: 3.0 }], Mat::Limestone);
-    kit::wall_z(b, ho.z0 + 0.8, ho.z1 - 0.8, ho.x0 + 0.4, 0.8, 5.0, &[], Mat::Limestone);
-    kit::wall_z(b, ho.z0 + 0.8, ho.z1 - 0.8, ho.x1 - 0.4, 0.8, 5.0, &[], Mat::Limestone);
-    kit::gable_roof(b, ho, 5.0, 2.2, true, 0.5, Mat::Limestone);
-    for k in 0..5 {
-        let p = Vec3::new(ho.x0 + 2.0 + k as f32 * 2.7, 0.0, ho.z0 + 2.0);
-        b.solid([p.x - 0.5, 0.0, p.z - 0.4], [p.x + 0.5, 0.8, p.z + 0.4], Mat::Canvas);
-        kit::pithos(b, p + Vec3::Z * 2.4, 1.5, 0.0);
-    }
-    extras(b, ho.inset(0.85), L::Storehouse, &["Ларь с зерном", "Корзина"], &[(Role::Servant, ho.center(0.0) + Vec3::Z * 2.0, ho.center(0.0))], &mut rng);
+    // Зал приёмов комита — на месте прежнего горреума, лицом к воротам цитадели (припасы на
+    // осаду хранят в донжоне).
+    b.vary(own + 7);
+    super::aula::hall(b);
+    b.vary(own + 5);
 
     // Плац: чучело для упражнений, цистерна, поленница, коновязь.
     let yard = garrison_point();
     b.at(yard.x, yard.z);
     let pell = yard + Vec3::new(5.0, 0.0, 2.0);
     b.solid([pell.x - 0.15, 0.0, pell.z - 0.15], [pell.x + 0.15, 1.9, pell.z + 0.15], Mat::Wood);
-    b.mesh(Mat::Wood).beam(pell + Vec3::new(-0.55, 1.45, 0.0), pell + Vec3::new(0.55, 1.45, 0.0), 0.05, 0.05, Vec3::Y);
+    kit::pole(b, pell + Vec3::new(-0.55, 1.45, 0.0), pell + Vec3::new(0.55, 1.45, 0.0), 0.05);
     kit::cistern_mouth(b, yard + Vec3::new(-12.0, 0.0, -3.0));
     b.torch(yard.x, 3.0, c.z1 - 0.3, Vec3::NEG_Z);
     let m = b.mesh(Mat::Wood);
@@ -1365,7 +1387,7 @@ fn keep(b: &mut Builder) {
     // Цоколь с откосом и угловые камни.
     for (x, z) in [(k.x0, k.z0), (k.x1, k.z0), (k.x0, k.z1), (k.x1, k.z1)] {
         let (sx, sz) = (if x > k.cx() { -1.0 } else { 1.0 }, if z > k.cz() { -1.0 } else { 1.0 });
-        kit::quoins(b, x + sx * 0.35, z + sz * 0.35, top, 0.7);
+        kit::quoins(b, x + sx * 0.35, z + sz * 0.35, sx, sz, top, 0.7);
     }
     for level in 0..KEEP_LEVELS {
         let (y0, y1) = (level as f32 * fh, (level + 1) as f32 * fh);

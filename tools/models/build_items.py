@@ -811,6 +811,7 @@ import items_archery  # noqa: E402,F401  (луки, стрелы и их час�
 import items_home  # noqa: E402,F401  (домашняя утварь горожан)
 import items_fishing  # noqa: E402,F401  (снасти и рыба)
 import items_coins  # noqa: E402,F401  (золотые, серебряные и медные монеты)
+import items_light  # noqa: E402,F401  (факел)
 
 
 def build(key):

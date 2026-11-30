@@ -21,6 +21,8 @@ pub enum Civ {
 pub fn resident_hp(role: Role) -> f32 {
     match role {
         Role::Soldier | Role::Officer => 110.0,
+        // Личная стража комита — отборные бойцы.
+        Role::Guardsman => 140.0,
         Role::Craftsman | Role::Sailor | Role::Farmer => 80.0,
         Role::Patient => 35.0,
         Role::Child => f32::INFINITY,
@@ -38,7 +40,7 @@ pub fn vulnerable(role: Role) -> bool {
 /// Чей это человек: за кого вступится закон и чья репутация пострадает.
 pub fn role_faction(role: Role) -> Faction {
     match role {
-        Role::Soldier | Role::Officer => Faction::Garrison,
+        Role::Soldier | Role::Officer | Role::Komes | Role::Guardsman | Role::Secretary => Faction::Garrison,
         Role::Priest | Role::Monk | Role::Physician | Role::Patient => Faction::Church,
         Role::Noble => Faction::Exiles,
         Role::Sailor => Faction::Merchants,
@@ -49,13 +51,14 @@ pub fn role_faction(role: Role) -> Faction {
 /// Что при нём (обыск тела).
 pub fn role_loot(role: Role) -> LootTableId {
     match role {
-        Role::Soldier | Role::Officer => LootTableId::Barracks,
+        Role::Soldier | Role::Officer | Role::Guardsman => LootTableId::Barracks,
+        Role::Komes => LootTableId::Wealthy,
         Role::Priest | Role::Monk => LootTableId::Church,
         Role::Physician => LootTableId::Apothecary,
         Role::Noble => LootTableId::Wealthy,
         Role::Craftsman => LootTableId::Workshop,
         Role::Cook => LootTableId::Kitchen,
-        Role::Scholar | Role::Student => LootTableId::Library,
+        Role::Scholar | Role::Student | Role::Secretary => LootTableId::Library,
         _ => LootTableId::Household,
     }
 }
@@ -63,7 +66,9 @@ pub fn role_loot(role: Role) -> LootTableId {
 /// Деньги в кошеле (в долях): от и до.
 pub fn role_purse(role: Role) -> (u32, u32) {
     match role {
+        Role::Komes => (1500, 7200),
         Role::Noble => (400, 2400),
+        Role::Guardsman | Role::Secretary => (80, 500),
         Role::Officer | Role::Physician | Role::Priest => (120, 800),
         Role::Patient | Role::Child | Role::Servant | Role::Student | Role::Monk => (0, 40),
         _ => (20, 300),
@@ -85,6 +90,10 @@ pub enum Violence {
     MurderGuard,
     /// Сопротивление страже.
     Resisting,
+    /// Нападение на комита (начальника города): оскорбление величества его должности.
+    AssaultKomes,
+    /// Убийство комита.
+    MurderKomes,
 }
 
 impl Violence {
@@ -95,6 +104,8 @@ impl Violence {
             Violence::Murder => 7200,
             Violence::MurderGuard => 14400,
             Violence::Resisting => 400,
+            Violence::AssaultKomes => 3600,
+            Violence::MurderKomes => 72000,
         }
     }
 
@@ -105,6 +116,8 @@ impl Violence {
             Violence::Murder => "убийство",
             Violence::MurderGuard => "убийство солдата",
             Violence::Resisting => "сопротивление страже",
+            Violence::AssaultKomes => "нападение на комита",
+            Violence::MurderKomes => "убийство комита",
         }
     }
 
@@ -116,7 +129,23 @@ impl Violence {
             Violence::Murder => -30.0,
             Violence::MurderGuard => -35.0,
             Violence::Resisting => -6.0,
+            Violence::AssaultKomes => -25.0,
+            Violence::MurderKomes => -80.0,
         }
+    }
+
+    /// Нападение на человека этой должности (`komes` — жертва сам комит).
+    pub fn against(komes: bool, guard: bool, killed: bool) -> Violence {
+        match (komes, killed) {
+            (true, false) => Violence::AssaultKomes,
+            (true, true) => Violence::MurderKomes,
+            _ => Violence::of(guard, killed),
+        }
+    }
+
+    /// Кровь на руках: такого комит не милует.
+    pub fn blood(self) -> bool {
+        matches!(self, Violence::Murder | Violence::MurderGuard | Violence::MurderKomes | Violence::AssaultKomes)
     }
 
     pub fn of(guard: bool, killed: bool) -> Violence {
@@ -221,6 +250,8 @@ pub enum LawMessage {
     /// Вы в карцере ещё столько секунд.
     Jailed { secs: f32 },
     Released,
+    /// Ответ комита на приёме (его речь в окне приёма).
+    Audience(String),
 }
 
 #[cfg(test)]

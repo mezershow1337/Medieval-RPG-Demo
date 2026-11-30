@@ -129,11 +129,6 @@ pub fn usable(base: ItemBaseId) -> bool {
 
 #[derive(Resource)]
 struct LoreAssets {
-    leaf: Handle<Mesh>,
-    flower: Handle<Mesh>,
-    stem: Handle<Mesh>,
-    leaf_mat: Handle<StandardMaterial>,
-    flower_mats: HashMap<Substance, Handle<StandardMaterial>>,
     bronze: Handle<StandardMaterial>,
     coals: Handle<StandardMaterial>,
     wood: Handle<StandardMaterial>,
@@ -146,34 +141,6 @@ struct LoreAssets {
 #[derive(Component)]
 struct PatchModel {
     id: u32,
-}
-
-#[derive(Component)]
-struct PatchBloom;
-
-/// Цвет цветка или плода (по настоящему растению).
-fn bloom_color(s: Substance) -> Color {
-    use Substance::*;
-    match s {
-        Sage => Color::srgb(0.55, 0.45, 0.8),
-        Thyme => Color::srgb(0.75, 0.5, 0.8),
-        StJohnsWort => Color::srgb(0.98, 0.82, 0.15),
-        Henbane => Color::srgb(0.75, 0.7, 0.35),
-        Juniper => Color::srgb(0.2, 0.25, 0.45),
-        Wormwood => Color::srgb(0.75, 0.78, 0.72),
-        Yarrow => Color::srgb(0.95, 0.94, 0.9),
-        Plantain => Color::srgb(0.45, 0.5, 0.3),
-        RoseHip => Color::srgb(0.85, 0.15, 0.1),
-        Mallow => Color::srgb(0.9, 0.55, 0.75),
-        Poppy => Color::srgb(0.6, 0.65, 0.45),
-        Mint => Color::srgb(0.8, 0.7, 0.9),
-        Madder => Color::srgb(0.85, 0.85, 0.4),
-        Woad => Color::srgb(0.95, 0.85, 0.2),
-        OakGall => Color::srgb(0.6, 0.5, 0.3),
-        Comfrey => Color::srgb(0.55, 0.35, 0.65),
-        Elecampane => Color::srgb(0.98, 0.8, 0.1),
-        _ => Color::srgb(0.6, 0.6, 0.6),
-    }
 }
 
 fn robe_color(t: Teacher) -> Color {
@@ -201,13 +168,7 @@ fn robe_color(t: Teacher) -> Color {
 }
 
 fn setup_lore_assets(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
-    let flower_mats = Substance::ALL.into_iter().filter(|s| s.is_wild()).map(|s| (s, materials.add(StandardMaterial { base_color: bloom_color(s), perceptual_roughness: 0.8, ..default() }))).collect();
     commands.insert_resource(LoreAssets {
-        leaf: meshes.add(Cuboid::new(0.07, 0.32, 0.015)),
-        flower: meshes.add(Sphere::new(0.035)),
-        stem: meshes.add(Cylinder::new(0.008, 0.4)),
-        leaf_mat: materials.add(StandardMaterial { base_color: Color::srgb(0.22, 0.42, 0.18), perceptual_roughness: 0.9, double_sided: true, cull_mode: None, ..default() }),
-        flower_mats,
         bronze: materials.add(StandardMaterial { base_color: Color::srgb(0.55, 0.36, 0.18), metallic: 0.85, perceptual_roughness: 0.42, ..default() }),
         coals: materials.add(StandardMaterial {
             base_color: Color::srgb(0.12, 0.06, 0.04),
@@ -223,39 +184,32 @@ fn setup_lore_assets(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, m
     });
 }
 
-/// Куст: пучок листьев и цветков. Детерминированно по номеру, чтобы у всех одинаково.
-fn spawn_patch(commands: &mut Commands, assets: &LoreAssets, p: &PatchView) -> Entity {
+/// Одиночный кустик травы: модель того же вида, что и в зарослях (наряжает растительность —
+/// [`crate::vegetation::PlantSlot`]). Вариант и высота — по номеру, чтобы у всех одинаково.
+fn spawn_patch(commands: &mut Commands, p: &PatchView) -> Entity {
     let pos: Vec3 = p.pos.into();
     let mut rng = crate::items::Rng::new(p.id as u64 * 7919 + 13);
-    // Одиночный кустик в поле — поменьше заросли.
-    let scale = if p.id >= WILD_PATCH_BASE { 0.7 } else { 1.0 };
     let shown = if p.id >= WILD_PATCH_BASE && p.charges == 0 { Visibility::Hidden } else { Visibility::default() };
-    commands
-        .spawn((PatchModel { id: p.id }, Transform::from_translation(pos).with_scale(Vec3::splat(scale)), shown))
-        .with_children(|c| {
-            for i in 0..14 {
-                let a = i as f32 * 2.4 + rng.f32();
-                let r = rng.range_f32(0.03, 0.28);
-                let tilt = rng.range_f32(0.15, 0.7);
-                let h = rng.range_f32(0.6, 1.15);
-                c.spawn((
-                    Mesh3d(assets.leaf.clone()),
-                    MeshMaterial3d(assets.leaf_mat.clone()),
-                    Transform::from_xyz(a.cos() * r, 0.14 * h, a.sin() * r)
-                        .with_rotation(Quat::from_rotation_y(-a) * Quat::from_rotation_x(tilt))
-                        .with_scale(Vec3::new(1.0, h, 1.0)),
-                ));
-            }
-            let Some(mat) = assets.flower_mats.get(&p.substance) else { return };
-            for i in 0..7 {
-                let a = i as f32 * 0.9 + rng.f32();
-                let r = rng.range_f32(0.0, 0.22);
-                let h = rng.range_f32(0.32, 0.5);
-                c.spawn((Mesh3d(assets.stem.clone()), MeshMaterial3d(assets.leaf_mat.clone()), Transform::from_xyz(a.cos() * r, h * 0.5, a.sin() * r).with_scale(Vec3::new(1.0, h / 0.4, 1.0))));
-                c.spawn((PatchBloom, Mesh3d(assets.flower.clone()), MeshMaterial3d(mat.clone()), Transform::from_xyz(a.cos() * r, h, a.sin() * r)));
-            }
-        })
-        .id()
+    let yaw = rng.range_f32(0.0, std::f32::consts::TAU);
+    let mut e = commands.spawn((PatchModel { id: p.id }, Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)), shown));
+    if let Some(slot) = patch_plant(p.substance, rng.range_f32(0.75, 1.1), rng.range_u32(0, 1)) {
+        e.insert(slot);
+    }
+    e.id()
+}
+
+/// Какое растение показать для вещества: трава из `herbs.glb`, можжевельник, молодой дубок.
+fn patch_plant(s: Substance, size: f32, v: u32) -> Option<crate::vegetation::PlantSlot> {
+    use crate::level::PlantKind;
+    let slot = |kind, height, variant| Some(crate::vegetation::PlantSlot { kind, height, variant });
+    match s {
+        Substance::Juniper => slot(PlantKind::Juniper, 1.1 * size, v),
+        Substance::OakGall => slot(PlantKind::Shrub, 1.0 * size, v),
+        _ => {
+            let i = crate::level::herb_index(s.info().latin?)?;
+            slot(PlantKind::Herb, crate::level::HERBS[i].1 * size * 0.85, i as u32 * 2 + v)
+        }
+    }
 }
 
 /// Жаровня — медная чаша с углями на железной треноге; стол — дощатый, с жаровней, весами,
@@ -432,7 +386,7 @@ fn receive_lore(
                     commands.entity(e).despawn();
                 }
                 for p in list {
-                    let e = if p.draw { spawn_patch(&mut commands, &assets, &p) } else { commands.spawn(Transform::from_translation(p.pos.into())).id() };
+                    let e = if p.draw { spawn_patch(&mut commands, &p) } else { commands.spawn(Transform::from_translation(p.pos.into())).id() };
                     view.patches.insert(p.id, (p, e));
                 }
             }
@@ -440,7 +394,8 @@ fn receive_lore(
                 if let Some((p, e)) = view.patches.get_mut(&id) {
                     p.pos = pos;
                     p.charges = charges;
-                    commands.entity(*e).insert(Transform::from_translation(pos.into()).with_scale(Vec3::splat(0.7)));
+                    // Поворот кустика оставляем (у всех одинаковый — по номеру), меняется только место.
+                    commands.entity(*e).entry::<Transform>().and_modify(move |mut t| t.translation = pos.into()).or_insert(Transform::from_translation(pos.into()));
                 }
             }
             LoreServerMessage::Stations(list) => {
@@ -744,23 +699,19 @@ fn update_lore_prompt(view: Res<LoreView>, knowledge: Res<MyKnowledge>, mut text
 }
 
 /// Пустые кусты «вянут»: цветы прячутся.
-fn update_patch_looks(view: Res<LoreView>, mut patches: Query<(&PatchModel, &Children, &mut Visibility), Without<PatchBloom>>, mut blooms: Query<&mut Visibility, With<PatchBloom>>) {
+fn update_patch_looks(view: Res<LoreView>, mut patches: Query<(&PatchModel, &mut Visibility)>) {
     if !view.is_changed() {
         return;
     }
-    for (pm, children, mut shown) in &mut patches {
-        let full = view.patches.get(&pm.id).is_some_and(|(p, _)| p.charges > 0);
+    for (pm, mut shown) in &mut patches {
         // Сорванный кустик в поле исчезает совсем (вырастет в другом месте).
-        if pm.id >= WILD_PATCH_BASE {
-            let want = if full { Visibility::Inherited } else { Visibility::Hidden };
-            if *shown != want {
-                *shown = want;
-            }
+        if pm.id < WILD_PATCH_BASE {
+            continue;
         }
-        for c in children.iter() {
-            if let Ok(mut v) = blooms.get_mut(c) {
-                *v = if full { Visibility::Inherited } else { Visibility::Hidden };
-            }
+        let full = view.patches.get(&pm.id).is_some_and(|(p, _)| p.charges > 0);
+        let want = if full { Visibility::Inherited } else { Visibility::Hidden };
+        if *shown != want {
+            *shown = want;
         }
     }
 }

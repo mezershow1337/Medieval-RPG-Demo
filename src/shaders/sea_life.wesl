@@ -63,6 +63,8 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     flex = vertex.uv_b.x;
     phase = vertex.uv_b.y;
 }
+    // Своя фаза у каждой рыбы (MeshTag), чтобы стайка не махала хвостами в такт.
+    phase += f32(mesh_functions::get_tag(vertex_in.instance_index) % 1024u) / 1024.0;
     let t = frame_time().x;
     let local = vertex.position + sway(vertex.position, base, flex, phase, t);
     let world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(local, 1.0));

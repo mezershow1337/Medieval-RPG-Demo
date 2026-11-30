@@ -10,6 +10,7 @@
 // Построение геометрии естественно принимает много чисел (границы, высоты, толщины).
 #![allow(clippy::too_many_arguments)]
 
+pub mod audit;
 mod castle;
 mod city;
 mod geom;
@@ -18,12 +19,18 @@ mod spawns;
 pub mod mountains;
 pub use terrain::{CITY_RING, WORLD_HALF};
 mod terrain;
+pub mod roads;
+#[cfg(test)]
+mod zfight;
 
 pub use places::*;
 /// Полуширина главной улицы Херсона.
 pub const MAIN_STREET_HALF: f32 = city::MAIN_HALF;
+/// Виноградник клера и давильня (точки для `vineyard_client`).
+pub(crate) use city::outside::vineyard;
+pub(crate) use city::outside::{kleros_floor, kleros_yard};
 pub use spawns::{SpawnChoice, pick_spawn, spawn_spot, spawn_spots};
-pub use terrain::{PORT_SHIFT, SHORE_Y, WATER_Y, city_distance as city_wall_distance, fbm, ground_y, height_at, inside_city, mesh_y};
+pub use terrain::{PORT_SHIFT, SHORE_Y, WATER_Y, city_distance as city_wall_distance, fbm, ground_y, height_at, height_lod, inside_city, mesh_y};
 
 /// Расстояние от точки до ближайшей загородной дороги (для травы и т. п.).
 pub fn road_distance(x: f32, z: f32) -> f32 {
@@ -32,7 +39,7 @@ pub fn road_distance(x: f32, z: f32) -> f32 {
 
 /// Голая земля без травы: кострища и натоптанные тропы рудника, площадка порта под обрывом.
 pub fn bare_ground(x: f32, z: f32) -> bool {
-    city::outside::mines::bare_ground(Vec2::new(x, z)) || terrain::port_ground(x, z)
+    city::outside::mines::bare_ground(Vec2::new(x, z)) || terrain::port_ground(x, z) || city::outside::vineyard::bare(Vec2::new(x, z))
 }
 
 use crate::collision::{Aabb, HeightField, LevelColliders};
@@ -110,6 +117,8 @@ pub enum Mat {
     PetalPurple,
     PetalWhite,
     PetalRed,
+    /// Розовые лепестки: прежние «шарики» шиповника и чабреца; теперь травы — модели (запас).
+    #[allow(dead_code)]
     PetalPink,
     /// Дублёная кожа: обувь, ремни, мехи.
     Leather,
@@ -138,6 +147,23 @@ pub enum Mat {
     PlasterOchre,
     /// Побелка с толчёной керамикой: тёплая розоватая.
     PlasterRose,
+    /// Створки крепостных ворот: дубовые доски с коваными гвоздями (своя текстура из Blender).
+    GateOak,
+    /// Пол парадного зала: крупные плиты проконнесского мрамора вперевязку, со швами.
+    HallFloor,
+    /// Завеса из шерсти, крашенной мареной, с вытканными медальонами (апсида зала комита).
+    Velum,
+    /// Мешковина из пеньки: мешки с зерном, тюки.
+    Sacking,
+    /// Живопись иконы: картина по UV 0..1 на доске (слой фото «icon»).
+    Icon,
+    /// Верёвка, бечёвка, шнур, леска: пенька. Без сдвига против мерцания (у ткани он до 1,8 см и
+    /// раздувал тонкую верёвку в жердь).
+    Rope,
+    /// Вскопанная огородная земля: темнее и рыхлее утоптанной дворовой.
+    Tilled,
+    /// Свинец: скобы на треснувших пифосах, пломбы. Тусклый серый, не чёрное железо.
+    Lead,
 }
 
 impl Mat {
@@ -163,6 +189,9 @@ pub struct Torch {
     pub pos: Vec3,
     /// Направление от стены (куда смотрит факел). Ноль — факел на столбе.
     pub out: Vec3,
+    /// Костёр, а не факел: радиус огня (м), 0 — факел. Костёр горит без держателя,
+    /// несколькими языками разной высоты (см. [`crate::graphics::spawn_fire`]).
+    pub fire: f32,
 }
 
 /// Дополнительный источник света (люстры, горн).
@@ -193,6 +222,37 @@ pub enum PlantKind {
     Fir,
     /// Глыба известняка (фотоскан).
     Rock,
+    /// Лекарственная трава из `models/vegetation/herbs.glb` (tools/vegetation/blender_herbs.py):
+    /// вид — `variant / 2` по таблице [`HERBS`], вариант модели — `variant % 2`.
+    Herb,
+    /// Виноградная лоза на колу. `variant`: биты 0–1 — модель, бит 2 — сорт (0 — чёрный,
+    /// 1 — белый), биты 8–15 — ряд в очереди сбора (255 — не на клере), 16–23 — лоза в ряду,
+    /// 24–31 — лоз в ряду (см. `vineyard_client`).
+    Vine,
+}
+
+/// Виды трав в `herbs.glb` (порядок — как SPECIES в blender_herbs.py) и высота модели, м.
+pub const HERBS: &[(&str, f32)] = &[
+    ("salvia", 0.55),
+    ("thymus", 0.14),
+    ("hypericum", 0.65),
+    ("hyoscyamus", 0.6),
+    ("artemisia", 0.8),
+    ("achillea", 0.5),
+    ("plantago", 0.3),
+    ("rosa", 1.5),
+    ("malva", 0.8),
+    ("papaver", 0.5),
+    ("mentha", 0.45),
+    ("rubia", 0.5),
+    ("isatis", 0.95),
+    ("symphytum", 0.8),
+    ("inula", 1.6),
+];
+
+/// Номер вида травы в [`HERBS`].
+pub fn herb_index(name: &str) -> Option<usize> {
+    HERBS.iter().position(|(n, _)| *n == name)
 }
 
 /// Где стоит растение: основание, высота (м), поворот и номер варианта модели.
@@ -236,14 +296,101 @@ pub struct DoorSpec {
     pub double: bool,
     /// Открыта при запуске сервера.
     pub open: bool,
+    /// Крепостные ворота (тяжёлые створки с засовом, на ночь запираются; см. `gates.rs`).
+    pub gate: Option<GateSpec>,
+    /// Створки распахиваются в другую сторону (−«поперёк»): по ту сторону стол, лавка или
+    /// стена, к которым распахнутая створка прижала бы проход. Ставит [`fit_door_swings`].
+    pub flip: bool,
+}
+
+/// Крепостные ворота в арке: две тяжёлые створки под дубовой перемычкой (над ней — глухой
+/// тимпан до свода), распахиваются внутрь крепости; закрытые заперты брусом-засовом.
+#[derive(Clone, Copy, Debug)]
+pub struct GateSpec {
+    /// Поперёк стены — внутрь крепости: туда распахиваются створки и там засов.
+    pub inward: Vec3,
+    /// Запираются на ночь (ворота цитадели, см. `gates.rs`); иначе всегда открыты.
+    pub curfew: bool,
+}
+
+/// Толщина досок створки ворот, глубина поперечин с изнанки и ширина дубовой колоды у откоса
+/// (на ней петли: распахнутая створка ложится к колоде поперечинами).
+pub const GATE_PLANK: f32 = 0.1;
+pub const GATE_LEDGE: f32 = 0.07;
+pub const GATE_POST: f32 = 0.14;
+/// Засов ворот: высота над порогом и отступ середины бруса от изнанки досок.
+pub const GATE_BAR_Y: f32 = 1.25;
+pub const GATE_BAR_OUT: f32 = 0.16;
+
+/// Где стоит одна створка: петля, куда смотрит закрытая (от петли к середине проёма) и
+/// распахнутая, ширина.
+#[derive(Clone, Copy, Debug)]
+pub struct LeafPose {
+    pub hinge: Vec3,
+    pub closed: Vec3,
+    pub open: Vec3,
+    pub width: f32,
 }
 
 impl DoorSpec {
-    /// Коробка закрытой створки (по середине толщины стены).
+    /// Ось вдоль стены и поперёк неё.
+    pub fn axes(&self) -> (Vec3, Vec3) {
+        if self.along_x { (Vec3::X, Vec3::Z) } else { (Vec3::Z, Vec3::X) }
+    }
+
+    /// Куда распахиваются створки: у ворот — внутрь крепости, у дверей — по оси «поперёк»
+    /// (или против неё, если там мешает мебель, см. [`fit_door_swings`]).
+    pub fn swing(&self) -> Vec3 {
+        self.gate.map_or(if self.flip { -self.axes().1 } else { self.axes().1 }, |g| g.inward)
+    }
+
+    /// Створки проёма (одна или две).
+    pub fn leaves(&self) -> impl Iterator<Item = LeafPose> + '_ {
+        let (along, _) = self.axes();
+        let sides: &[f32] = if self.double { &[-1.0, 1.0] } else { &[-1.0] };
+        sides.iter().map(move |&side| {
+            let (inset, width) = match self.gate {
+                // Петли — на дубовой колоде у откоса, створка — от колоды до середины.
+                // Створки сходятся встык: в щель посередине не светит солнце.
+                Some(_) => (GATE_POST, self.width / 2.0 - GATE_POST - 0.002),
+                None => (0.0, self.width * if self.double { 0.5 } else { 1.0 } - 0.02),
+            };
+            LeafPose { hinge: self.center + along * side * (self.width / 2.0 - inset), closed: -along * side, open: self.swing(), width }
+        })
+    }
+
+    /// Коробка закрытой створки (по середине толщины стены). У ворот — вместе с поперечинами
+    /// и засовом с изнанки.
     pub fn closed_box(&self) -> Aabb {
-        let (hw, ht) = (self.width / 2.0, 0.07);
-        let (dx, dz) = if self.along_x { (hw, ht) } else { (ht, hw) };
-        Aabb::new(self.center - Vec3::new(dx, 0.0, dz), self.center + Vec3::new(dx, self.height, dz))
+        let (along, _) = self.axes();
+        let half = along * self.width / 2.0;
+        let (a, b) = match self.gate {
+            Some(g) => (self.center - g.inward * (GATE_PLANK / 2.0 + 0.03), self.center + g.inward * (GATE_PLANK / 2.0 + GATE_BAR_OUT + 0.1)),
+            None => {
+                let (_, across) = self.axes();
+                (self.center - across * 0.07, self.center + across * 0.07)
+            }
+        };
+        let lo = (a - half).min(b + half).min(a + half).min(b - half);
+        let hi = (a - half).max(b + half).max(a + half).max(b - half);
+        Aabb::new(lo, hi + Vec3::Y * self.height)
+    }
+
+    /// Коробки распахнутых створок (створка встаёт поперёк стены у петли).
+    pub fn open_boxes(&self) -> Vec<Aabb> {
+        self.leaves()
+            .map(|l| {
+                // У ворот поперечины смотрят к откосу (створка распахнута внутрь).
+                let (back, front) = match self.gate {
+                    Some(_) => (GATE_PLANK / 2.0 + GATE_LEDGE, GATE_PLANK / 2.0 + 0.02),
+                    None => (0.07, 0.07),
+                };
+                let side = -l.closed; // от середины проёма к откосу
+                let a = l.hinge + side * back - l.open * 0.04;
+                let b = l.hinge - side * front + l.open * l.width;
+                Aabb::new(a.min(b).with_y(self.center.y), a.max(b).with_y(self.center.y + self.height))
+            })
+            .collect()
     }
 }
 
@@ -354,6 +501,12 @@ pub enum Role {
     Sailor,
     Noble,
     Farmer,
+    /// Комит — начальник Херсона: гарнизон, суд, сборы (живёт в претории, судит в зале приёмов).
+    Komes,
+    /// Щитоносец из личной стражи комита (ходит за ним, стоит у зала приёмов).
+    Guardsman,
+    /// Секретарь комита: пишет прошения и приговоры на приёме.
+    Secretary,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -377,10 +530,23 @@ pub struct Bed {
     pub along: Vec3,
 }
 
+/// Модель обстановки из `assets/models/props/<model>.glb` (сделана в Blender,
+/// `tools/models/build_props.py`): низ модели в `pos`, её ось +X смотрит по `along`,
+/// размеры модели умножаются на `scale` (x — вдоль, z — поперёк). Коллизии — отдельно.
+#[derive(Clone, Copy, Debug)]
+pub struct PropSpec {
+    pub model: &'static str,
+    pub pos: Vec3,
+    pub along: Vec3,
+    pub scale: Vec3,
+}
+
 #[derive(Clone)]
 pub struct Layout {
     /// Постели (на них жители спят ночью, больные лежат в ксеноне).
     pub beds: Vec<Bed>,
+    /// Модели обстановки (рисует клиент, см. [`spawn_level_props`]).
+    pub props: Vec<PropSpec>,
     pub doors: Vec<DoorSpec>,
     pub containers: Vec<ContainerSpec>,
     pub residents: Vec<Resident>,
@@ -634,6 +800,7 @@ impl Opening {
 
 struct Builder {
     beds: Vec<Bed>,
+    props: Vec<PropSpec>,
     doors: Vec<DoorSpec>,
     containers: Vec<ContainerSpec>,
     residents: Vec<Resident>,
@@ -674,6 +841,8 @@ struct Builder {
     /// прясла стены свой, поэтому у соседей черепица потёрта в разных местах, а камни в
     /// кладке выпирают по-разному. Какой слой фото за ним стоит — `graphics::variant_layers`.
     variant: u8,
+    /// Строится ли сейчас в своих координатах ([`Builder::placed`], пол на y = 0), а не в мировых.
+    local: bool,
 }
 
 /// Сколько вариантов текстур различает шейдер: три для кровли × три для стен и дерева.
@@ -683,6 +852,7 @@ impl Builder {
     fn new() -> Self {
         Self {
             beds: Vec::new(),
+            props: Vec::new(),
             doors: Vec::new(),
             containers: Vec::new(),
             residents: Vec::new(),
@@ -712,12 +882,14 @@ impl Builder {
             house: None,
             wealth: 1,
             variant: 0,
+            local: false,
         }
     }
 
     fn finish(self) -> Layout {
-        Layout {
+        let mut layout = Layout {
             beds: self.beds,
+            props: self.props,
             doors: self.doors,
             containers: self.containers,
             residents: self.residents,
@@ -739,7 +911,9 @@ impl Builder {
             houses: self.houses,
             house_items: self.house_items,
             shops: self.shops,
-        }
+        };
+        fit_door_swings(&mut layout);
+        layout
     }
 
     /// Строит `f` в локальных координатах (пол на y = 0) и переносит всё построенное на `offset`:
@@ -780,6 +954,7 @@ impl Builder {
         t.house = self.house;
         t.wealth = self.wealth;
         t.variant = self.variant;
+        t.local = true;
         t.keep_clear = keep_clear;
         f(&mut t);
         let pt = |p: Vec3| quarter(p, turn) + offset;
@@ -798,13 +973,14 @@ impl Builder {
         self.invisible.extend(t.invisible.into_iter().map(shift));
         self.roofs.extend(t.roofs.into_iter().map(|b| Block { aabb: shift(b.aabb), ..b }));
         self.windows.extend(t.windows.into_iter().map(shift));
-        self.torches.extend(t.torches.into_iter().map(|x| Torch { pos: pt(x.pos), out: dir(x.out) }));
+        self.torches.extend(t.torches.into_iter().map(|x| Torch { pos: pt(x.pos), out: dir(x.out), ..x }));
         self.lamps.extend(t.lamps.into_iter().map(|x| Lamp { pos: pt(x.pos), ..x }));
         self.hearths.extend(t.hearths.into_iter().map(pt));
         self.forges.extend(t.forges.into_iter().map(|f| ForgeSpec { fire: pt(f.fire), anvil: pt(f.anvil), trough: pt(f.trough), grind: pt(f.grind), ..f }));
         let (d0, c0) = (self.doors.len() as u32, self.containers.len() as u32);
-        self.doors.extend(t.doors.into_iter().map(|d| DoorSpec { center: pt(d.center), along_x: d.along_x != odd, ..d }));
+        self.doors.extend(t.doors.into_iter().map(|d| DoorSpec { center: pt(d.center), along_x: d.along_x != odd, gate: d.gate.map(|g| GateSpec { inward: dir(g.inward), ..g }), ..d }));
         self.beds.extend(t.beds.into_iter().map(|d| Bed { pos: pt(d.pos), along: dir(d.along) }));
+        self.props.extend(t.props.into_iter().map(|p| PropSpec { pos: pt(p.pos), along: dir(p.along), ..p }));
         self.containers.extend(t.containers.into_iter().map(|c| ContainerSpec { pos: pt(c.pos), ..c }));
         let e0 = self.estates.len() as u16;
         for mut e in t.estates {
@@ -897,6 +1073,11 @@ impl Builder {
         self.beds.push(Bed { pos, along });
     }
 
+    /// Модель обстановки (см. [`PropSpec`]).
+    fn prop(&mut self, model: &'static str, pos: Vec3, along: Vec3, scale: Vec3) {
+        self.props.push(PropSpec { model, pos, along, scale });
+    }
+
     /// Дальнейшие декоративные меши относятся к участку карты вокруг точки (x, z).
     fn at(&mut self, x: f32, z: f32) {
         self.chunk = chunk_of(Vec3::new(x, 0.0, z));
@@ -927,8 +1108,15 @@ impl Builder {
         debug_assert!(self.variant < VARIANTS);
     }
     /// Дерево, куст или камень-модель с основанием в `pos`.
-    fn plant(&mut self, kind: PlantKind, pos: Vec3, height: f32, yaw: f32, variant: u32) {
+    /// Посадить растение. За городом на почти отвесной круче деревья и кусты не растут (на гладкой
+    /// стене обрыва они казались приклеенными, а в тени — чёрными пятнами): тогда `false`, и
+    /// коллизию ствола тоже не ставят.
+    fn plant(&mut self, kind: PlantKind, pos: Vec3, height: f32, yaw: f32, variant: u32) -> bool {
+        if too_steep_for(kind, pos) {
+            return false;
+        }
         self.plants.push(Plant { kind, pos, height, yaw, variant });
+        true
     }
     fn invisible(&mut self, (min, max): (Vec3, Vec3)) {
         self.invisible.push(Aabb::new(min, max));
@@ -1019,7 +1207,11 @@ impl Builder {
         }
     }
     fn torch(&mut self, x: f32, y: f32, z: f32, out: Vec3) {
-        self.torches.push(Torch { pos: Vec3::new(x, y, z), out });
+        self.torches.push(Torch { pos: Vec3::new(x, y, z), out, fire: 0.0 });
+    }
+    /// Открытый огонь костра (`p` — середина углей на земле, `r` — радиус огня).
+    fn fire(&mut self, p: Vec3, r: f32) {
+        self.torches.push(Torch { pos: p, out: Vec3::ZERO, fire: r });
     }
     fn lamp(&mut self, pos: Vec3, color: Color, intensity: f32, range: f32) {
         self.lamps.push(Lamp { pos, color, intensity, range });
@@ -1107,7 +1299,7 @@ impl Builder {
             }
             // Дверь в проёме (широкие порталы и арки нефа остаются открытыми проходами).
             if !o.glass && o.width <= 3.0 && o.sill < y0 + 0.01 {
-                self.door(DoorSpec { center: f.p(o.s, y0, dm), along_x: f.along_x, width: o.width, height: o.spring - y0, wall_t: d1 - d0, double: o.width > 2.0, open: false });
+                self.door(DoorSpec { center: f.p(o.s, y0, dm), along_x: f.along_x, width: o.width, height: o.spring - y0, wall_t: d1 - d0, double: o.width > 2.0, open: false, gate: None, flip: false });
             }
             if o.glass {
                 let (pts, uvs) = geom::lancet_outline(f, o.s, dm, o.width, sill, o.spring, o.rise);
@@ -1333,6 +1525,71 @@ fn build_active() -> Layout {
     layout
 }
 
+/// Выбирает, в какую сторону распахивать каждую дверь. Распахнутая створка твёрдая: если по
+/// умолчанию она ляжет на стол, лавку или сундук либо оставит между собой и мебелью щель уже
+/// человека (и угол комнаты окажется замурован), дверь открывается в другую сторону — если там
+/// чисто. Ворота и ставни лавок не трогает. Раскладка одна у сервера и клиентов, поэтому выбор
+/// совпадает.
+pub fn fit_door_swings(layout: &mut Layout) {
+    // Сетка по 4 м, чтобы не перебирать все блоки уровня для каждой двери.
+    const CELL: f32 = 4.0;
+    let solid: Vec<Aabb> = layout.blocks.iter().filter(|b| b.solid).map(|b| b.aabb).chain(layout.invisible.iter().copied()).collect();
+    let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+    for (i, b) in solid.iter().enumerate() {
+        if b.max.x - b.min.x > 40.0 || b.max.z - b.min.z > 40.0 {
+            continue; // земля и большие плиты: двери на них не влияют
+        }
+        for cx in (b.min.x / CELL).floor() as i32..=(b.max.x / CELL).floor() as i32 {
+            for cz in (b.min.z / CELL).floor() as i32..=(b.max.z / CELL).floor() as i32 {
+                grid.entry((cx, cz)).or_default().push(i as u32);
+            }
+        }
+    }
+    let hits = |a: Aabb| -> bool {
+        let mut seen = std::collections::HashSet::new();
+        for cx in (a.min.x / CELL).floor() as i32..=(a.max.x / CELL).floor() as i32 {
+            for cz in (a.min.z / CELL).floor() as i32..=(a.max.z / CELL).floor() as i32 {
+                for &i in grid.get(&(cx, cz)).into_iter().flatten() {
+                    if seen.insert(i) && solid[i as usize].overlaps(&a) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    // Створка и полоса перед ней шириной в человека (от лица стены до края створки и чуть
+    // дальше) должны быть свободны.
+    let blocked = |d: &DoorSpec| -> bool {
+        let s = d.swing();
+        let lo = d.center.y + 0.15;
+        let hi = d.center.y + (d.height - 0.1).clamp(0.3, 1.8);
+        d.leaves().any(|l| {
+            let side = -l.closed; // от середины проёма к откосу
+            let face = l.hinge + s * (d.wall_t / 2.0 + 0.03);
+            let tip = l.hinge + s * (l.width + 0.1);
+            let a = face + side * 0.08;
+            let b = tip - side * 0.7;
+            let zone = Aabb::new(a.min(b).with_y(lo), a.max(b).with_y(hi));
+            hits(zone)
+        })
+    };
+    let shutters: std::collections::HashSet<u32> = layout.shops.iter().filter_map(|s| s.door).collect();
+    let mut flipped = 0;
+    for i in 0..layout.doors.len() {
+        let d = layout.doors[i];
+        if d.gate.is_some() || shutters.contains(&(i as u32)) || !blocked(&d) {
+            continue;
+        }
+        let other = DoorSpec { flip: !d.flip, ..d };
+        if !blocked(&other) {
+            layout.doors[i] = other;
+            flipped += 1;
+        }
+    }
+    debug!("Двери: {flipped} из {} распахиваются в другую сторону (мешала мебель)", layout.doors.len());
+}
+
 /// Клиент: меши уровня понадобятся (нарисовать город, звук, карта) — не выбрасывать их сразу.
 pub fn keep_meshes() {
     KEEP_MESHES.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1343,6 +1600,21 @@ pub fn prebuild() {
     let _ = std::thread::Builder::new().name("level".into()).stack_size(16 * 1024 * 1024).spawn(|| {
         shared();
     });
+}
+
+/// Круча для растения: подъём земли на 1,5 м в сторону больше 2,2 м (≈56°), для можжевельника,
+/// который цепляется за скалы, — больше 3 м (≈63°). Камни, растения в городе и не на земле
+/// (на крыше, на террасе) не проверяются.
+fn too_steep_for(kind: PlantKind, pos: Vec3) -> bool {
+    if kind == PlantKind::Rock || inside_city(pos.x, pos.z) {
+        return false;
+    }
+    let y = ground_y(pos.x, pos.z);
+    if (pos.y - y).abs() > 1.5 {
+        return false;
+    }
+    let rise = [(1.5, 0.0), (-1.5, 0.0), (0.0, 1.5), (0.0, -1.5)].iter().map(|(dx, dz)| (ground_y(pos.x + dx, pos.z + dz) - y).abs()).fold(0.0f32, f32::max);
+    rise > if kind == PlantKind::Juniper { 3.0 } else { 2.2 }
 }
 
 /// Общая раскладка активного уровня без декоративных мешей (строится при первом вызове).
@@ -1452,6 +1724,15 @@ pub fn colliders(layout: impl std::borrow::Borrow<Layout>) -> LevelColliders {
     boxes.extend(layout.invisible.iter().copied());
     boxes.extend(layout.roofs.iter().map(|b| b.aabb));
     let doors = layout.doors.iter().map(|d| (d.closed_box(), d.open)).collect();
+    // Ставни лавок днём вынуты из проёма (см. `doors::DoorLeaf::removable`): у открытых коробок нет.
+    let shutters: std::collections::HashSet<u32> = layout.shops.iter().filter_map(|s| s.door).collect();
+    let leaves = layout
+        .doors
+        .iter()
+        .enumerate()
+        .filter(|(id, _)| !shutters.contains(&(*id as u32)))
+        .flat_map(|(id, d)| d.open_boxes().into_iter().map(move |b| (b, id as u32)))
+        .collect();
     let bodies = layout.residents.iter().map(Resident::body).collect();
     let mut switches = Vec::new();
     for (g, group) in layout.switches.iter().enumerate() {
@@ -1459,7 +1740,13 @@ pub fn colliders(layout: impl std::borrow::Borrow<Layout>) -> LevelColliders {
         switches.extend(group.invisible.iter().map(|a| (*a, g as u32)));
     }
     let groups = layout.switches.len();
-    let level = LevelColliders::with_switches(boxes, layout.ground.clone(), doors, bodies, switches, groups);
+    let level = LevelColliders::with_leaves(boxes, layout.ground.clone(), doors, leaves, bodies, switches, groups);
+    // Двери стройплощадок: пока дом не достроен, створок нет (их навешивают вместе с домом).
+    for e in layout.estates.iter().filter(|e| e.site.is_some()) {
+        for d in &e.doors {
+            level.set_door_leafless(*d as usize, true);
+        }
+    }
     // Пока мир не загружен — пепелища на всех стройплощадках.
     for (g, group) in layout.switches.iter().enumerate() {
         if matches!(group.key, SwitchKey::Site { stage: 0, .. }) {
@@ -1491,6 +1778,47 @@ pub fn npc_spawn_hints() -> Vec<Vec3> {
 }
 
 /// Клиент: создаёт меши, материалы и свет для уровня.
+/// Модели обстановки уровня ([`Layout::props`]): одна загрузка glb на вид, экземпляры делят
+/// меш и текстуры.
+pub fn spawn_level_props(mut commands: Commands, server: Res<AssetServer>) {
+    let mut loaded: HashMap<&'static str, Handle<bevy::world_serialization::WorldAsset>> = HashMap::new();
+    for p in &shared_full().props {
+        let h = loaded.entry(p.model).or_insert_with(|| server.load(GltfAssetLabel::Scene(0).from_asset(format!("models/props/{}.glb", p.model)))).clone();
+        let rot = Quat::from_rotation_arc(Vec3::X, p.along.normalize_or(Vec3::X));
+        commands.spawn((bevy::world_serialization::WorldAssetRoot(h), Transform { translation: p.pos, rotation: rot, scale: p.scale }, LevelProp));
+    }
+}
+
+/// Корень модели обстановки.
+#[derive(Component)]
+pub struct LevelProp;
+
+/// Дерево и ткань не блестят: у материалов из glb отражение по умолчанию как у пластика
+/// (0.5), и в комнате рама койки серебрилась от неба. Подменяем один раз на каждый материал.
+pub fn matte_level_props(
+    mut cache: Local<HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>>,
+    props: Query<(), With<LevelProp>>,
+    parents: Query<&ChildOf>,
+    mut added: Query<(Entity, &mut MeshMaterial3d<StandardMaterial>), Added<MeshMaterial3d<StandardMaterial>>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (e, mut m) in &mut added {
+        if !parents.iter_ancestors(e).any(|a| props.contains(a)) {
+            continue;
+        }
+        if let Some(h) = cache.get(&m.0.id()) {
+            m.0 = h.clone();
+            continue;
+        }
+        let Some(mut sm) = materials.get(&m.0).cloned() else { continue };
+        sm.reflectance = 0.2;
+        let h = materials.add(sm);
+        cache.insert(m.0.id(), h.clone());
+        cache.insert(h.id(), h.clone());
+        m.0 = h;
+    }
+}
+
 pub fn spawn_level(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1586,7 +1914,8 @@ pub fn spawn_level(
     // Двери и жители.
     let wood = materials.entry(Mat::Wood).or_insert_with(|| surfaces.add(crate::graphics::surface_material(Mat::Wood))).clone();
     let iron = materials.entry(Mat::Iron).or_insert_with(|| surfaces.add(crate::graphics::surface_material(Mat::Iron))).clone();
-    crate::doors::spawn_door_leaves(&mut commands, &mut meshes, wood, iron, &layout.doors);
+    let oak = materials.entry(Mat::GateOak).or_insert_with(|| surfaces.add(crate::graphics::surface_material(Mat::GateOak))).clone();
+    crate::doors::spawn_door_leaves(&mut commands, &mut meshes, wood, iron, oak, &layout.doors);
     crate::residents::spawn_residents(&mut commands, &layout.residents);
 
     // Витражи (двусторонние, не отбрасывают тень — свет проходит в окна).
@@ -1609,7 +1938,7 @@ pub fn spawn_level(
 
     // Факелы: железный держатель, пламя-билборд и мерцающий свет.
     let mut holders = MeshBuilder::default();
-    for t in &layout.torches {
+    for t in layout.torches.iter().filter(|t| t.fire == 0.0) {
         let base = t.pos - Vec3::Y * 0.35;
         if t.out != Vec3::ZERO {
             let wall = base - t.out * 0.35;
@@ -1625,7 +1954,13 @@ pub fn spawn_level(
     let flame_mesh = meshes.add(Rectangle::new(0.42, 0.75));
     let flame = flame_mats.add(crate::graphics::FlameMaterial::default());
     for (i, t) in layout.torches.iter().enumerate() {
-        crate::graphics::spawn_flame(&mut commands, flame_mesh.clone(), flame.clone(), t.pos + Vec3::Y * 0.12, t.out, i as f32 * 1.7);
+        // Костры и очаги (realism-пресеты): языки пламени над углями, не факел.
+        if t.fire > 0.0 {
+            crate::graphics::spawn_fire(&mut commands, flame_mesh.clone(), flame.clone(), t.pos, t.fire, i as f32 * 1.7);
+            continue;
+        }
+        // Чаша скобы — верх держателя (см. выше: основание на 0.35 ниже, чаша 0.02..0.14).
+        crate::graphics::spawn_flame(&mut commands, t.pos - Vec3::Y * 0.27, t.out, i as f32 * 1.7);
     }
     // Ночью в части окон горит свет: тёплое свечение за деревянной решёткой (не у всех — кто-то спит).
     let mut glow = MeshBuilder::default();
@@ -1836,5 +2171,154 @@ mod roof_tests {
         let n = layout.roofs.len();
         assert!(n > 5_000, "крыш почти нет: {n}");
         assert!(n < 40_000, "слишком много плит: {n}");
+    }
+}
+
+/// Проверки постройки «на глаз», которые раньше ловил только игрок: жерди, улетающие в небо,
+/// двери ниже человеческого роста.
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    /// Где лежит декор материала (для снимков): `MRPG_PROBE_MAT=Icon cargo test … print_mat -- --ignored`.
+    #[test]
+    #[ignore]
+    fn print_mat() {
+        keep_meshes();
+        let want = std::env::var("MRPG_PROBE_MAT").unwrap_or_else(|_| "Sacking".into());
+        let layout = shared_full();
+        let mut seen: Vec<Vec3> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if format!("{mat:?}") != want {
+                continue;
+            }
+            for tri in mb.triangles() {
+                let p = tri[0];
+                if !seen.iter().any(|q| q.distance(p) < 15.0) {
+                    seen.push(p);
+                }
+            }
+        }
+        for p in seen.iter().filter(|p| std::env::var("MRPG_PROBE_LOW").is_err() || p.y < -10.0).take(16) {
+            println!("{want} {p:?}");
+        }
+    }
+
+    /// Небольшие отдельные скопления материала (печи, сосуды) — для снимков:
+    /// `MRPG_PROBE_MAT=PlasterOchre cargo test --bin medieval_rpg print_lumps -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_lumps() {
+        keep_meshes();
+        let want = std::env::var("MRPG_PROBE_MAT").unwrap_or_else(|_| "PlasterOchre".into());
+        let layout = shared_full();
+        let mut lumps: Vec<(Vec3, Vec3)> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if format!("{mat:?}") != want {
+                continue;
+            }
+            for tri in mb.triangles() {
+                let m = (tri[0] + tri[1] + tri[2]) / 3.0;
+                if let Some(l) = lumps.iter_mut().find(|l| (l.0.min(m).distance(l.1.max(m))) < 3.0) {
+                    l.0 = l.0.min(m);
+                    l.1 = l.1.max(m);
+                } else {
+                    lumps.push((m, m));
+                }
+            }
+        }
+        for (lo, hi) in lumps.iter().filter(|(lo, hi)| (hi.y - lo.y) > 0.4 && (hi.x - lo.x) < 2.6 && (hi.z - lo.z) < 2.6).take(12) {
+            println!("{want} {lo:.2} .. {hi:.2}");
+        }
+    }
+
+    /// Что стоит у точек: `MRPG_PROBE_AT="x,y,z,r;…" cargo test … print_near -- --ignored` —
+    /// по каждому материалу декора и по блокам: габарит частей, попавших в шар.
+    #[test]
+    #[ignore]
+    fn print_near() {
+        keep_meshes();
+        let spec = std::env::var("MRPG_PROBE_AT").unwrap_or_else(|_| "0,0,0,5".into());
+        let layout = shared_full();
+        for pt in spec.split(';') {
+            let v: Vec<f32> = pt.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            let (c, r) = (Vec3::new(v[0], v[1], v[2]), v[3]);
+            println!("== {c:?} r {r}");
+            for ((mat, var), mb) in &layout.decor {
+                let mut lo = Vec3::splat(f32::MAX);
+                let mut hi = Vec3::splat(f32::MIN);
+                let mut n = 0;
+                for tri in mb.triangles() {
+                    let m = (tri[0] + tri[1] + tri[2]) / 3.0;
+                    if m.distance(c) < r {
+                        lo = lo.min(m);
+                        hi = hi.max(m);
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    println!("decor {mat:?}/{var:?} tris {n} {lo:.2} .. {hi:.2}");
+                }
+            }
+            for bl in layout.blocks.iter().chain(layout.roofs.iter()) {
+                let m = (bl.aabb.min + bl.aabb.max) * 0.5;
+                if m.distance(c) < r {
+                    println!("block {:?} {:.2} .. {:.2}", bl.mat, bl.aabb.min, bl.aabb.max);
+                }
+            }
+        }
+    }
+
+    /// Ни один кусок декора за стенами не висит высоко над землёй без опоры: такое бывало,
+    /// когда жерди навеса ставились от нулевой высоты мира, а земля у моря ниже нуля.
+    /// Высокие постройки (башни, маяк, горы, деревья — не декор) сюда не попадают: за стенами
+    /// нет ничего выше 14 м над землёй под ним.
+    #[test]
+    fn nothing_flies_above_the_ground_outside_the_walls() {
+        keep_meshes();
+        let layout = shared_full();
+        let mut bad: Vec<(Mat, Vec3, f32)> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if matches!(mat, Mat::Terrain | Mat::Water) {
+                continue;
+            }
+            for tri in mb.triangles() {
+                for p in tri {
+                    if city_wall_distance(p.x, p.z) < 40.0 || p.x.abs() > WORLD_HALF || p.z.abs() > WORLD_HALF {
+                        continue;
+                    }
+                    // Над водой — корабли с мачтами и мостки на сваях: там земля — дно.
+                    let ground = ground_y(p.x, p.z);
+                    if ground < WATER_Y + 0.5 {
+                        continue;
+                    }
+                    let up = p.y - ground;
+                    if up > 14.0 && !bad.iter().any(|b| b.1.distance(p) < 5.0) {
+                        bad.push((*mat, p, up));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "висит над землёй: {:?}", &bad[..bad.len().min(20)]);
+    }
+
+    /// Координаты мест для обхода со снимками: `cargo test print_spots -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_spots() {
+        for p in places() {
+            println!("SPOT {} {:.1} {:.1} {:.1}", p.id, p.pos.x, p.pos.y, p.pos.z);
+        }
+        for m in crate::trade::MERCHANTS {
+            println!("MERCHANT {} {}", m.name, m.place);
+        }
+    }
+
+    /// Двери в рост человека: не ниже 1,9 м (кроме лазов и погребов уже 1,0 м).
+    #[test]
+    fn doors_are_human_height() {
+        let layout = shared();
+        let low: Vec<_> = layout.doors.iter().filter(|d| d.width >= 0.8 && d.height < 1.9).map(|d| (d.center, d.height)).collect();
+        assert!(low.is_empty(), "низкие двери: {low:?}");
     }
 }

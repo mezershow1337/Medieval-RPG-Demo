@@ -180,7 +180,12 @@ fn host(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, time:
 }
 
 /// Сколько секунд тишины от другой стороны терпим, прежде чем считать связь потерянной.
+/// `MRPG_NET_TIMEOUT=секунды` — дольше (для снимков на программном рендере, где кадр идёт минуту).
 const CONNECTION_TIMEOUT_SECS: i32 = 60;
+
+fn connection_timeout() -> i32 {
+    std::env::var("MRPG_NET_TIMEOUT").ok().and_then(|s| s.parse().ok()).filter(|s| *s >= CONNECTION_TIMEOUT_SECS).unwrap_or(CONNECTION_TIMEOUT_SECS)
+}
 /// Срок жизни билета: с запасом, чтобы часы хоста и друга могли расходиться до часа.
 const CONNECT_TOKEN_EXPIRE_SECS: u64 = 3600;
 
@@ -212,7 +217,7 @@ fn connect(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, ti
             PROTOCOL_ID,
             CONNECT_TOKEN_EXPIRE_SECS,
             client_id,
-            CONNECTION_TIMEOUT_SECS,
+            connection_timeout(),
             vec![addr],
             // Постоянный профиль (ключ дома и ник): по ключу сервер узнаёт хозяина усадьбы.
             Some(&crate::estates::pack_profile(&profile_with_name(name, look))),
@@ -302,7 +307,9 @@ fn watch_connection(
         let failed = transport.as_ref().and_then(|t| t.disconnect_reason()).map(|r| format!("{r:?}"));
         let failed = failed.or_else(|| net.error.clone()).or_else(|| client.as_ref().filter(|c| c.is_disconnected()).map(|_| "соединение закрыто".to_string()));
         let timeout = time.elapsed_secs() - menu.connect_started > 45.0;
-        if failed.is_some() || timeout {
+        // Снимки с камеры ожидания (`MRPG_CAM`, `join` на пустой адрес) не бросают: без сервера
+        // долгий обход иначе обрывается через 45 с.
+        if (failed.is_some() || timeout) && std::env::var_os("MRPG_CAM").is_none() {
             let why = failed.unwrap_or_else(|| "сервер не отвечает 45 секунд".into());
             let addr = net.server_addr.map(|a| a.to_string()).unwrap_or_default();
             menu.error = Some(format!(
@@ -411,6 +418,7 @@ enum Field {
     Effects,
     Textures,
     RenderScale,
+    FarLand,
     Vsync,
     WindowMode,
     Fov,
@@ -649,6 +657,7 @@ fn adjust(s: &mut Settings, f: Field, d: i32) {
         Field::Textures => s.textures = bump(s.textures, 2),
         Field::RenderScale => s.render_scale = step_in(&RENDER_SCALES, s.render_scale, d),
         Field::Vsync => s.vsync = !s.vsync,
+        Field::FarLand => s.far_land = !s.far_land,
         Field::WindowMode => s.window_mode = (s.window_mode as i32 + d).rem_euclid(3) as u8,
         Field::Fov => s.fov = (s.fov + 5.0 * d as f32).clamp(60.0, 110.0),
         Field::Sensitivity => s.sensitivity = ((s.sensitivity + 0.1 * d as f32) * 10.0).round().clamp(1.0, 50.0) / 10.0,
@@ -672,6 +681,7 @@ fn value_text(s: &Settings, f: Field) -> String {
         Field::Textures => ["низкие", "средние", "высокие"][s.textures.min(2) as usize].into(),
         Field::RenderScale => format!("{} %", s.render_scale),
         Field::Vsync => yes(s.vsync),
+        Field::FarLand => yes(s.far_land),
         Field::WindowMode => crate::settings::window_mode_name(s.window_mode).into(),
         Field::Fov => format!("{:.0}°", s.fov),
         Field::Sensitivity => format!("{:.1}", s.sensitivity),
@@ -1040,6 +1050,7 @@ fn settings_body(p: &mut ChildSpawnerCommands, fonts: &UiFonts, s: &Settings) {
             row(c, fonts, s, "Эффекты", Field::Effects, Some("блум, SSAO, лучи, дым"));
             row(c, fonts, s, "Текстуры", Field::Textures, Some("после перезапуска"));
             row(c, fonts, s, "Масштаб рендера", Field::RenderScale, None);
+            row(c, fonts, s, "Горы до горизонта", Field::FarLand, Some("выкл. — картинка, легче"));
         });
         cols.spawn(Node { flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, row_gap: px(6), ..default() }).with_children(|c| {
             section(c, fonts, "Экран");

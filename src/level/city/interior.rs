@@ -23,6 +23,9 @@ pub struct Room {
     pub(super) doors: Vec<DoorSpec>,
     /// Занятые места на стенах (что висит выше мебели).
     walls: Vec<Rect>,
+    /// Стены вокруг комнаты (твёрдые коробки по высоте человека): к их граням крепится то, что
+    /// висит на стене, — `r` может отстоять от настоящей стены на штукатурку и запас.
+    solids: Vec<Aabb>,
 }
 
 impl Room {
@@ -48,7 +51,15 @@ impl Room {
             .filter(|f| !(f.w() > r.w() * 0.9 || f.d() > r.d() * 0.9))
             .chain(b.keep_clear.iter().filter(|p| p.y.abs() < 1.0).map(|p| Rect::new(p.x - 0.8, p.z - 0.8, p.x + 0.8, p.z + 0.8)))
             .collect();
-        Room { r, used, doors, walls: Vec::new() }
+        let around = r.inset(-0.8);
+        let solids = b
+            .blocks
+            .iter()
+            .filter(|k| k.solid && k.aabb.min.y < 1.2 && k.aabb.max.y > 2.0)
+            .map(|k| k.aabb)
+            .filter(|a| a.min.x < around.x1 && a.max.x > around.x0 && a.min.z < around.z1 && a.max.z > around.z0)
+            .collect();
+        Room { r, used, doors, walls: Vec::new(), solids }
     }
 
     /// Свободна ли площадка: внутри комнаты, не на занятом месте и не в проходе у двери.
@@ -116,7 +127,11 @@ impl Room {
                 };
                 // Тонкие полосы у стен в `used` — то, что там уже висит (ковры, колышки, полки).
                 let hung = self.used.iter().any(|u| u.w().min(u.d()) <= 0.2 && overlaps(&u.inset(-0.1), &f));
-                if !hung && !self.walls.iter().any(|u| overlaps(&u.inset(-0.15), &f)) && self.doors.iter().all(|d| !overlaps(&door_zone(d), &f)) {
+                if !hung
+                    && !self.walls.iter().any(|u| overlaps(&u.inset(-0.15), &f))
+                    && self.doors.iter().all(|d| !overlaps(&door_zone(d), &f))
+                    && self.wall_at(self.side_point(f, side), side).is_some()
+                {
                     options.push((f, side));
                 }
                 s += 0.25;
@@ -127,18 +142,65 @@ impl Room {
         }
         let (f, side) = options[rng.int(options.len())];
         self.walls.push(f);
+        Some((self.on_wall(self.side_point(f, side), side), side))
+    }
+
+    /// Середина полосы `f` у стороны `side` — на краю комнаты, y = 0.
+    fn side_point(&self, f: Rect, side: Side) -> Vec3 {
         let c = f.center(0.0);
-        let at = match side {
+        match side {
             Side::N => Vec3::new(c.x, 0.0, self.r.z0),
             Side::S => Vec3::new(c.x, 0.0, self.r.z1),
             Side::W => Vec3::new(self.r.x0, 0.0, c.z),
             Side::E => Vec3::new(self.r.x1, 0.0, c.z),
-        };
-        Some((at, side))
+        }
+    }
+
+    /// Точка `at` у стороны `side` комнаты — на настоящую грань стены за ней (не дальше 0,6 м),
+    /// чтобы колышки, полки и ниши входили в стену, а не висели перед ней.
+    pub fn on_wall(&self, at: Vec3, side: Side) -> Vec3 {
+        self.wall_at(at, side).unwrap_or(at)
+    }
+
+    /// Как `on_wall`, но `None`, если за этой стороной нет настоящей стены (перила лестничного
+    /// проёма, открытая галерея) — тогда вешать туда нечего, иначе вещь висит в воздухе.
+    pub fn wall_at(&self, at: Vec3, side: Side) -> Option<Vec3> {
+        let mut out = at;
+        let reach = 0.6;
+        match side {
+            Side::W | Side::E => {
+                let west = side == Side::W;
+                let face = self
+                    .solids
+                    .iter()
+                    .filter(|a| a.min.z < at.z && a.max.z > at.z)
+                    .map(|a| if west { a.max.x } else { a.min.x })
+                    .filter(|x| if west { *x <= at.x + 0.02 && *x >= at.x - reach } else { *x >= at.x - 0.02 && *x <= at.x + reach })
+                    .reduce(|p, q| if west { p.max(q) } else { p.min(q) });
+                out.x = face?;
+            }
+            Side::N | Side::S => {
+                let north = side == Side::N;
+                let face = self
+                    .solids
+                    .iter()
+                    .filter(|a| a.min.x < at.x && a.max.x > at.x)
+                    .map(|a| if north { a.max.z } else { a.min.z })
+                    .filter(|z| if north { *z <= at.z + 0.02 && *z >= at.z - reach } else { *z >= at.z - 0.02 && *z <= at.z + reach })
+                    .reduce(|p, q| if north { p.max(q) } else { p.min(q) });
+                out.z = face?;
+            }
+        }
+        Some(out)
     }
 
     /// Место для человека (0,6 × 0,6 м), ближайшее к `want`.
     pub fn spot(&self, want: Vec3) -> Option<Vec3> {
+        self.spot_where(want, |_| true)
+    }
+
+    /// Как [`Room::spot`], но только среди мест, где `ok`.
+    pub fn spot_where(&self, want: Vec3, ok: impl Fn(Vec3) -> bool) -> Option<Vec3> {
         let mut best: Option<(f32, Vec3)> = None;
         let r = self.r.inset(0.45);
         let mut x = r.x0;
@@ -146,7 +208,7 @@ impl Room {
             let mut z = r.z0;
             while z <= r.z1 {
                 let f = Rect::new(x - 0.35, z - 0.35, x + 0.35, z + 0.35);
-                if self.free(f) {
+                if self.free(f) && ok(Vec3::new(x, 0.0, z)) {
                     let p = Vec3::new(x, 0.0, z);
                     let d = p.distance_squared(Vec3::new(want.x, 0.0, want.z));
                     if best.is_none_or(|(bd, _)| d < bd) {
@@ -162,7 +224,22 @@ impl Room {
 
     /// Поставить жителя рядом с `want`, лицом к точке `look`.
     pub fn resident(&mut self, b: &mut Builder, want: Vec3, look: Vec3, role: Role) -> bool {
-        let Some(p) = self.spot(want) else { return false };
+        // Что поставлено после того, как комнату начали обставлять (ложа, лавки, табуреты, котлы):
+        // житель не встаёт ни в постель, ни в лавку. Ложа и лавки высотой ровно 0,45 м
+        // в `used` не попадают — для мебели рядом это проход, а стоять в них нельзя.
+        // Стены вокруг отсекаем тем, что они не заходят в комнату глубже штукатурки (ложе во
+        // всю длину маленькой спальни — не стена).
+        let r = self.r.inset(0.06);
+        let solid = b.blocks.iter().filter(|k| k.solid).map(|k| k.aabb);
+        let extra: Vec<Rect> = solid
+            .chain(b.invisible.iter().copied())
+            .filter(|a| a.max.y > 0.3 && a.min.y < 1.8 && a.min.x < r.x1 && a.max.x > r.x0 && a.min.z < r.z1 && a.max.z > r.z0)
+            .map(|a| Rect::new(a.min.x, a.min.z, a.max.x, a.max.z))
+            .collect();
+        // Ученики сидят на скамьях, больные лежат на ложах — им как раз туда.
+        let seated = matches!(role, Role::Student | Role::Patient);
+        let clear = |p: Vec3| seated || extra.iter().all(|e| !overlaps(&e.inset(-0.3), &Rect::new(p.x, p.z, p.x, p.z)));
+        let Some(p) = self.spot_where(want, clear) else { return false };
         let d = look - p;
         let yaw = if d.length_squared() > 0.01 { (-d.x).atan2(-d.z) } else { 0.0 };
         b.resident(p, yaw, role);
@@ -197,18 +274,27 @@ pub(super) fn inward(side: Side) -> Vec3 {
 
 /// Ложе с тюфяком, шерстяным покрывалом и валиком-подушкой.
 pub fn bed(b: &mut Builder, f: Rect, rng: &mut Rng) {
-    kit::bed(b, f);
+    kit::bed_frame(b, f);
     let along_x = f.w() > f.d();
-    let cover = if rng.chance(0.5) { Mat::Rug } else { Mat::Cloth };
+    let along = if along_x { Vec3::X } else { Vec3::Z };
+    b.bed(f.center(0.62), along);
+    // Покрывало: чаще некрашеный войлок или шерсть, реже — марена (красный) или вайда (синий).
+    let cover = match rng.int(5) { 0 => Mat::Felt, 1 | 2 => Mat::Rug, _ => Mat::Cloth };
+    let top = kit::MATTRESS_TOP;
     let (c0, c1) = if along_x { (Rect::new(f.x0 + f.w() * 0.32, f.z0 + 0.02, f.x1 - 0.02, f.z1 - 0.02), Rect::new(f.x0 + 0.08, f.z0 + 0.12, f.x0 + 0.42, f.z1 - 0.12)) } else { (Rect::new(f.x0 + 0.02, f.z0 + f.d() * 0.32, f.x1 - 0.02, f.z1 - 0.02), Rect::new(f.x0 + 0.12, f.z0 + 0.08, f.x1 - 0.12, f.z0 + 0.42)) };
-    b.mesh(cover).cuboid(c0.min3(0.6), c0.max3(0.66));
-    // Свисающий край покрывала.
-    if along_x {
-        b.mesh(cover).cuboid(Vec3::new(c0.x0, 0.3, c0.z1), Vec3::new(c0.x1, 0.66, c0.z1 + 0.03));
-    } else {
-        b.mesh(cover).cuboid(Vec3::new(c0.x1, 0.3, c0.z0), Vec3::new(c0.x1 + 0.03, 0.66, c0.z1));
+    // Покрывало лежит по тюфяку мягко, край свисает с открытой стороны складками.
+    kit::pillow(b, cover, c0, top - 0.03, 0.05);
+    let m = b.mesh(cover);
+    let folds = 7;
+    let (a, c, out) = if along_x { (Vec3::new(c0.x0, 0.0, c0.z1), Vec3::new(c0.x1, 0.0, c0.z1), Vec3::Z) } else { (Vec3::new(c0.x1, 0.0, c0.z0), Vec3::new(c0.x1, 0.0, c0.z1), Vec3::X) };
+    for k in 0..folds {
+        let (t0, t1) = (k as f32 / folds as f32, (k + 1) as f32 / folds as f32);
+        let (p0, p1) = (a + (c - a) * t0, a + (c - a) * t1);
+        let bulge = out * (0.012 + 0.018 * ((k % 2) as f32));
+        let (y0, y1) = (0.3 + 0.03 * ((k * 3 % 4) as f32) * 0.5, top + 0.015);
+        m.quad([p0 + Vec3::Y * y0 + bulge, p1 + Vec3::Y * y0 + bulge, p1 + Vec3::Y * y1, p0 + Vec3::Y * y1], out);
     }
-    b.mesh(Mat::Canvas).cuboid(c1.min3(0.6), c1.max3(0.74));
+    kit::pillow(b, Mat::Canvas, c1, top - 0.01, 0.13);
 }
 
 /// Сундук у стены (обыскивается). `name` — подпись при обыске.
@@ -257,12 +343,13 @@ pub fn basket(b: &mut Builder, p: Vec3, r: f32, h: f32, fill: Mat, name: Option<
 
 /// Треногий табурет.
 pub fn stool(b: &mut Builder, p: Vec3) {
-    let m = b.mesh(Mat::Wood);
-    m.lathe(p + Vec3::Y * 0.42, &[(0.0, 0.0), (0.18, 0.0), (0.18, 0.05), (0.0, 0.05)], 10);
-    for k in 0..3 {
-        let a = k as f32 * std::f32::consts::TAU / 3.0;
-        let foot = p + Vec3::new(a.cos() * 0.17, 0.0, a.sin() * 0.17);
-        m.beam(foot, p + Vec3::new(a.cos() * 0.1, 0.42, a.sin() * 0.1), 0.02, 0.02, Vec3::Y);
+    kit::hidden(b, p - Vec3::new(0.2, 0.0, 0.2), p + Vec3::new(0.2, 0.47, 0.2));
+    // Сиденье — толстый круг из колоды со скруглённым краем, ножки — кругляк враспор.
+    b.mesh(Mat::Wood).lathe(p + Vec3::Y * 0.4, &[(0.0, 0.0), (0.15, 0.0), (0.168, 0.012), (0.175, 0.03), (0.17, 0.048), (0.155, 0.056), (0.0, 0.058)], 16);
+    for k in 0..3u32 {
+        let a = k as f32 * std::f32::consts::TAU / 3.0 + 0.4;
+        let foot = p + Vec3::new(a.cos() * 0.2, 0.0, a.sin() * 0.2);
+        kit::log(b, foot, p + Vec3::new(a.cos() * 0.09, 0.415, a.sin() * 0.09), 0.022, 0.019, (7600 + k).wrapping_add((p.x * 5.0) as i32 as u32));
     }
 }
 
@@ -270,14 +357,36 @@ pub fn stool(b: &mut Builder, p: Vec3) {
 pub fn chair(b: &mut Builder, p: Vec3, back: Vec3) {
     let side = Vec3::new(back.z, 0.0, back.x);
     let m = b.mesh(Mat::Wood);
-    m.cuboid(p - side * 0.25 - back * 0.22 + Vec3::Y * 0.44, p + side * 0.25 + back * 0.22 + Vec3::Y * 0.5);
-    for (s, d) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        let q = p + side * (s * 0.21) + back * (d * 0.18);
-        m.cuboid(q - Vec3::new(0.025, 0.0, 0.025), q + Vec3::new(0.025, 0.44, 0.025));
+    // Сиденье из досок с напуском.
+    for k in 0..3 {
+        let d0 = -0.22 + k as f32 * 0.148;
+        m.cuboid(p - side * 0.25 + back * (d0 + 0.004) + Vec3::Y * 0.44, p + side * 0.25 + back * (d0 + 0.144) + Vec3::Y * (0.475 - (k % 2) as f32 * 0.003));
     }
-    let bb = p + back * 0.2;
-    m.cuboid(bb - side * 0.25 + Vec3::Y * 0.5, bb + side * 0.25 + back * 0.04 + Vec3::Y * 1.05);
-    b.mesh(Mat::Rug).cuboid(p - side * 0.22 - back * 0.2 + Vec3::Y * 0.5, p + side * 0.22 + back * 0.18 + Vec3::Y * 0.55);
+    // Точёные ножки (балясины): задние продолжаются стойками спинки.
+    let turned = [(0.0, 0.0), (0.022, 0.0), (0.026, 0.05), (0.018, 0.12), (0.024, 0.2), (0.03, 0.24), (0.02, 0.3), (0.022, 0.42), (0.0, 0.44)];
+    for (s, d) in [(-1.0f32, -1.0f32), (1.0, -1.0)] {
+        let q = p + side * (s * 0.21) + back * (d * 0.18);
+        m.lathe(q, &turned, 8);
+    }
+    for s in [-1.0f32, 1.0] {
+        let q = p + side * (s * 0.21) + back * 0.19;
+        m.lathe(q, &[(0.0, 0.0), (0.024, 0.0), (0.026, 0.4), (0.022, 0.45), (0.02, 1.0), (0.028, 1.03), (0.024, 1.07), (0.0, 1.08)], 8);
+    }
+    // Проножки и спинка: верхний брус и три вертикальные планки.
+    for (y, d) in [(0.12f32, -0.18f32), (0.12, 0.19)] {
+        let q = p + back * d + Vec3::Y * y;
+        m.beam(q - side * 0.21, q + side * 0.21, 0.012, 0.012, back);
+    }
+    let bb = p + back * 0.19;
+    m.cuboid(bb - side * 0.23 - back * 0.018 + Vec3::Y * 0.9, bb + side * 0.23 + back * 0.018 + Vec3::Y * 1.0);
+    for s in [-0.09f32, 0.0, 0.09] {
+        let q = bb + side * s;
+        m.cuboid(q - side * 0.025 - back * 0.01 + Vec3::Y * 0.5, q + side * 0.025 + back * 0.01 + Vec3::Y * 0.9);
+    }
+    // Подушка на сиденье, мягкая.
+    let c0 = p - side * 0.22 - back * 0.2;
+    let c1 = p + side * 0.22 + back * 0.16;
+    kit::pillow(b, Mat::Rug, Rect::new(c0.x.min(c1.x), c0.z.min(c1.z), c0.x.max(c1.x), c0.z.max(c1.z)), p.y + 0.473, 0.05);
     kit::hidden(b, p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, 0.5, 0.25));
 }
 
@@ -324,32 +433,100 @@ pub fn wall_cross(b: &mut Builder, p: Vec3, out: Vec3) {
 /// Колышки с плащом и сумкой на стене.
 pub fn pegs(b: &mut Builder, p: Vec3, out: Vec3, mat: Mat) {
     let side = Vec3::new(out.z, 0.0, out.x).abs();
-    b.mesh(Mat::Wood).cuboid(p - side * 0.5 - Vec3::Y * 0.03, p + side * 0.5 + out * 0.08 + Vec3::Y * 0.03);
-    let c = b.mesh(mat);
-    c.cuboid(p - side * 0.35 + out * 0.03 - Vec3::Y * 1.0, p - side * 0.0 + out * 0.09);
-    b.mesh(Mat::Felt).cuboid(p + side * 0.15 + out * 0.03 - Vec3::Y * 0.4, p + side * 0.4 + out * 0.14);
+    // Планка на стене и три точёных колышка.
+    b.mesh(Mat::Wood).cuboid(p - side * 0.5 - Vec3::Y * 0.04 + out * 0.005, p + side * 0.5 + out * 0.035 + Vec3::Y * 0.04);
+    for s in [-0.3f32, 0.0, 0.3] {
+        let q = p + side * s + out * 0.035;
+        kit::pole(b, q, q + out * 0.11 + Vec3::Y * 0.03, 0.013);
+    }
+    // На левом — плащ (или сеть у рыбака) складками, на среднем — моток верёвки, на правом — сума.
+    hanging_cloth(b, mat, p - side * 0.3 + out * 0.1, side, out, 0.5, if mat == Mat::Canvas { 0.95 } else { 1.05 });
+    let r = p + out * 0.11 - Vec3::Y * 0.14;
+    for k in 0..5 {
+        let c = r - Vec3::Y * (k as f32 * 0.012) + side * ((k % 2) as f32 * 0.01);
+        let pts: Vec<Vec3> = (0..=12).map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 12.0;
+            c + side * (a.cos() * 0.11) + Vec3::Y * (a.sin() * 0.13) + out * (0.015 * (k as f32 - 2.0))
+        }).collect();
+        b.mesh(Mat::Rope).beam_path(&pts, 0.008, 0.008, out);
+    }
+    let bag = p + side * 0.3 + out * 0.1;
+    b.mesh(Mat::Leather).beam(bag, bag - Vec3::Y * 0.22 + out * 0.03, 0.006, 0.012, out);
+    kit::pillow_wall(b, Mat::Leather, bag - Vec3::Y * 0.22 + out * 0.03, side, out, 0.3, 0.32, 0.08);
+}
+
+/// Ткань, висящая на колышке: собрана в точке `top`, к низу расходится складками шириной `w`.
+pub fn hanging_cloth(b: &mut Builder, mat: Mat, top: Vec3, side: Vec3, out: Vec3, w: f32, len: f32) {
+    let (nu, nv) = (10usize, 8usize);
+    let pos = |i: usize, k: usize| {
+        let u = i as f32 / nu as f32 - 0.5;
+        let v = k as f32 / nv as f32;
+        let spread = 0.18 + 0.82 * v.powf(0.6);
+        let fold = (u * std::f32::consts::PI * 5.0).sin() * 0.025 * spread;
+        top + side * (u * w * spread) - Vec3::Y * (len * v) + out * (0.03 + fold + 0.05 * v * (1.0 - (2.0 * u).powi(2)))
+    };
+    let m = b.mesh(mat);
+    let mut ids = vec![vec![(0u32, 0u32); nv + 1]; nu + 1];
+    for i in 0..=nu {
+        for k in 0..=nv {
+            let p = pos(i, k);
+            let du = pos((i + 1).min(nu), k) - pos(i.saturating_sub(1), k);
+            let dv = pos(i, (k + 1).min(nv)) - pos(i, k.saturating_sub(1));
+            let mut n = du.cross(dv).normalize_or(out);
+            if n.dot(out) < 0.0 {
+                n = -n;
+            }
+            let uv = Vec2::new(i as f32 / nu as f32 * w, k as f32 / nv as f32 * len);
+            ids[i][k] = (m.vert(p, n, uv), m.vert(p, -n, uv));
+        }
+    }
+    for i in 0..nu {
+        for k in 0..nv {
+            let (a, c, d, e) = (ids[i][k], ids[i + 1][k], ids[i + 1][k + 1], ids[i][k + 1]);
+            // Лицо — наружу от стены, изнанка — к стене.
+            let flip = (pos(i + 1, k) - pos(i, k)).cross(pos(i, k + 1) - pos(i, k)).dot(out) > 0.0;
+            if flip {
+                m.index_tri(a.0, c.0, d.0);
+                m.index_tri(a.0, d.0, e.0);
+                m.index_tri(a.1, d.1, c.1);
+                m.index_tri(a.1, e.1, d.1);
+            } else {
+                m.index_tri(a.0, d.0, c.0);
+                m.index_tri(a.0, e.0, d.0);
+                m.index_tri(a.1, c.1, d.1);
+                m.index_tri(a.1, d.1, e.1);
+            }
+        }
+    }
 }
 
 /// Связки чеснока, лука и сушёных трав под потолком.
+/// Жердь `a`–`c` на двух деревянных кронштейнах, вбитых в стену (грань стены — точка `wall`,
+/// `inward` — от стены в комнату): без них жердь с травами висела бы в воздухе.
+pub fn rod_to_wall(b: &mut Builder, a: Vec3, c: Vec3, wall: Vec3, inward: Vec3) {
+    let m = b.mesh(Mat::Wood);
+    for end in [a, c] {
+        let d = (end - wall).dot(inward).max(0.0);
+        m.beam(end + inward * 0.03, end - inward * (d + 0.05), 0.022, 0.028, Vec3::Y);
+    }
+}
+
 pub fn hanging_bunches(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
-    b.mesh(Mat::Wood).beam(a, c, 0.025, 0.025, Vec3::Y);
+    kit::pole(b, a, c, 0.025);
     for k in 0..n {
-        let q = a + (c - a) * ((k as f32 + 0.5) / n as f32);
+        // Точка на оси самой жерди (kit::pole слегка кривая — от прямой a→c шнур не доставал).
+        let q = kit::pole_at(a, c, (k as f32 + 0.5) / n as f32);
         let mat = [Mat::HerbGreen, Mat::Plaster, Mat::HerbSilver, Mat::PetalYellow][k % 4];
-        b.mesh(Mat::Canvas).beam(q, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
+        b.mesh(Mat::Rope).beam(q, q - Vec3::Y * 0.25, 0.006, 0.006, Vec3::X);
         b.mesh(mat).lathe(q - Vec3::Y * 0.55, &[(0.0, 0.0), (0.07, 0.08), (0.05, 0.25), (0.0, 0.3)], 6);
     }
 }
 
 /// Тренога с медным котлом над очагом.
 pub fn tripod_cauldron(b: &mut Builder, p: Vec3) {
-    let m = b.mesh(Mat::Iron);
-    for k in 0..3 {
-        let a = k as f32 * std::f32::consts::TAU / 3.0;
-        m.beam(p + Vec3::new(a.cos() * 0.55, 0.0, a.sin() * 0.55), p + Vec3::Y * 1.1, 0.015, 0.015, Vec3::Y);
-    }
-    m.beam(p + Vec3::Y * 1.1, p + Vec3::Y * 0.75, 0.008, 0.008, Vec3::X);
-    b.mesh(Mat::Bronze).lathe(p + Vec3::Y * 0.4, &[(0.0, 0.0), (0.2, 0.03), (0.26, 0.18), (0.24, 0.34), (0.22, 0.34), (0.22, 0.3)], 12);
+    // Ноги треноги расходятся на 0,78 м: сквозь них не проходят и в них не встают.
+    kit::hidden(b, p - Vec3::new(0.6, 0.0, 0.6), p + Vec3::new(0.6, 1.6, 0.6));
+    kit::tripod_cauldron(b, p);
 }
 
 /// Мешки с зерном, мукой или шерстью.
@@ -360,7 +537,11 @@ pub fn sacks(b: &mut Builder, f: Rect, rng: &mut Rng) {
         let t = (k as f32 + 0.5) / n as f32;
         let p = if along_x { Vec3::new(f.x0 + f.w() * t, 0.0, f.cz()) } else { Vec3::new(f.cx(), 0.0, f.z0 + f.d() * t) };
         let h = rng.range(0.55, 0.8);
-        b.mesh(Mat::Canvas).lathe(p, &[(0.0, 0.0), (0.2, 0.0), (0.26, h * 0.4), (0.22, h * 0.85), (0.1, h), (0.0, h)], 8);
+        // Мешки из мешковины: завязанные, изредка — развязанный, с зерном или бобами сверху.
+        // Свой хэш, а не `rng`: лишние выборки сдвинули бы остальную обстановку дома.
+        let seed = (k as u32).wrapping_mul(31).wrapping_add((p.x * 5.0 + p.z * 3.0) as i32 as u32);
+        let open = match seed.wrapping_mul(2654435761) >> 28 { 0..=1 => Some(Mat::Thatch), 2 => Some(Mat::Earth), _ => None };
+        kit::grain_sack(b, p, h, open, seed);
     }
     b.invisible.push(Aabb::new(f.min3(0.0), f.max3(0.7)));
 }
@@ -413,7 +594,7 @@ pub fn desk_codex(b: &mut Builder, f: Rect) {
     m.cuboid(c + Vec3::new(-0.2, 0.0, -0.15), c + Vec3::new(0.2, 0.02, 0.15));
     b.mesh(Mat::Canvas).cuboid(c + Vec3::new(-0.18, 0.02, -0.13), c + Vec3::new(0.18, 0.045, 0.13));
     b.mesh(Mat::Bronze).lathe(c + Vec3::new(0.3, 0.0, 0.1), &[(0.0, 0.0), (0.035, 0.0), (0.035, 0.05), (0.01, 0.06)], 8);
-    b.mesh(Mat::Wood).beam(c + Vec3::new(0.25, 0.01, -0.1), c + Vec3::new(0.4, 0.01, -0.05), 0.006, 0.006, Vec3::Y);
+    kit::pole(b, c + Vec3::new(0.25, 0.01, -0.1), c + Vec3::new(0.4, 0.01, -0.05), 0.006);
 }
 
 /// Стойка с копьями и щитом.
@@ -428,7 +609,7 @@ pub fn weapon_rack(b: &mut Builder, f: Rect, side: Side) {
     let k = (len / 0.25) as usize;
     for i in 0..k {
         let q = c - along * len * 0.4 + along * (i as f32 * 0.25);
-        b.mesh(Mat::Wood).beam(q, q + Vec3::Y * 2.4 - n * 0.1, 0.015, 0.015, Vec3::X);
+        kit::pole(b, q, q + Vec3::Y * 2.4 - n * 0.1, 0.015);
         b.mesh(Mat::Iron).spire(q + Vec3::Y * 2.4 - n * 0.1, 0.035, 0.22, 4);
     }
     kit::hidden(b, f.min3(0.0), f.max3(2.4));
@@ -457,7 +638,7 @@ pub fn washing_line(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
     for q in [a, c] {
         m.beam(q, q + Vec3::Y * 2.2, 0.04, 0.04, Vec3::X);
     }
-    b.mesh(Mat::Canvas).beam(a + Vec3::Y * 2.1, c + Vec3::Y * 2.1, 0.006, 0.006, Vec3::Y);
+    b.mesh(Mat::Rope).beam(a + Vec3::Y * 2.1, c + Vec3::Y * 2.1, 0.006, 0.006, Vec3::Y);
     let len = a.distance(c);
     let dir = (c - a) / len;
     let mut s = 0.4;
@@ -468,8 +649,7 @@ pub fn washing_line(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
         let mat = [Mat::Canvas, Mat::Cloth, Mat::Canvas, Mat::Rug][rng.int(4)];
         let drop = rng.range(0.6, 1.1);
         let n = Vec3::new(-dir.z, 0.0, dir.x);
-        b.mesh(mat).quad([p0, p1, p1 - Vec3::Y * drop, p0 - Vec3::Y * drop], n);
-        b.mesh(mat).quad([p1, p0, p0 - Vec3::Y * drop, p1 - Vec3::Y * drop], -n);
+        kit::laundry(b, mat, p0, p1, drop, n, (s * 100.0) as u32 ^ (a.x * 13.0 + a.z * 7.0) as i32 as u32);
         s += w + 0.3;
     }
 }
@@ -556,9 +736,10 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 if rng.chance(0.6) {
                     tripod_cauldron(b, f.center(0.0));
                 } else {
-                    // Горшки греются на краю очага.
-                    cozy::lidded_pot(b, f.center(0.2) + axis(s) * 0.35);
-                    kit::jug(b, f.center(0.2) - axis(s) * 0.38, 0.2, Mat::Ceramic);
+                    // Горшки греются на краю очага — в золе у камней (камни нового очага ниже
+                    // прежнего бортика в 0.2 м: на 0.2 горшки висели в воздухе).
+                    cozy::lidded_pot(b, f.center(0.02) + axis(s) * 0.35);
+                    kit::jug(b, f.center(0.02) - axis(s) * 0.38, 0.2, Mat::Ceramic);
                 }
                 b.lamp(f.center(0.6), Color::srgb(1.0, 0.5, 0.2), 3_000.0, 5.0);
                 let wood = f.center(0.0) + axis(s) * 1.05;
@@ -571,7 +752,12 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             if let Some((f, s)) = room.take(1.6, 0.35, &long, rng) {
                 let mut rr = Rng::new(rng.int(9999) as u32);
                 kit::shelf(b, f, 2, &mut rr, Mat::Ceramic);
-                hanging_bunches(b, f.center(2.5) + inward(s) * 0.25 - axis(s) * 0.7, f.center(2.5) + inward(s) * 0.25 + axis(s) * 0.7, 5);
+                let (ra, rc) = (f.center(2.5) + inward(s) * 0.25 - axis(s) * 0.7, f.center(2.5) + inward(s) * 0.25 + axis(s) * 0.7);
+                let half = if s.along_x() { f.d() } else { f.w() } / 2.0;
+                if let Some(w) = room.wall_at(f.center(2.5) - inward(s) * half, s) {
+                    hanging_bunches(b, ra, rc, 5);
+                    rod_to_wall(b, ra, rc, w, inward(s));
+                }
             }
             // Полка с посудой и припасами (вещи хозяев).
             let herb = ["Сушёный чабрец", "Сушёная мята", "Сушёный шалфей"][rng.int(3)];
@@ -587,7 +773,9 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             cozy::shelf_unit(b, &mut room, &long, 1.4, &upper, &lower, rng);
             // Колышки с утварью.
             if let Some((f, s)) = room.take(1.3, 0.12, &all, rng) {
-                cozy::utensil_rail(b, f.center(1.75) - inward(s) * 0.06, inward(s), rng);
+                if let Some(w) = room.wall_at(f.center(1.75) - inward(s) * 0.06, s) {
+                    cozy::utensil_rail(b, w, inward(s), rng);
+                }
             }
             if let Some((f, _)) = room.take(0.6, 0.6, &all, rng) {
                 kit::hand_mill(b, f.center(0.0));
@@ -626,9 +814,13 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 cozy::chopping_block(b, f.center(0.0));
             }
             if r.w().max(r.d()) > 3.4 {
-                let s = long[rng.int(2)];
-                let p = wall_point(r, s, 2.45) + inward(s) * 0.35;
-                cozy::hanging_fish(b, p - axis(s) * 0.6, p + axis(s) * 0.6, 4);
+                let k = rng.int(2);
+                let wall = [long[k], long[1 - k]].into_iter().find_map(|s| room.wall_at(wall_point(r, s, 2.45), s).map(|w| (w, s)));
+                if let Some((w, s)) = wall {
+                    let p = w + inward(s) * 0.35;
+                    cozy::hanging_fish(b, p - axis(s) * 0.6, p + axis(s) * 0.6, 4);
+                    rod_to_wall(b, p - axis(s) * 0.6, p + axis(s) * 0.6, w, inward(s));
+                }
             }
             if !people.wife {
                 people.wife = room.resident(b, c, c + Vec3::X, if rng.chance(0.3) { Role::Cook } else { Role::Housewife });
@@ -699,7 +891,10 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 stool(b, f.center(0.0));
             }
             if let Some((f, s)) = room.take(1.0, 0.15, &all, rng) {
-                pegs(b, f.center(1.9) - inward(s) * 0.07, inward(s), if rng.chance(0.5) { Mat::Cloth } else { Mat::Felt });
+                let mat = if rng.chance(0.5) { Mat::Cloth } else { Mat::Felt };
+                if let Some(w) = room.wall_at(f.center(1.9) - inward(s) * 0.075, s) {
+                    pegs(b, w, inward(s), mat);
+                }
             }
             if rng.chance(0.45) {
                 let mut upper = vec![Ware::Jug(0.2), one(cozy::AMPULLA)];
@@ -714,10 +909,13 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             // Завеса над ложем.
             if let Some((f, s)) = beds.first().copied().filter(|_| rng.chance(0.55)) {
                 let p = f.center(1.55) - inward(s) * ((if s.along_x() { f.d() } else { f.w() }) / 2.0 - 0.02);
-                cozy::wall_hanging(b, p, inward(s), 1.3, 0.9, rng);
+                if let Some(w) = room.wall_at(p, s) {
+                    cozy::wall_hanging(b, w, inward(s), 1.3, 0.9, rng);
+                }
             } else if let Some(s) = all.get(rng.int(4)) {
-                let p = wall_point(r, *s, 2.2);
-                wall_cross(b, p, inward(*s));
+                if let Some(p) = room.wall_at(wall_point(r, *s, 2.2), *s) {
+                    wall_cross(b, p, inward(*s));
+                }
             }
             let cr = r.inset(0.9);
             if cr.w() > 0.8 && cr.d() > 0.8 {
@@ -776,12 +974,17 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 cozy::shuffle(&mut w, rng);
                 cozy::lay(b, f.inset(0.03), 0.45, &w, rng);
             }
-            let s = long[rng.int(2)];
-            let p = wall_point(r, s, 2.4) + inward(s) * 0.4;
-            if rng.chance(0.5) {
-                cozy::hanging_fish(b, p - axis(s) * 0.7, p + axis(s) * 0.7, 5);
-            } else {
-                hanging_bunches(b, p - axis(s) * 0.7, p + axis(s) * 0.7, 5);
+            let k = rng.int(2);
+            let fish = rng.chance(0.5);
+            let wall = [long[k], long[1 - k]].into_iter().find_map(|s| room.wall_at(wall_point(r, s, 2.4), s).map(|w| (w, s)));
+            if let Some((w, s)) = wall {
+                let p = w + inward(s) * 0.4;
+                if fish {
+                    cozy::hanging_fish(b, p - axis(s) * 0.7, p + axis(s) * 0.7, 5);
+                } else {
+                    hanging_bunches(b, p - axis(s) * 0.7, p + axis(s) * 0.7, 5);
+                }
+                rod_to_wall(b, p - axis(s) * 0.7, p + axis(s) * 0.7, w, inward(s));
             }
         }
         Kind::Weaving => {
@@ -816,7 +1019,9 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 cozy::lay(b, f.inset(0.03), 0.45, &w, rng);
             }
             if let Some((f, s)) = room.take(1.3, 0.15, &all, rng) {
-                cozy::skein_pole(b, f.center(1.8) - inward(s) * 0.07, inward(s), rng);
+                if let Some(w) = room.wall_at(f.center(1.8) - inward(s) * 0.075, s) {
+                    cozy::skein_pole(b, w, inward(s), rng);
+                }
             }
             if !people.wife || rng.chance(0.4) {
                 people.wife |= room.resident(b, c, c - Vec3::X, Role::Weaver);
@@ -839,11 +1044,11 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             };
             if let Some(t) = table {
                 kit::table(b, t, 0.72);
-                // Льняная скатерть и всё, что на столе.
-                let cloth = t.inset(0.1);
-                b.mesh(if rng.chance(0.6) { Mat::PetalWhite } else { Mat::Canvas }).cuboid(cloth.min3(0.72), cloth.max3(0.725));
+                // Льняная скатерть со свесом по краям и всё, что на столе. Раньше — белая плита
+                // внутри столешницы (чистый PetalWhite, без свеса), читалась листом бумаги.
+                kit::tablecloth(b, t, 0.72, if rng.chance(0.7) { Mat::Canvas } else { Mat::Cloth });
                 let w = cozy::table_wares(wealth, rng);
-                cozy::lay(b, t.inset(0.06), 0.725, &w, rng);
+                cozy::lay(b, t.inset(0.06), 0.738, &w, rng);
                 for (k, s) in [Side::N, Side::S, Side::W, Side::E].into_iter().enumerate() {
                     let p = t.center(0.0) + s.out() * (if s.along_x() { t.d() } else { t.w() } / 2.0 + 0.35);
                     let foot = Rect::new(p.x - 0.2, p.z - 0.2, p.x + 0.2, p.z + 0.2);
@@ -890,17 +1095,24 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             }
             // Завеса на стене, крест, у зажиточных — икона с лампадкой.
             if let Some((f, s)) = room.take(1.4, 0.1, &all, rng) {
-                cozy::wall_hanging(b, f.center(1.7) - inward(s) * 0.05, inward(s), 1.3, 1.1, rng);
+                if let Some(w) = room.wall_at(f.center(1.7) - inward(s) * 0.05, s) {
+                    cozy::wall_hanging(b, w, inward(s), 1.3, 1.1, rng);
+                }
             }
             let s = all[rng.int(4)];
-            if wealth >= 2 && rng.chance(0.6) {
-                cozy::wall_icon(b, wall_point(r, s, 1.9), inward(s));
-            } else {
-                wall_cross(b, wall_point(r, s, 2.3), inward(s));
+            let icon = wealth >= 2 && rng.chance(0.6);
+            if let Some(p) = room.wall_at(wall_point(r, s, if icon { 1.9 } else { 2.3 }), s) {
+                if icon {
+                    cozy::wall_icon(b, p, inward(s));
+                } else {
+                    wall_cross(b, p, inward(s));
+                }
             }
             if rng.chance(0.5) {
                 let s = all[(rng.int(4) + 1) % 4];
-                cozy::bracket_lamp(b, wall_point(r, s, 2.0) + axis(s) * 0.9, inward(s));
+                if let Some(p) = room.wall_at(wall_point(r, s, 2.0) + axis(s) * 0.9, s) {
+                    cozy::bracket_lamp(b, p, inward(s));
+                }
             }
             if !people.master {
                 people.master = room.resident(b, c + Vec3::new(0.6, 0.0, 0.6), c, Role::Householder);
@@ -926,7 +1138,9 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
             let (upper, lower) = goods.split_at(goods.len() / 2);
             cozy::shelf_unit(b, &mut room, &all, 1.5, upper, lower, rng);
             if let Some((f, s)) = room.take(1.2, 0.12, &all, rng) {
-                cozy::tool_board(b, f.center(1.6) - inward(s) * 0.06, inward(s), tools, rng);
+                if let Some(w) = room.wall_at(f.center(1.6) - inward(s) * 0.06, s) {
+                    cozy::tool_board(b, w, inward(s), tools, rng);
+                }
             }
             match trade {
                 Trade::Cobbler => {
@@ -960,8 +1174,14 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                     }
                 }
                 Trade::Netmaker => {
-                    if let Some((f, s)) = room.take(1.8, 0.2, &all, rng) {
-                        let a = f.center(0.3) - axis(s) * 0.8;
+                    // Сеть на жерди у стены (раньше висела сама по себе в 15 см от стены).
+                    if let Some((f, s)) = room.take(1.8, 0.2, &all, rng)
+                        && let Some(w) = room.wall_at(f.center(0.3) - inward(s) * 0.1, s)
+                    {
+                        let a = w + inward(s) * 0.08 - axis(s) * 0.8;
+                        let (ra, rc) = (a + Vec3::Y * 1.9 - axis(s) * 0.1, a + axis(s) * 1.7 + Vec3::Y * 1.9);
+                        b.mesh(Mat::Wood).beam(ra, rc, 0.02, 0.02, Vec3::Y);
+                        rod_to_wall(b, ra, rc, w, inward(s));
                         let m = b.mesh(Mat::Canvas);
                         for k in 0..6 {
                             m.beam(a + axis(s) * (k as f32 * 0.32), a + axis(s) * (k as f32 * 0.32) + Vec3::Y * 1.6, 0.004, 0.004, inward(s));
@@ -995,7 +1215,8 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                         }
                     }
                     if let Some((f, s)) = room.take(2.0, 0.1, &all, rng) {
-                        let a = f.center(2.3) + inward(s) * 0.5 - axis(s) * 1.0;
+                        // Сушильная верёвка на двух стойках от пола (стойки стояли на 2,3 м в воздухе).
+                        let a = f.center(0.0) + inward(s) * 0.5 - axis(s) * 1.0;
                         washing_line(b, a, a + axis(s) * 2.0, rng);
                     }
                 }
@@ -1059,12 +1280,16 @@ pub fn furnish(b: &mut Builder, r: Rect, kind: Kind, people: &mut Household, rng
                 }
             }
             if let Some((f, s)) = room.take(1.0, 0.15, &all, rng) {
-                pegs(b, f.center(1.9) - inward(s) * 0.07, inward(s), Mat::Cloth);
+                if let Some(w) = room.wall_at(f.center(1.9) - inward(s) * 0.075, s) {
+                    pegs(b, w, inward(s), Mat::Cloth);
+                }
             }
             if rng.chance(0.5)
                 && let Some((f, s)) = room.take(1.3, 0.1, &all, rng)
             {
-                cozy::wall_hanging(b, f.center(1.6) - inward(s) * 0.05, inward(s), 1.2, 0.9, rng);
+                if let Some(w) = room.wall_at(f.center(1.6) - inward(s) * 0.05, s) {
+                    cozy::wall_hanging(b, w, inward(s), 1.2, 0.9, rng);
+                }
             }
             if rng.chance(0.4)
                 && let Some((f, _)) = room.take(0.7, 0.6, &all, rng)
@@ -1129,6 +1354,17 @@ pub fn shop_extras(b: &mut Builder, r: Rect, taken: &[Rect], scale: Vec3, rng: &
     let p = scale;
     b.mesh(Mat::Bronze).beam(p - along * 0.22 + Vec3::Y * 0.25, p + along * 0.22 + Vec3::Y * 0.27, 0.01, 0.01, Vec3::Y);
     b.mesh(Mat::Bronze).lathe(p + along * 0.19 + Vec3::Y * 0.02, &[(0.0, 0.0), (0.07, 0.0), (0.07, 0.02)], 8);
+    // Коромысло — на стоечке с подставкой, чашка — на трёх шнурах от конца коромысла.
+    let wood = b.mesh(Mat::Wood);
+    wood.cuboid(p - Vec3::new(0.05, 0.0, 0.05), p + Vec3::new(0.05, 0.02, 0.05));
+    wood.beam(p, p + Vec3::Y * 0.265, 0.012, 0.012, along);
+    let end = p + along * 0.19 + Vec3::Y * 0.265;
+    let across = Vec3::new(along.z, 0.0, along.x);
+    for k in 0..3 {
+        let a = k as f32 * std::f32::consts::TAU / 3.0;
+        let rim = p + along * (0.19 + a.cos() * 0.065) + across * (a.sin() * 0.065) + Vec3::Y * 0.035;
+        b.mesh(Mat::Canvas).beam(end, rim, 0.002, 0.002, across);
+    }
 }
 
 /// Обитатели и сундуки общественного здания или мастерской: `chests` — подписи сундуков

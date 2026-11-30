@@ -46,7 +46,19 @@ pub const WAVES: [[f32; 4]; 6] = [
 ];
 /// Половина стороны карты глубин (как `MAP_HALF` в шейдере) — весь мир.
 const MAP_HALF: f32 = 900.0;
-const MAP_SIZE: u32 = 1024;
+/// Докуда карта глубин идёт за край карты (как `OUTER_HALF` в шейдере): море за краем —
+/// с настоящими мелями у берега, а не сплошь непрозрачное (у края карты была прямая граница).
+const OUTER_HALF: f32 = 3600.0;
+/// Доля карты глубин (от центра к краю), которую занимает сама карта; дальше — грубее.
+const INNER_FRAC: f32 = 0.72;
+const MAP_SIZE: u32 = 1536;
+
+/// Координата мира по координате карты глубин −1..1 (обратное к `map_warp` в шейдере).
+fn map_unwarp(u: f32) -> f32 {
+    let a = u.abs();
+    let w = if a <= INNER_FRAC { a / INNER_FRAC * MAP_HALF } else { MAP_HALF + (a - INNER_FRAC) / (1.0 - INNER_FRAC) * (OUTER_HALF - MAP_HALF) };
+    w.copysign(u)
+}
 /// Западный край набережной Карантинной бухты (`terrain::QUAY_EDGE`).
 const QUAY_EDGE: f32 = 300.0;
 
@@ -145,18 +157,46 @@ fn sea_mesh() -> Mesh {
 }
 
 /// Карта для шейдера на весь мир: r — глубина/16 м, g — сила волн, b — близость берега.
+/// Сама карта — в середине подробно, море за её краем — по краям карты грубее (шаг ~12 м,
+/// считается через четыре точки и в промежутках по билинейной: дальняя земля дорогая).
 fn water_map() -> Image {
     let n = MAP_SIZE as usize;
+    let texel = |x: f32, z: f32| -> [f32; 3] {
+        let depth = (WATER_Y - crate::level::ground_y(x, z)).max(0.0);
+        [(depth / 16.0).clamp(0.0, 1.0), wave_scale(x, z).clamp(0.0, 1.0), (1.0 - depth / 3.0).clamp(0.0, 1.0)]
+    };
+    let at = |i: usize| map_unwarp(-1.0 + (i as f32 + 0.5) / n as f32 * 2.0);
+    let inner = |i: usize| at(i).abs() <= MAP_HALF;
+    // Грубая сетка для моря за краем.
+    let step = 4usize;
+    let m = n / step + 1;
+    let mut coarse = vec![[0.0f32; 3]; m * m];
+    for cz in 0..m {
+        for cx in 0..m {
+            coarse[cz * m + cx] = texel(at((cx * step).min(n - 1)), at((cz * step).min(n - 1)));
+        }
+    }
     let mut data = vec![0u8; n * n * 4];
     for iz in 0..n {
         for ix in 0..n {
-            let x = -MAP_HALF + (ix as f32 + 0.5) / n as f32 * 2.0 * MAP_HALF;
-            let z = -MAP_HALF + (iz as f32 + 0.5) / n as f32 * 2.0 * MAP_HALF;
-            let depth = (WATER_Y - crate::level::ground_y(x, z)).max(0.0);
+            let v = if inner(ix) && inner(iz) {
+                texel(at(ix), at(iz))
+            } else {
+                let (fx, fz) = (ix as f32 / step as f32, iz as f32 / step as f32);
+                let (cx, cz) = ((fx as usize).min(m - 2), (fz as usize).min(m - 2));
+                let (tx, tz) = (fx - cx as f32, fz - cz as f32);
+                let mut o = [0.0; 3];
+                for (k, ok) in o.iter_mut().enumerate() {
+                    let a = coarse[cz * m + cx][k] * (1.0 - tx) + coarse[cz * m + cx + 1][k] * tx;
+                    let b = coarse[(cz + 1) * m + cx][k] * (1.0 - tx) + coarse[(cz + 1) * m + cx + 1][k] * tx;
+                    *ok = a * (1.0 - tz) + b * tz;
+                }
+                o
+            };
             let i = (iz * n + ix) * 4;
-            data[i] = ((depth / 16.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-            data[i + 1] = (wave_scale(x, z).clamp(0.0, 1.0) * 255.0).round() as u8;
-            data[i + 2] = ((1.0 - depth / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i] = (v[0] * 255.0).round() as u8;
+            data[i + 1] = (v[1] * 255.0).round() as u8;
+            data[i + 2] = (v[2] * 255.0).round() as u8;
             data[i + 3] = 255;
         }
     }

@@ -20,7 +20,11 @@ mod brewing_client;
 mod civil_client;
 mod civil_server;
 mod civilians;
+mod komes;
 mod cloud_map;
+mod gpu;
+mod far_terrain;
+mod highland_flora;
 mod mountain_map;
 mod cloud_noise;
 mod client;
@@ -31,6 +35,7 @@ mod console_net;
 mod console_server;
 mod consumables;
 mod doors;
+mod gates;
 mod economy;
 mod estates;
 mod factions;
@@ -58,6 +63,7 @@ mod mining;
 mod mining_client;
 mod mining_net;
 mod mining_server;
+mod vineyard_client;
 mod loot_client;
 mod loot_net;
 mod loot_server;
@@ -121,6 +127,7 @@ mod ui_cursor;
 mod ui_theme;
 mod vegetation;
 mod sea_life;
+mod seabed;
 mod swim;
 mod water;
 mod wildlife;
@@ -133,6 +140,8 @@ mod daily_life;
 mod daylight;
 mod life_client;
 mod night_lights;
+mod torch;
+mod torch_server;
 
 use protocol::DEFAULT_PORT;
 use std::net::SocketAddr;
@@ -228,7 +237,8 @@ fn main() {
         // SAFETY: других потоков ещё нет — переменную окружения никто не читает одновременно.
         unsafe { std::env::set_var("RUST_MIN_STACK", (16 * 1024 * 1024).to_string()) };
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Флаги видеокарты (`--safe`, `--gpu=gl`) разбирает gpu.rs, остальное — команды игры.
+    let args: Vec<String> = gpu::take_flags(std::env::args().skip(1).collect());
     launcher::install_crash_report();
     if !args.is_empty() {
         launcher::attach_parent_console();
@@ -236,6 +246,18 @@ fn main() {
     match args.first().map(String::as_str) {
         // Карта мира сверху в файл PPM (для подбора точек съёмки): `medieval_rpg map файл.ppm`.
         Some("map") => dump_map(args.get(1).map(String::as_str).unwrap_or("map.ppm")),
+        // Проверка геометрии уровня: висящие детали, щели, земля сквозь настил, мерцание.
+        Some("audit") => level::audit::run(args.get(1).map(String::as_str).unwrap_or("audit")),
+        // Кровати уровня рядом с точкой (для подбора точек съёмки): `medieval_rpg beds x z радиус`.
+        Some("beds") => {
+            let f = |i: usize, d: f32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+            let (x, z, r) = (f(1, 0.0), f(2, 0.0), f(3, 30.0));
+            for bed in &level::shared_full().beds {
+                if bevy::math::Vec2::new(bed.pos.x - x, bed.pos.z - z).length() < r {
+                    println!("кровать {:.2} {:.2} {:.2} вдоль {:?}", bed.pos.x, bed.pos.y, bed.pos.z, bed.along);
+                }
+            }
+        }
         Some("server") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
             let socket = server::bind_socket(port).expect("порт занят");

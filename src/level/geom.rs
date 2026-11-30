@@ -18,6 +18,9 @@ pub struct MeshBuilder {
     /// Вариант текстуры по отрезкам вершин: (с какой вершины, вариант). Вершины до первой
     /// метки — вариант 0. См. [`MeshBuilder::mark`].
     marks: Vec<(u32, u8)>,
+    /// Контактная тень по вершинам (0 — открыто, 1 — в тени под предметом), см.
+    /// [`MeshBuilder::occlude_from`]. Может быть короче `pos`: недостающие — 0.
+    occ: Vec<f32>,
 }
 
 impl MeshBuilder {
@@ -32,6 +35,21 @@ impl MeshBuilder {
             None if variant == 0 => {}
             _ => self.marks.push((at, variant)),
         }
+    }
+
+    /// Контактная тень вершин с номера `from` до конца: `f(p)` — 0 (открыто) … 1 (под самым
+    /// предметом). Едет во втором наборе UV (y), шейдер темнит по ней рассеянный свет: так у
+    /// ножек трона, скамей и у стен на полу лежат мягкие тени даже без SSAO.
+    pub fn occlude_from(&mut self, from: u32, f: impl Fn(Vec3) -> f32) {
+        self.occ.resize(self.pos.len(), 0.0);
+        for i in from as usize..self.pos.len() {
+            self.occ[i] = f(Vec3::from(self.pos[i])).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Контактная тень вершины `i`.
+    fn occ_at(&self, i: usize) -> f32 {
+        self.occ.get(i).copied().unwrap_or(0.0)
     }
 
     /// Вариант текстуры вершины `i`.
@@ -65,6 +83,22 @@ impl MeshBuilder {
     /// Все треугольники (для расчётов на процессоре: над чем крыша и т. п.).
     pub fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
         self.idx.chunks_exact(3).map(|t| [0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize])))
+    }
+
+    /// Треугольники с нормалями вершин, UV и вариантом текстуры (для поиска мерцающих граней).
+    #[cfg(test)]
+    pub fn triangles_full(&self) -> impl Iterator<Item = ([Vec3; 3], [Vec3; 3], [Vec2; 3], u8)> + '_ {
+        self.idx.chunks_exact(3).map(|t| {
+            let p = [0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize]));
+            let n = [0, 1, 2].map(|k| Vec3::from_array(self.nrm[t[k] as usize]));
+            let uv = [0, 1, 2].map(|k| Vec2::from_array(self.uv[t[k] as usize]));
+            (p, n, uv, self.variant_at(t[0]))
+        })
+    }
+
+    /// Треугольники с вариантом текстуры (для проверки уровня: совпадающие грани разных вариантов мерцают).
+    pub fn triangles_with_variant(&self) -> impl Iterator<Item = ([Vec3; 3], u8)> + '_ {
+        self.idx.chunks_exact(3).map(|t| ([0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize])), self.variant_at(t[0])))
     }
 
     /// Четырёхугольник. Порядок вершин переворачивается так, чтобы лицевая сторона смотрела по `facing`.
@@ -183,12 +217,46 @@ impl MeshBuilder {
         }
     }
 
+    /// Брус/жердь как [`MeshBuilder::beam`], но развёртка как у бревна: u — вдоль (м), v — по
+    /// обходу сечения (м), торцы — u = 1000 + доля (годичные кольца в шейдере кругляка). Для
+    /// `Mat::Timber`: волокна идут вдоль бруса, куда бы он ни был повёрнут.
+    pub fn beam_along(&mut self, a: Vec3, b: Vec3, half_w: f32, half_h: f32, up_hint: Vec3) {
+        let len = a.distance(b);
+        let dir = (b - a).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return;
+        }
+        let mut side = dir.cross(up_hint);
+        if side.length_squared() < 1e-6 {
+            side = dir.cross(Vec3::X);
+        }
+        let side = side.normalize() * half_w;
+        let up = side.normalize().cross(dir).normalize() * half_h;
+        let corners = |p: Vec3| [p - side - up, p + side - up, p + side + up, p - side + up];
+        let (ca, cb) = (corners(a), corners(b));
+        let mut v = 0.0;
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let e = ca[i].distance(ca[j]);
+            let mid = (ca[i] + ca[j]) / 2.0 - a;
+            self.quad_uv([ca[i], ca[j], cb[j], cb[i]], [Vec2::new(0.0, v), Vec2::new(0.0, v + e), Vec2::new(len, v + e), Vec2::new(len, v)], mid);
+            v += e;
+        }
+        let r = half_w.max(half_h);
+        let ends = [Vec2::new(1001.0, r), Vec2::new(1001.0, r), Vec2::new(1001.0, r), Vec2::new(1001.0, r)];
+        self.quad_uv(ca, ends, -dir);
+        self.quad_uv(cb, ends, dir);
+    }
+
     /// Нервюра или обрамление вдоль ломаной.
     pub fn beam_path(&mut self, pts: &[Vec3], half_w: f32, half_h: f32, up_hint: Vec3) {
-        for w in pts.windows(2) {
-            // Чуть удлиняем сегменты, чтобы не было щелей на изгибах.
+        for (i, w) in pts.windows(2).enumerate() {
+            // Чуть удлиняем сегменты, чтобы не было щелей на изгибах. На прямом участке концы
+            // соседних сегментов заходят друг в друга в одной плоскости — каждый второй на
+            // полмиллиметра тоньше, чтобы грани нахлёста не мерцали.
             let d = (w[1] - w[0]).normalize_or_zero() * half_h.min(half_w) * 0.5;
-            self.beam(w[0] - d, w[1] + d, half_w, half_h, up_hint);
+            let thin = if i % 2 == 1 { 0.0005f32.min(half_w.min(half_h) * 0.1) } else { 0.0 };
+            self.beam(w[0] - d, w[1] + d, half_w - thin, half_h - thin, up_hint);
         }
     }
 
@@ -375,6 +443,17 @@ impl MeshBuilder {
         self
     }
 
+    /// Повёрнутая вокруг точки `pivot` копия (нормали тоже поворачиваются).
+    pub fn rotated(mut self, pivot: Vec3, rot: Quat) -> MeshBuilder {
+        for p in &mut self.pos {
+            *p = (pivot + rot * (Vec3::from(*p) - pivot)).into();
+        }
+        for n in &mut self.nrm {
+            *n = (rot * Vec3::from(*n)).into();
+        }
+        self
+    }
+
     /// Вершины `other` без своих меток получают текущий вариант этого меша; после добавления
     /// текущий вариант остаётся прежним.
     pub fn append(&mut self, other: MeshBuilder) {
@@ -386,6 +465,10 @@ impl MeshBuilder {
             } else {
                 self.marks.push((base + at, *v));
             }
+        }
+        if !other.occ.is_empty() {
+            self.occ.resize(base as usize, 0.0);
+            self.occ.extend(other.occ);
         }
         self.pos.extend(other.pos);
         self.nrm.extend(other.nrm);
@@ -400,15 +483,20 @@ impl MeshBuilder {
         let mut out = MeshBuilder::default();
         for t in self.idx.chunks_exact(3) {
             out.mark(self.variant_at(t[0]));
-            let v: [(Vec3, Vec3, Vec2, f32); 3] = [0, 1, 2].map(|k| {
+            let v: [(Vec3, Vec3, Vec2, f32, f32); 3] = [0, 1, 2].map(|k| {
                 let i = t[k] as usize;
                 let p = Vec3::from(self.pos[i]);
-                (p, Vec3::from(self.nrm[i]), Vec2::from(self.uv[i]), keep(p))
+                (p, Vec3::from(self.nrm[i]), Vec2::from(self.uv[i]), keep(p), self.occ_at(i))
             });
+            let shaded = !self.occ.is_empty();
             if v.iter().all(|x| x.3 >= 0.0) {
                 let base = out.pos.len() as u32;
                 for x in v {
                     out.vert(x.0, x.1, x.2);
+                    if shaded {
+                        out.occ.resize(out.pos.len() - 1, 0.0);
+                        out.occ.push(x.4);
+                    }
                 }
                 out.idx.extend_from_slice(&[base, base + 1, base + 2]);
                 continue;
@@ -417,24 +505,28 @@ impl MeshBuilder {
                 continue;
             }
             // Сазерленд — Ходжмен для одного треугольника.
-            let mut poly: Vec<(Vec3, Vec3, Vec2)> = Vec::with_capacity(4);
+            let mut poly: Vec<(Vec3, Vec3, Vec2, f32)> = Vec::with_capacity(4);
             for k in 0..3 {
                 let a = v[k];
                 let b = v[(k + 1) % 3];
                 if a.3 >= 0.0 {
-                    poly.push((a.0, a.1, a.2));
+                    poly.push((a.0, a.1, a.2, a.4));
                 }
                 if (a.3 >= 0.0) != (b.3 >= 0.0) {
                     let s = a.3 / (a.3 - b.3);
-                    poly.push((a.0.lerp(b.0, s), a.1.lerp(b.1, s).normalize_or_zero(), a.2.lerp(b.2, s)));
+                    poly.push((a.0.lerp(b.0, s), a.1.lerp(b.1, s).normalize_or_zero(), a.2.lerp(b.2, s), a.4 + (b.4 - a.4) * s));
                 }
             }
             if poly.len() < 3 {
                 continue;
             }
             let base = out.pos.len() as u32;
-            for (p, n, uv) in &poly {
+            for (p, n, uv, o) in &poly {
                 out.vert(*p, *n, *uv);
+                if shaded {
+                    out.occ.resize(out.pos.len() - 1, 0.0);
+                    out.occ.push(*o);
+                }
             }
             for k in 1..poly.len() as u32 - 1 {
                 out.idx.extend_from_slice(&[base, base + k, base + k + 1]);
@@ -599,11 +691,16 @@ impl MeshBuilder {
     pub fn build(self) -> Mesh {
         // Вариант текстуры — во втором наборе UV (только если в меше есть не нулевой:
         // у остальных мешей лишнего набора нет).
-        let variants: Option<Vec<[f32; 2]>> = self.marks.iter().any(|m| m.1 != 0).then(|| {
+        // Контактная тень — там же, в y.
+        let shaded = self.occ.iter().any(|o| *o > 0.0);
+        let variants: Option<Vec<[f32; 2]>> = (shaded || self.marks.iter().any(|m| m.1 != 0)).then(|| {
             let mut out = vec![[0.0, 0.0]; self.pos.len()];
             for (k, (at, v)) in self.marks.iter().enumerate() {
                 let end = self.marks.get(k + 1).map_or(self.pos.len(), |m| m.0 as usize);
                 out[*at as usize..end].fill([*v as f32, 0.0]);
+            }
+            for (o, s) in out.iter_mut().zip(&self.occ) {
+                o[1] = *s;
             }
             out
         });
@@ -820,6 +917,17 @@ mod tests {
         let mut none = MeshBuilder::default();
         quad(&mut none);
         assert!(none.build().attribute(Mesh::ATTRIBUTE_UV_1).is_none());
+        // Контактная тень едет во втором наборе UV (y) и переживает append и clipped.
+        let mut shade = MeshBuilder::default();
+        shade.quad([Vec3::ZERO, Vec3::X, Vec3::new(1.0, 0.0, 1.0), Vec3::Z], Vec3::Y);
+        shade.occlude_from(0, |p| p.x);
+        let mut all = MeshBuilder::default();
+        all.quad([Vec3::ZERO, Vec3::X, Vec3::new(1.0, 0.0, 1.0), Vec3::Z], Vec3::Y);
+        all.append(shade.clipped(|p| 0.5 - p.x));
+        let mesh = all.build();
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1) else { panic!("нет тени") };
+        assert!(uv[..4].iter().all(|v| v[1] == 0.0));
+        assert!(uv[4..].iter().all(|v| v[1] <= 0.5 + 1e-5) && uv[4..].iter().any(|v| (v[1] - 0.5).abs() < 1e-5));
     }
 
     #[test]
