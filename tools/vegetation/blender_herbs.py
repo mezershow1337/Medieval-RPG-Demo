@@ -278,7 +278,7 @@ def build_cells():
     def wormwood(fl):
         # Полынь горькая: дважды-перисторассечённый лист, доли узкие, тупые, серебристые.
         rnd = random.Random(2)
-        fl.line(axis_points(0.9, 14), 0.03, 0.012, 0.0, (124, 134, 122), (140, 148, 136))
+        fl.line(axis_points(0.9, 14), 0.03, 0.012, 0.0, (104, 120, 96), (120, 132, 108))
         for k in range(5):
             t = 0.22 + k * 0.16
             for sgn in (-1, 1):
@@ -286,7 +286,7 @@ def build_cells():
                 y0 = -0.47 + t * 0.9
                 l1 = 0.42 * (1.0 - 0.55 * t)
                 pts = [(math.sin(ang) * l1 * s, y0 + math.cos(ang) * l1 * s) for s in (q / 6 for q in range(7))]
-                fl.line(pts, 0.035, 0.026, 0.001, (132, 142, 128), (146, 154, 140))
+                fl.line(pts, 0.035, 0.026, 0.001, (110, 126, 100), (124, 138, 112))
                 # Вторичные доли.
                 for q in range(1, 4):
                     s = q / 4
@@ -295,9 +295,9 @@ def build_cells():
                         a2 = ang + sg2 * 0.8
                         l2 = l1 * 0.32
                         p2 = [(bx + math.sin(a2) * l2 * u, by + math.cos(a2) * l2 * u) for u in (0, 0.5, 1.0)]
-                        fl.line(p2, 0.028, 0.022, 0.0015, (130, 140, 126), (148, 156, 144))
+                        fl.line(p2, 0.028, 0.022, 0.0015, (108, 124, 98), (126, 140, 114))
                 tip = pts[-1]
-                fl.disc(tip, 0.016, 0.002, (146, 154, 142), 8)
+                fl.disc(tip, 0.016, 0.002, (124, 138, 112), 8)
 
     def yarrow(fl):
         # Тысячелистник: узкий лист, рассечённый на множество крошечных долек («перо»).
@@ -616,7 +616,7 @@ def build_cells():
 
     def sp_wormwood(fl):
         # Метёлка полыни: густые веточки с поникшими шаровидными серо-жёлтыми корзинками.
-        fl.line(axis_points(0.94, 10), 0.028, 0.014, 0.0, (150, 156, 140))
+        fl.line(axis_points(0.94, 10), 0.028, 0.014, 0.0, (126, 136, 112))
         rnd = random.Random(22)
         for k in range(12):
             t = 0.12 + k * 0.07
@@ -625,9 +625,9 @@ def build_cells():
                 L = 0.3 * (1.0 - 0.5 * t)
                 a = sgn * 0.7
                 pts = [(math.sin(a) * L * s, y0 + math.cos(a) * L * s) for s in (q / 5 for q in range(6))]
-                fl.line(pts, 0.012, 0.007, 0.001, (156, 162, 148))
+                fl.line(pts, 0.012, 0.007, 0.001, (130, 140, 116))
                 for (px, py) in pts[1:]:
-                    fl.disc((px, py - 0.015), 0.017, 0.002, (164, 160, 118) if rnd.random() < 0.7 else (150, 156, 132), 7)
+                    fl.disc((px, py - 0.015), 0.017, 0.002, (150, 146, 98) if rnd.random() < 0.7 else (128, 138, 108), 7)
 
     for name, f in [("sage", sage), ("wormwood", wormwood), ("yarrow", yarrow), ("plantain", plantain), ("mallow", mallow),
                     ("mint", mint), ("comfrey", comfrey), ("henbane", henbane), ("woad", woad), ("inula", inula),
@@ -1116,11 +1116,14 @@ def m_plantago(rnd):
     H = 0.3
     p = Plant(H)
     leaf = rect_of("plantain")
-    rosette(p, leaf, rnd, rnd.random(), 9, 0.2, 0.13, up=0.18, droop=0.35)
-    for i in range(rnd.randint(3, 6)):
+    # Листья приподняты дугой (30–45°) и поникают кончиком: плоская «тарелка» из листьев
+    # издали читалась как кувшинка на земле.
+    rosette(p, leaf, rnd, rnd.random(), 7, 0.19, 0.12, up=0.75, droop=0.55, r0=0.015)
+    rosette(p, leaf, rnd, rnd.random(), 5, 0.14, 0.1, up=1.05, droop=0.45, r0=0.01)
+    for i in range(rnd.randint(4, 7)):
         a = rnd.uniform(0, math.tau)
-        lean = (math.cos(a) * 0.2, math.sin(a) * 0.2, 1.0)
-        p.cross((0, 0, 0.01), rnd.uniform(0.22, 0.3), 0.035, rect_of("plantain_spike"), rnd.random(), rnd.uniform(0, 3), lean=lean)
+        lean = (math.cos(a) * 0.18, math.sin(a) * 0.18, 1.0)
+        p.cross((0, 0, 0.01), rnd.uniform(0.24, 0.32), 0.055, rect_of("plantain_spike"), rnd.random(), rnd.uniform(0, 3), n=3, lean=lean)
     return p, H
 
 
@@ -1130,21 +1133,21 @@ def m_rosa(rnd):
     H = 1.5
     p = Plant(H)
     leaf, stem = rect_of("rose_leaf"), stem_rect("rose_leaf")
-    for i in range(rnd.randint(9, 13)):
-        h = rnd.uniform(0.9, 1.45)
-        pts, d = stem_path((rnd.uniform(-0.1, 0.1), rnd.uniform(-0.1, 0.1), 0), h, rnd.uniform(0.15, 0.3), 0.55, rnd, n=8)
+    for i in range(rnd.randint(15, 19)):
+        h = rnd.uniform(0.8, 1.45)
+        pts, d = stem_path((rnd.uniform(-0.16, 0.16), rnd.uniform(-0.16, 0.16), 0), h, rnd.uniform(0.15, 0.35), 0.55, rnd, n=8)
         ph = rnd.random()
         p.tube(pts, 0.012, 0.004, stem, ph)
-        for k in range(30):
-            t = 0.15 + 0.85 * k / 29
+        for k in range(40):
+            t = 0.12 + 0.88 * k / 39
             c, dd = along(pts, t)
             a = rnd.uniform(0, math.tau)
-            p.leaf(c, horiz(a, 0.2), 0.12, 0.09, leaf, ph, droop=0.35, fold=0.1)
-            if rnd.random() < 0.22:
-                p.flower_up(c + horiz(a, 0.5) * 0.06, rnd.uniform(0.05, 0.06), rect_of("fl_rose"), ph, tilt=0.6, rnd=rnd)
-            elif rnd.random() < 0.15:
-                hip = c + horiz(a + 1.0, -0.3) * 0.05
-                p.card(hip, horiz(a + 2.6), Vector((0, 0, 1)), 0.022, 0.03, rect_of("bud"), ph, 0.9)
+            p.leaf(c, horiz(a, 0.2), 0.17, 0.13, leaf, ph, droop=0.35, fold=0.1)
+            if t > 0.35 and rnd.random() < 0.2:
+                p.flower_up(c + horiz(a, 0.5) * 0.07, rnd.uniform(0.065, 0.08), rect_of("fl_rose"), ph, tilt=0.6, rnd=rnd)
+            elif t > 0.3 and rnd.random() < 0.14:
+                hip = c + horiz(a + 1.0, -0.3) * 0.06
+                p.card(hip, horiz(a + 2.6), Vector((0, 0, 1)), 0.028, 0.038, rect_of("bud"), ph, 0.9)
     return p, H
 
 
