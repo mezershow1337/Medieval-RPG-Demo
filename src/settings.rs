@@ -504,6 +504,13 @@ pub struct SceneTarget {
     node: Option<Entity>,
 }
 
+impl SceneTarget {
+    /// Узел интерфейса с картинкой сцены (его нельзя прятать вместе с интерфейсом).
+    pub fn node(&self) -> Option<Entity> {
+        self.node
+    }
+}
+
 #[derive(Component)]
 struct UiCamera;
 

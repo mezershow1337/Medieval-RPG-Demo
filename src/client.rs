@@ -258,12 +258,14 @@ fn on_netcode_error(event: On<NetcodeErrorEvent>, mut state: ResMut<NetState>) {
 pub struct WaitingCamera;
 
 /// Снимки уровня (MRPG_CAM): прячем интерфейс.
-fn hide_ui_for_shots(mut roots: Query<(&mut Visibility, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>) {
+fn hide_ui_for_shots(mut roots: Query<(Entity, &mut Visibility, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>, scene: Option<Res<crate::settings::SceneTarget>>) {
+    // Картинка 3D-сцены при масштабе рендера < 100 % — тоже корневой узел; её оставляем.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
     // Снимок окна стражи (`MRPG_LAW_DEMO`): его окна оставляем.
     // И окна школы/табличка (`MRPG_SHOT_UI=school…`, `MRPG_WORK_DEMO`).
     let law = std::env::var_os("MRPG_LAW_DEMO").is_some() || std::env::var_os("MRPG_WORK_DEMO").is_some() || std::env::var("MRPG_SHOT_UI").is_ok_and(|s| s.starts_with("school") || s.starts_with("quick"));
-    for (mut v, keep) in &mut roots {
-        if !(law && keep) {
+    for (e, mut v, keep) in &mut roots {
+        if Some(e) != scene_node && !(law && keep) {
             *v = Visibility::Hidden;
         }
     }
@@ -285,14 +287,24 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
 fn shot_tour(
     mut commands: Commands,
     mut cams: Query<&mut Transform, With<WaitingCamera>>,
-    mut ui: Query<&mut Node, Without<ChildOf>>,
+    mut ui: Query<(Entity, &mut Node), Without<ChildOf>>,
     mut state: Local<(usize, u32)>,
     mut exit: MessageWriter<AppExit>,
+    real: Res<Time<Real>>,
+    scene: Option<Res<crate::settings::SceneTarget>>,
 ) {
+    // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
+    // собираются минуту-другую, кадры тем временем идут быстро и пустые (чёрные снимки).
+    let wait: f32 = std::env::var("MRPG_TOUR_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    if real.elapsed_secs() < wait {
+        return;
+    }
     // Снимки мира — без полосок здоровья и карты (`MRPG_TOUR_HUD=1` — оставить).
+    // Картинку сцены (масштаб рендера < 100 %) не трогаем — иначе снимки чёрные.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
     if std::env::var("MRPG_TOUR_HUD").is_err() {
-        for mut n in &mut ui {
-            if n.display != Display::None {
+        for (e, mut n) in &mut ui {
+            if Some(e) != scene_node && n.display != Display::None {
                 n.display = Display::None;
             }
         }
@@ -306,6 +318,17 @@ fn shot_tour(
                 Some((n, h)) => (n, h.trim().parse::<f64>().ok().map(|h| h * 3600.0)),
                 None => (name, None),
             };
+            // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
+            if let Some(rest) = cam.strip_prefix('@') {
+                let t: Vec<&str> = rest.split(',').map(str::trim).collect();
+                let p = crate::level::place_pos(t[0])?;
+                let d: Vec<f32> = t[1..].iter().filter_map(|v| v.parse().ok()).collect();
+                if d.len() != 6 {
+                    return None;
+                }
+                let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
+                return Some((name.trim(), at, tf));
+            }
             let t: Vec<&str> = cam.split(',').map(str::trim).collect();
             let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
             if f.len() != 6 {
@@ -456,8 +479,8 @@ fn spawn_remote_shield(p: &mut ChildSpawnerCommands, kind: ShieldKind) {
     p.spawn((RemoteShield, NeedsShield(kind), Transform::from_xyz(-0.42, 1.05, -0.1), Visibility::default()));
 }
 
-/// Где левая рука держит щит (ремни на обратной стороне).
-pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
+/// Где левая рука держит щит: поперечная рукоять за умбоном (shields.glb, обратная сторона).
+pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, 0.0, -0.012);
 
 fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot) {
     let pos: Vec3 = snap.pos.into();
@@ -946,7 +969,27 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
             let look = crate::appearance::Look { face: i as u8, beard: 4, hair: 1, ..crate::appearance::Look::PLAYER_DEFAULT };
             crate::residents::outfit(Role::Householder, 100).with_look(look)
         } else {
-            crate::residents::outfit(roles[i], 100 + i as u64 * 7 + seed * 131)
+            let o = crate::residents::outfit(roles[i], 100 + i as u64 * 7 + seed * 131);
+            // `MRPG_PEOPLE_LOOKS="причёска,борода,цвет,кожа,туника;..."` — облик по номерам (для крупных
+            // планов волос и бород): i-я запись — i-му человеку.
+            match std::env::var("MRPG_PEOPLE_LOOKS").ok().and_then(|s| s.split(';').nth(i).map(str::to_owned)) {
+                Some(e) => {
+                    let n: Vec<u8> = e.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    let g = |k: usize, d: u8| n.get(k).copied().unwrap_or(d);
+                    let look = crate::appearance::Look { hair: g(0, 0), beard: g(1, 4), hair_color: g(2, 2), skin: g(3, 2), ..crate::appearance::Look::PLAYER_DEFAULT };
+                    let mut o = o.with_look(look);
+                    o.head = rig::HeadGear::Bare;
+                    // Пятое число — крой туники: 0 ромейская, 1 готская, 2 кафтан.
+                    match n.get(4) {
+                        Some(0) => o.tunic = rig::Tunic::Byzantine,
+                        Some(1) => o.tunic = rig::Tunic::Gothic,
+                        Some(2) => o.tunic = rig::Tunic::Kaftan,
+                        _ => {}
+                    }
+                    o
+                }
+                None => o,
+            }
         };
         commands
             .spawn((Transform::from_translation(o + Vec3::X * (i as f32 * gap)).with_rotation(Quat::from_rotation_y(std::f32::consts::PI)), Visibility::default()))

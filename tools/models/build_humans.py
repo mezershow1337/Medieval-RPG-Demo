@@ -203,8 +203,11 @@ class Builder:
             uv = uv * 0.98 + 0.01
         return Part(src, uv, tris)
 
-    def shell(self, part, offset, smooth_iters=0, scale_xz=None):
-        """Оболочка: вершины сдвинуты по нормали на offset(rest) метров и сглажены."""
+    def shell(self, part, offset, smooth_iters=0, scale_xz=None, min_gap=None):
+        """Оболочка: вершины сдвинуты по нормали на offset(rest) метров и сглажены.
+        min_gap — доля offset, ближе которой к коже вершина не опускается после сглаживания
+        (сглаживание стягивает тонкую оболочку на выпуклом черепе под кожу — кожа
+        проступает пятнами сквозь стрижку и бороду)."""
         src = part.src
         uniq, inv = np.unique(src, return_inverse=True)
         p = self.v[uniq].copy()
@@ -240,6 +243,11 @@ class Builder:
                 acc = np.zeros_like(p)
                 np.add.at(acc, e[:, 0], p[e[:, 1]])
                 p = 0.5 * p + 0.5 * acc / np.maximum(deg, 1)[:, None]
+        if min_gap is not None:
+            v0 = self.v[uniq]
+            d = np.einsum("ij,ij->i", p - v0, n)
+            need = off * min_gap
+            p += n * np.maximum(need - d, 0)[:, None]
         if scale_xz is not None:
             s = scale_xz(r)
             p[:, 0] *= s
@@ -297,6 +305,8 @@ class Builder:
             np.add.at(acc, part.src, n)
             n2 = acc[part.src]
             n = n2 / np.maximum(np.linalg.norm(n2, axis=1, keepdims=True), 1e-9)
+            if getattr(part, "normals", None) is not None:
+                n = part.normals  # кусок общей оболочки: нормали целой оболочки, без шва
             order = np.argsort(-W, axis=1)[:, :4]
             w4 = np.take_along_axis(W, order, axis=1)
             w4 /= np.maximum(w4.sum(1, keepdims=True), 1e-9)
@@ -387,10 +397,10 @@ def beard_mask(P, N, style):
     # Линия скул: от уха вниз к углу рта.
     cheek_top = 1.612 - 0.55 * np.maximum(0.047 - ax, 0)
     # Края широкие и мягкие: в шейдере по ним редеют отдельные волоски, а не режется контур.
-    m = smooth(cheek_top + 0.012, cheek_top - 0.022, y) * front
+    m = smooth(cheek_top + 0.016, cheek_top - 0.032, y) * front
     # Снизу — по шее, под подбородком.
     lower = 1.50 if style == "full" else 1.515
-    m *= smooth(lower - 0.02, lower + 0.016, y)
+    m *= smooth(lower - 0.03, lower + 0.02, y)
     # Сзади до ушей.
     m *= smooth(0.079, 0.06, ax) + smooth(-0.07, -0.12, z)
     m = np.clip(m, 0, 1)
@@ -481,6 +491,17 @@ def wool(P, freq=700.0, seed=0, N=None, cloth="Fabric045", meters=0.25, texel=0.
     return weave, fuzz
 
 
+def neck_line(P):
+    """Вырез ворота туники: < 1 — внутри выреза. Эллипс вокруг шеи (спереди глубже,
+    сзади ближе к шее), чем выше точка — тем легче она попадает в вырез; край выреза —
+    гладкая кривая на плечах, а не ступеньки по крупным граням сетки MakeHuman."""
+    x, y, z = P[..., 0], P[..., 1], P[..., 2]
+    dz = z + 0.02
+    ez = 0.064 + 0.024 * smooth(0.01, -0.03, dz)
+    e = np.sqrt((x / 0.082) ** 2 + (dz / ez) ** 2) - 4.0 * (y - 1.45)
+    return np.where(y > 1.38, e, 9.0)
+
+
 def tunic_shader(style):
     """style: 'byz' (некрашеная шерсть с пурпурными клавами), 'goth' (простая с тканой каймой),
     'kaftan' (кочевой кафтан, войлок и мех по краям)."""
@@ -500,10 +521,13 @@ def tunic_shader(style):
         grime = smooth(0.75, 0.48, y) * 0.25 + 0.12 * dirt
         col *= (1 - 0.35 * grime)[..., None]
         band = np.zeros_like(x)
+        # Край ворота: ~0.08 м на единицу neck_line; d — расстояние от края в метрах.
+        d = (neck_line(P) - 1.0) * 0.08
         if style == "byz":
             purple = srgb(0.36, 0.12, 0.16)
             # Клавы: две вертикальные полосы с плеч до подола спереди и сзади.
-            clavi = smooth(0.012, 0.006, np.abs(ax - 0.075)) * smooth(1.47, 1.44, y) * smooth(0.3, 0.6, -0.0 + np.abs(N[..., 2]))
+            # Идут от обшивки ворота через плечо со спины на грудь (как у ранневизантийских туник).
+            clavi = smooth(0.012, 0.006, np.abs(ax - 0.075)) * smooth(0.002, 0.006, d)
             # Орбикулы: круглые нашивки на плечах и у подола.
             orb = np.zeros_like(x)
             for cy, cx in ((0.62, 0.11),):
@@ -511,13 +535,15 @@ def tunic_shader(style):
             # Полосы на рукавах у запястья.
             cuff = smooth(0.012, 0.006, np.abs(y - 0.93)) * smooth(0.17, 0.2, ax)
             cuff = np.maximum(cuff, smooth(0.008, 0.004, np.abs(y - 0.905)) * smooth(0.17, 0.2, ax))
-            band = np.clip(clavi + orb + cuff, 0, 1)
+            # Ворот: узкая пурпурная обшивка по краю выреза.
+            neck = smooth(0.009, 0.006, d)
+            band = np.clip(clavi + orb + cuff + neck, 0, 1)
             pattern = 0.85 + 0.15 * np.sin(y * 900) * np.sin(x * 900)
             col = col * (1 - band[..., None]) + (purple * pattern[..., None] * (0.9 + 0.2 * fuzz[..., None])) * band[..., None]
         elif style == "goth":
             # Тканая кайма (таблетками) по подолу, вороту и рукавам: красно-жёлтый ромб.
             hem = smooth(0.03, 0.02, np.abs(y - 0.53))
-            neck = smooth(0.02, 0.012, np.abs(y - 1.445)) * smooth(0.12, 0.09, ax)
+            neck = smooth(0.016, 0.011, d)
             cuff = smooth(0.02, 0.012, np.abs(y - 0.925)) * smooth(0.16, 0.19, ax)
             band = np.clip(hem + neck + cuff, 0, 1)
             ang = np.arctan2(x, z)
@@ -526,14 +552,18 @@ def tunic_shader(style):
             col = col * (1 - band[..., None]) + bcol * band[..., None]
         else:
             # Кафтан: запах налево, оторочка мехом/войлоком по краям.
-            edge = smooth(0.03, 0.015, np.abs(y - 0.5)) + smooth(0.025, 0.012, np.abs(y - 0.925)) * smooth(0.16, 0.19, ax)
-            flap = smooth(0.02, 0.008, np.abs(x + 0.02 + 0.06 * smooth(1.2, 1.45, y) - 0.0)) * smooth(0.0, -0.05, z) * smooth(0.5, 0.55, y)
+            edge = smooth(0.03, 0.015, np.abs(y - 0.5)) + smooth(0.025, 0.012, np.abs(y - 0.925)) * smooth(0.16, 0.19, ax) + smooth(0.016, 0.01, d)
+            # Край запаха: чёткая меховая полоса ~2 см от ворота до подола (раньше — размытая тень).
+            flap = smooth(0.013, 0.009, np.abs(x + 0.02 + 0.06 * smooth(1.2, 1.45, y))) * smooth(0.0, -0.05, z) * smooth(0.5, 0.55, y)
             band = np.clip(edge + flap, 0, 1)
             fur = srgb(0.3, 0.22, 0.15) * (0.7 + 0.5 * fbm(P, 400.0, 3, 11))[..., None]
             col = col * (1 - band[..., None]) + fur * band[..., None]
         rough = 0.85 + 0.1 * fuzz
-        height = 0.4 * weave + 0.6 * fuzz + 1.5 * band
-        return {"color": col, "rough": rough, "height": height * 0.6}
+        # Подшитый край ворота — валик, к самому краю ткань уходит вниз.
+        roll = smooth(0.0, 0.003, d) * smooth(0.012, 0.004, d)
+        height = 0.4 * weave + 0.6 * fuzz + 1.5 * band + 1.2 * roll
+        alpha = smooth(0.0, 0.0015, d)
+        return {"color": col, "alpha": alpha, "rough": rough, "height": height * 0.6}
 
     return f
 
@@ -696,6 +726,11 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
         # Средняя яркость текстуры ~1: цвет задаёт оттенок в игре (Outfit::hair_color),
         # иначе тёмные волосы уходят в сплошной чёрный.
         col = srgb(*color) * ((0.75 + 0.6 * strands) * (0.85 + 0.3 * depth))[..., None]
+        if style in ("beard", "beard_short", "moustache"):
+            # Борода: волоски вьются, у внешних прядей светлые концы — блики, видно объём,
+            # а не сплошное тёмное пятно. Внутри (у кожи) — тень.
+            curl = fbm(np.stack([x * 1.4, y * 0.5, z * 1.4], -1), 1600.0, 2, 77 + layer * 5)
+            col = srgb(*color) * ((0.55 + 0.9 * strands * (0.7 + 0.6 * curl)) * (0.7 + 0.65 * depth))[..., None]
         if style in BEARDS:
             m = beard_mask(P, N, {"beard": "full", "beard_short": "short", "moustache": "moustache", "stubble": "short"}[style])
             edge = m * (1.0 if style in ("beard", "moustache") else 0.8)
@@ -709,7 +744,14 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
             edge = smooth(line - 0.004, line + 0.012, y)
             if style == "balding":
                 # Лысина ото лба до макушки, остаётся венчик над ушами и на затылке.
-                bald = smooth(1.685, 1.715, y) * smooth(0.06, 0.0, z) + smooth(0.035, 0.012, z) * smooth(1.69, 1.72, y)
+                bald = smooth(1.675, 1.725, y) * smooth(0.06, 0.0, z) + smooth(0.035, 0.012, z) * smooth(1.69, 1.73, y)
+                # Залысины: у лысеющего волосы на висках перед ушами уходят назад, венчик
+                # начинается от уха — иначе на висках остаются тёмные островки.
+                # Передний край венчика идёт наискось: выше — дальше назад.
+                zb = -0.042 + 0.45 * (y - 1.66)
+                # Виски перед ухом тоже голые: иначе от бакенбарда остаётся тёмный островок,
+                # отрезанный от венчика выемкой над ухом.
+                bald += smooth(zb + 0.012, zb - 0.012, z) * smooth(1.575, 1.6, y)
                 edge *= 1 - np.clip(bald, 0, 1)
             # Над ушами — выемка.
             ear = np.exp(-(((ax - 0.075) / 0.012) ** 2 + ((y - 1.635) / 0.025) ** 2 + ((z + 0.035) / 0.03) ** 2))
@@ -735,13 +777,20 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
             # Каждый «волосок» со своим порогом: к краю бороды они редеют по одному,
             # сквозь них видна кожа — нет тёмной маски с ровным контуром.
             # Внутри (edge = 1) нижний слой сплошной, редеют только края и внешние пряди.
-            dens = edge * 1.4 * (1.0 - 0.3 * depth)
+            # К краю бороды внешние пряди редеют раньше внутренних: край тонкий, сквозь
+            # него видна кожа, а не обрез оболочки.
+            dens = edge ** (1.0 + 1.5 * depth) * 1.4 * (1.0 - 0.3 * depth)
             if layers > 1:
                 dens *= np.clip(0.55 + 1.6 * (strands - 0.5) * depth + (1 - depth) * 0.45, 0, 1.2)
             follicle = value_noise(P, 450.0, 91 + layer * 7)
             alpha = smooth(follicle - 0.1, follicle + 0.1, dens)
         else:
-            alpha = smooth(0.35, 0.75, cover)
+            # Край причёски (лоб, виски, венчик лысеющего, затылок) редеет по волоску:
+            # у каждого свой порог, поэтому линия роста не режется ровным контуром.
+            follicle = 0.8 * value_noise(P, 1100.0, 97 + layer * 7)
+            ragged = smooth(follicle - 0.08, follicle + 0.08, (cover - 0.3) * 1.6)
+            w = smooth(0.97, 0.6, edge)
+            alpha = smooth(0.35, 0.75, cover) * (1 - w) + ragged * w
         return {"color": col, "alpha": alpha, "rough": 0.42 + 0.2 * strands, "height": strands}
 
     return f
@@ -749,6 +798,33 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
 
 # =============================================================================================
 # Сборка
+
+
+def split_part(bld, part, pick):
+    """Делит Part по треугольникам: pick(rest-центр треугольника) — во вторую часть.
+    Вершины общие по положению (одна оболочка), у второй части развёртка на всю текстуру."""
+    pos_all, _, rest = bld.part_arrays(part)
+    tris = np.asarray(part.tris)
+    n = glbwrite.vertex_normals(pos_all, tris)
+    acc = np.zeros((len(bld.v), 3))
+    np.add.at(acc, part.src, n)
+    n = acc[part.src]
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
+    sel = np.array([bool(pick(rest[tr].mean(0))) for tr in tris])
+
+    def sub(ts, box):
+        used, inv = np.unique(ts, return_inverse=True)
+        uv = part.uv[used]
+        if box:
+            lo, hi = uv.min(0), uv.max(0)
+            uv = (uv - lo) / np.maximum(hi - lo, 1e-9) * 0.98 + 0.01
+        pos = None if part.pos is None else np.asarray(part.pos)[used]
+        W = None if part.W is None else np.asarray(part.W)[used]
+        q = Part(part.src[used], uv, inv.reshape(-1, 3), pos, W)
+        q.normals = n[used]
+        return q
+
+    return sub(tris[~sel], False), sub(tris[sel], True)
 
 
 def make_skirt(bld, hem, off, narrow=0.78):
@@ -779,7 +855,10 @@ def make_skirt(bld, hem, off, narrow=0.78):
     part.pos = pos
     W = np.zeros((len(pos), len(BONES)))
     # У подола юбка идёт почти целиком за бедром — иначе при приседе бедро прорывает её спереди.
-    a = 0.95 * smooth(0.98, hem + 0.05, y)
+    # Выше подола тоже держимся за бедро плотнее (до 0.78 м — почти целиком): иначе на шаге
+    # бедро уходит вперёд на 4–7 см, а юбка — вдвое меньше, и штаны пятнами вылезают сквозь неё
+    # (проверено скиннингом позы шага 35°: при 0.55 м — 30+ проколов до 3 см, при 0.78 м — ни одного).
+    a = 0.95 * smooth(0.98, max(hem + 0.05, 0.78), y)
     side = 1 / (1 + np.exp(-pos[:, 0] / 0.03))
     W[:, B["pelvis"]] = 1 - a
     W[:, B["thigh_r"]] = a * side
@@ -887,9 +966,14 @@ def build():
     bld.emit_rigid("eyes", [(eye_mesh, eye_mat)], bone="head", follow=True)
 
     # --- Волосы и борода (оболочки над кожей головы).
+    def is_ear(c):
+        # Ушная раковина торчит вбок от черепа: оболочка волос не должна её облегать
+        # (иначе на ухе тёмные «волоски»).
+        return abs(c[0]) > 0.0745 and 1.58 < c[1] < 1.662 and -0.08 < c[2] < -0.02
+
     def head_shell(keep, off, iters, uv_box=None):
-        part = bld.extract("body", keep, uv_box=uv_box)
-        return bld.shell(part, off, iters)
+        part = bld.extract("body", lambda c: keep(c) and not is_ear(c), uv_box=uv_box)
+        return bld.shell(part, off, iters, min_gap=0.85)
 
     thick_of = {
         "short": lambda r: 0.004 + 0.006 * smooth(1.6, 1.76, r[:, 1]),
@@ -906,7 +990,9 @@ def build():
         layers = HAIR_LAYERS if style in ("short", "long") else HAIR_LAYERS[:2]
         prims = []
         for layer, k in enumerate(layers):
-            part = head_shell(keep, lambda r, k=k: thick(r) * k, 2)
+            # Своя развёртка на всю текстуру: в общей развёртке тела голова занимает малую
+            # долю — пряди выходят крупными пятнами.
+            part = head_shell(keep, lambda r, k=k: thick(r) * k, 2, uv_box=True)
             tex = TEX if layer == 0 else TEX // 2
             mat = bld.material(f"hair_{style}" if layer == 0 else f"hair_{style}.l{layer}", bld.bake(part, tex, hair_shader(style, color, layer, len(layers))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
             prims.append((part, mat))
@@ -916,8 +1002,8 @@ def build():
         keep = lambda c: 1.49 < c[1] < 1.63 and c[2] < -0.02 and abs(c[0]) < 0.085
         prims = []
         for layer, k in enumerate(HAIR_LAYERS):
-            part = head_shell(keep, lambda r, k=k: (thick * (0.4 + 0.6 * smooth(1.6, 1.53, r[:, 1]))) * k + 0.0015, 2)
-            mat = bld.material(f"beard_{style}" if layer == 0 else f"beard_{style}.l{layer}", bld.bake(part, TEX // 2, hair_shader("beard" if style == "full" else "beard_short", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
+            part = head_shell(keep, lambda r, k=k: (thick * (0.4 + 0.6 * smooth(1.6, 1.53, r[:, 1]))) * k + 0.0015, 2, uv_box=True)
+            mat = bld.material(f"beard_{style}" if layer == 0 else f"beard_{style}.l{layer}", bld.bake(part, TEX if layer == 0 else TEX // 2, hair_shader("beard" if style == "full" else "beard_short", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
             prims.append((part, mat))
         bld.emit(f"beard.{style}", prims)
 
@@ -954,25 +1040,51 @@ def build():
     # Туники (три кроя различаются тканью и отделкой).
     import chlamys  # noqa: E402
 
-    for style in ("byz", "goth", "kaftan", "court"):
-        top, sk = tunic_parts(bld, style)
-        # Придворная туника — новая, сразу в 1024 (правило владельца: новые текстуры 1024).
-        size = TEX if style == "court" else TEX_HI
-        sh = chlamys.court_tunic_shader(wool, srgb, size) if style == "court" else tunic_shader(style)
-        t_top, t_sk = bld.bake(top, size, sh), bld.bake(sk, size, sh)
-        if style == "court":
-            # Тени складок под хламидой и у пояса — запечены в Blender.
-            t_top = chlamys.apply_ao(t_top, chlamys.load_ao("tunic_court_ao.png", size), 0.6)
-            t_sk = chlamys.apply_ao(t_sk, chlamys.load_ao("tunic_court_skirt_ao.png", size), 0.85)
-        m_top = bld.material(f"tunic_{style}", t_top, normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
-        m_sk = bld.material(f"tunic_{style}.skirt", t_sk, normal_strength=1.5, double=True, metallic=1.0 if style == "court" else 0.0)
-        bld.emit(f"tunic.{style}", [(top, m_top), (sk, m_sk)])
+    for style in ("byz", "goth", "kaftan"):
+        sleeves_to = wrist_y + 0.01
+        # Грани у шеи берём с запасом: точный вырез режет прозрачность по neck_line.
+        top = tights(lambda c: c[1] > 0.84 and c[1] < 1.6 and neck_line(c) > 0.7 and (c[1] > sleeves_to or abs(c[0]) < 0.15), lambda r: 0.009 + 0.012 * smooth(1.1, 0.88, r[:, 1]), 3)
+        sk = skirt(0.5 if style != "goth" else 0.53, 0.012)
+        sh = tunic_shader(style)
+        # Полоса у ворота — отдельный кусок той же оболочки со своей развёрткой и
+        # прозрачностью (гладкий вырез); остальная туника — без альфы (JPEG, лёгкая).
+        top, neck_part = split_part(bld, top, lambda r: neck_line(r) < 1.4)
+        tex_top = bld.bake(top, TEX_HI, sh)
+        tex_top.pop("alpha")
+        m_top = bld.material(f"tunic_{style}", tex_top, normal_strength=1.5, double=True, metallic=0.0)
+        m_neck = bld.material(f"tunic_{style}.neck", bld.bake(neck_part, TEX, sh), normal_strength=1.5, alpha_cutoff=0.5, double=True, metallic=0.0)
+        tex_sk = bld.bake(sk, TEX_HI, sh)
+        tex_sk.pop("alpha")
+        m_sk = bld.material(f"tunic_{style}.skirt", tex_sk, normal_strength=1.5, double=True, metallic=0.0)
+        bld.emit(f"tunic.{style}", [(top, m_top), (neck_part, m_neck), (sk, m_sk)])
+
+    # Придворная туника комита (под хламидой ворота не видно) — новая, сразу в 1024
+    # (правило владельца: новые текстуры 1024).
+    top, sk = tunic_parts(bld, "court")
+    sh = chlamys.court_tunic_shader(wool, srgb, TEX)
+    t_top, t_sk = bld.bake(top, TEX, sh), bld.bake(sk, TEX, sh)
+    # Тени складок под хламидой и у пояса — запечены в Blender.
+    t_top = chlamys.apply_ao(t_top, chlamys.load_ao("tunic_court_ao.png", TEX), 0.6)
+    t_sk = chlamys.apply_ao(t_sk, chlamys.load_ao("tunic_court_skirt_ao.png", TEX), 0.85)
+    m_top = bld.material("tunic_court", t_top, normal_strength=1.5, double=True, metallic=1.0)
+    m_sk = bld.material("tunic_court.skirt", t_sk, normal_strength=1.5, double=True, metallic=1.0)
+    bld.emit("tunic.court", [(top, m_top), (sk, m_sk)])
 
     # Хламида комита поверх туники.
     chlamys.build(bld, TEX, wool, srgb, BODY_MORPHS)
 
-    trousers = tights(lambda c: 0.06 < c[1] < 1.0 and abs(c[0]) < 0.17, 0.004, 1)
-    bld.emit("trousers", [(trousers, bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), double=True, metallic=0.0))])
+    # Под юбкой туники (подол 0.50–0.60 м) штаны чуть утоплены внутрь ноги: снаружи их там не
+    # видно, а на шаге и в приседе бедро в них больше не прорывает юбку.
+    def trousers_off(r):
+        return 0.004 - 0.014 * smooth(0.6, 0.68, r[:, 1])
+
+    trousers = tights(lambda c: 0.06 < c[1] < 1.0 and abs(c[0]) < 0.17, trousers_off, 1)
+    m_trousers = bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), double=True, metallic=0.0)
+    bld.emit("trousers", [(trousers, m_trousers)])
+    # С обмотками (0.07–0.47 м) голень штанов не нужна: обмотки её закрывают, а на сгибе колена
+    # штаны проступали сквозь них серыми пятнами. Край — под обмотками, с запасом в 5 см.
+    trousers_short = tights(lambda c: 0.42 < c[1] < 1.0 and abs(c[0]) < 0.17, trousers_off, 1)
+    bld.emit("trousers.short", [(trousers_short, bld.material("trousers.short", bld.bake(trousers_short, TEX, trousers_shader), double=True, metallic=0.0))])
 
     wraps = tights(lambda c: 0.07 < c[1] < 0.47 and abs(c[0]) < 0.17, lambda r: 0.009 + 0.004 * smooth(0.12, 0.3, r[:, 1]), 2)
     bld.emit("wraps", [(wraps, bld.material("wraps", bld.bake(wraps, TEX, wraps_shader), normal_strength=2.0, double=True, metallic=0.0))])
