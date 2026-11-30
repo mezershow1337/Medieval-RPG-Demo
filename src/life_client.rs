@@ -189,6 +189,21 @@ struct Look {
     lying: bool,
 }
 
+/// Высота подножия у кресла комита (верх подушки над помостом), м.
+pub const FOOT_REST: f32 = 0.15;
+
+/// Комит в кресле без жеста: таз над подушкой, стопы на подножии, руки на подлокотнике и
+/// колене. Из этой позы в Blender считается, как лежит хламида сидя (морф «sit»).
+pub fn rule_seat(i: &mut PoseInput) {
+    i.sit = 0.42;
+    i.crouch = 0.64;
+    i.lean = 0.06;
+    i.foot_rest = FOOT_REST;
+    i.pitch = -0.08;
+    i.right_grip = grip(0.2, 0.74, 0.02);
+    i.left_grip = grip(-0.15, 0.7, 0.0);
+}
+
 fn grip(x: f32, y: f32, z: f32) -> Option<Vec3> {
     Some(Vec3::new(x, y, z))
 }
@@ -223,7 +238,12 @@ fn look_for(me: usize, role: Role, s: &NpcState, t: f32, phase: f32, night: bool
                 i.right_axis = Some(Vec3::new(-0.4, 0.3, 0.9).normalize());
             }
             props[0] = Some(prop);
-        } else if s.patrol && role == Role::Soldier {
+        } else if role == Role::Komes {
+            // Комит ступает степенно, левой придерживает край хламиды у пояса.
+            i.left_grip = grip(-0.12, 1.02, -0.17);
+            i.left_axis = Some(Vec3::X);
+            i.twist = 0.0;
+        } else if (s.patrol && role == Role::Soldier) || role == Role::Guardsman {
             i.right_grip = grip(0.26, 1.0, -0.12);
             i.right_axis = Some(Vec3::Y);
             props[0] = Some(Prop::Spear);
@@ -409,9 +429,29 @@ fn look_for(me: usize, role: Role, s: &NpcState, t: f32, phase: f32, night: bool
             i.left_axis = Some(axis);
             props[0] = Some(Prop::Broom);
         }
+        Act::Rule => {
+            // В кресле судьи: спина прямо, левая рука на колене, правой — жест речи (как на
+            // монетах и диптихах: ладонь вперёд), потом снова на подлокотник.
+            // Стоит он у переднего края кресла; таз — над подушкой сиденья (её верх на 0,58 м
+            // выше помоста, середина — на 0,45 м позади), стопы вместе на подножии.
+            rule_seat(&mut i);
+            i.twist = 0.06 * (tt * 0.17).sin();
+            i.pitch = -0.08 + 0.06 * (tt * 0.21).sin();
+            let g = ((tt * 0.23).sin() * 1.7 - 0.5).clamp(0.0, 1.0);
+            i.right_grip = Some(Vec3::new(0.2, 0.74, 0.02).lerp(Vec3::new(0.3, 1.2, -0.28), g));
+        }
+        Act::Review => {
+            // Смотр: стоит перед строем, левой держит хламиду, правой указывает.
+            i.pitch = 0.04;
+            let g = ((tt * 0.31).sin() * 1.5 - 0.3).clamp(0.0, 1.0);
+            i.twist = 0.18 * (tt * 0.13).sin();
+            i.right_grip = if g > 0.05 { Some(Vec3::new(0.24, 1.0, -0.22).lerp(Vec3::new(0.34, 1.46, -0.44), g)) } else { None };
+            i.left_grip = grip(-0.12, 1.02, -0.17);
+            i.left_axis = Some(Vec3::X);
+        }
         Act::Guard => {
             i.pitch = 0.1 * (tt * 0.11).sin();
-            if role == Role::Soldier {
+            if matches!(role, Role::Soldier | Role::Guardsman) {
                 i.right_grip = grip(0.26, 1.02, -0.1);
                 i.right_axis = Some(Vec3::Y);
                 props[0] = Some(Prop::Spear);
@@ -1063,6 +1103,35 @@ mod tests {
         v.sees_person(feet, v.eye.distance(feet), BODY_REACH)
     }
 
+    /// Сидя в кресле хламида целиком ложится по морфу «sit», стоя и в приседе — не трогается;
+    /// стопы стоят на подножии, а не в нём.
+    #[test]
+    fn komes_seat_drives_sit_cloth() {
+        let mut i = PoseInput::default();
+        rule_seat(&mut i);
+        let s = crate::rig::solve_pose(&i);
+        assert!(crate::rig::sit_share(&s.pose) > 0.99);
+        let crouch = crate::rig::solve_pose(&PoseInput { crouch: 1.0, ..default() });
+        assert!(crate::rig::sit_share(&crouch.pose) < 0.01);
+        assert!(crate::rig::sit_share(&crate::rig::solve_pose(&PoseInput::default()).pose) < 0.01);
+    }
+
+    /// Поза комита в кресле для симуляции ткани в Blender (tools/models/blender):
+    /// `MRPG_POSE_OUT=komes_sit.json cargo test komes_seat_pose -- --ignored`.
+    #[test]
+    #[ignore]
+    fn komes_seat_pose() {
+        let mut i = PoseInput::default();
+        rule_seat(&mut i);
+        let s = crate::rig::solve_pose(&i);
+        let q: Vec<String> = s.pose.rot.iter().map(|r| format!("[{},{},{},{}]", r.x, r.y, r.z, r.w)).collect();
+        let p = s.pose.pelvis;
+        let json = format!("{{\"pelvis\":[{},{},{}],\"rot\":[{}],\"foot_rest\":{}}}", p.x, p.y, p.z, q.join(","), FOOT_REST);
+        let out = std::env::var("MRPG_POSE_OUT").unwrap_or_else(|_| "komes_sit.json".into());
+        std::fs::write(&out, json).unwrap();
+        println!("поза записана в {out}");
+    }
+
     #[test]
     fn view_cone_keeps_frame_and_drops_back() {
         let v = cone(None);
@@ -1110,6 +1179,8 @@ mod tests {
             Act::Hoe,
             Act::Bathe,
             Act::Cower,
+            Act::Rule,
+            Act::Review,
         ];
         for act in acts {
             for t in [0.0, 0.7, 3.1] {

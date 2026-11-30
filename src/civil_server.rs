@@ -75,7 +75,7 @@ pub struct CivilServerPlugin;
 
 impl Plugin for CivilServerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(on_connect).add_observer(on_merchant_caught).add_observer(on_container_taken).add_observer(on_owned_item_taken).add_systems(Update, civil_tick);
+        app.add_observer(on_connect).add_observer(on_merchant_caught).add_observer(on_container_taken).add_observer(on_owned_item_taken).add_systems(Update, (civil_tick, audience_tick).chain());
     }
 }
 
@@ -130,7 +130,7 @@ impl Person {
 
     /// Крепкий мужчина, который схватит что под рукой и выбежит на шум.
     fn fighter(&self) -> bool {
-        matches!(self.role, Some(Role::Householder | Role::Craftsman | Role::Farmer | Role::Sailor | Role::Servant | Role::Shopkeeper | Role::Soldier | Role::Officer | Role::Bather))
+        matches!(self.role, Some(Role::Householder | Role::Craftsman | Role::Farmer | Role::Sailor | Role::Servant | Role::Shopkeeper | Role::Soldier | Role::Officer | Role::Bather | Role::Guardsman))
     }
 }
 
@@ -245,6 +245,8 @@ pub struct CivilWorld {
     pub thefts: Vec<Theft>,
     /// Ответы игроков стражникам.
     pub answers: Vec<(u64, LawAnswer)>,
+    /// Просьбы к комиту на приёме.
+    pub audience: Vec<(u64, crate::komes::AudienceAsk)>,
     incidents: Vec<Incident>,
     noises: Vec<Noise>,
     arrests: HashMap<u64, Arrest>,
@@ -299,6 +301,7 @@ impl CivilWorld {
             queue: Vec::new(),
             thefts: Vec::new(),
             answers: Vec::new(),
+            audience: Vec::new(),
             incidents: Vec::new(),
             noises: Vec::new(),
             arrests: HashMap::new(),
@@ -381,7 +384,7 @@ impl CivilWorld {
         }
         // Ночной дозор ходит с факелами.
         for c in &self.people {
-            if c.alive() && c.rallied.is_none() && matches!(c.role, Some(Role::Soldier | Role::Officer)) && !c.asleep(f64::MAX) {
+            if c.alive() && c.rallied.is_none() && matches!(c.role, Some(Role::Soldier | Role::Officer | Role::Guardsman)) && !c.asleep(f64::MAX) {
                 let d2 = c.pos.distance_squared(p);
                 if d2 < 36.0 {
                     best = best.max(1.0 - d2 / 36.0);
@@ -684,7 +687,8 @@ pub fn civil_tick(
         }
         civil.recent.insert(key, now);
         let guard_victim = off.faction == Faction::Garrison;
-        let crime = Crime::Violence(Violence::of(guard_victim, off.killed));
+        let komes_victim = matches!(off.victim, Victim::Civ(i) if civil.people.get(i).is_some_and(|p| p.role == Some(Role::Komes)));
+        let crime = Crime::Violence(Violence::against(komes_victim, guard_victim, off.killed));
         let seen = witnesses(civil, world, &level, sight, off.player, Some(off.victim), off.killed, Look::Violence);
         if seen.is_empty() {
             if off.killed {
@@ -1152,11 +1156,113 @@ fn tick_responders(civil: &mut CivilWorld, world: &mut GameWorld, level: &LevelC
     }
 }
 
+/// Приём у комита: вести, милость (снять пеню за половину), пожертвование на стены.
+#[allow(clippy::too_many_arguments)]
+fn audience_tick(
+    mut server: ResMut<RenetServer>,
+    world: Res<GameWorld>,
+    mut civil: ResMut<CivilWorld>,
+    mut trade: Option<ResMut<TradeWorld>>,
+    mut loot: Option<ResMut<crate::loot_server::LootWorld>>,
+    mut towns: Option<ResMut<crate::towns_server::TownWorld>>,
+) {
+    use crate::komes::{self, AudienceAsk};
+    if civil.audience.is_empty() {
+        return;
+    }
+    let civil = &mut *civil;
+    let komes = civil.people.iter().position(|p| p.role == Some(Role::Komes));
+    for (player, ask) in std::mem::take(&mut civil.audience) {
+        let Some(k) = komes else { continue };
+        let (pos, act, alive) = (civil.people[k].pos, civil.people[k].act, civil.people[k].alive());
+        let near = world.actors.get(&player).is_some_and(|a| a.alive && a.pose.feet.distance(pos) < komes::AUDIENCE_RANGE + 1.0);
+        if !alive || !near || !komes::can_talk(act) {
+            continue;
+        }
+        let say = |server: &mut RenetServer, text: String| send_law(server, player, LawMessage::Audience(text));
+        match ask {
+            AudienceAsk::News => {
+                let text = match towns.as_deref() {
+                    Some(tw) => {
+                        let news: Vec<&crate::towns::News> = tw.towns.latest(12).into_iter().filter(|n| n.loud || n.town == crate::towns::TownId::Herson).take(2).collect();
+                        match news.as_slice() {
+                            [] => "«Тихо пока. Корабли ходят, степь не горит — и слава Богу».".to_string(),
+                            [a] => format!("«Слышно вот что: {}»", a.text),
+                            [a, b, ..] => format!("«Слышно вот что: {} И ещё: {}»", a.text, b.text),
+                        }
+                    }
+                    None => "«Тихо пока. Корабли ходят, степь не горит — и слава Богу».".to_string(),
+                };
+                say(&mut server, text);
+            }
+            AudienceAsk::Pardon => {
+                if !komes::status(act).1 {
+                    say(&mut server, komes::NOT_NOW.to_string());
+                    continue;
+                }
+                let (Some(t), Some(l)) = (trade.as_deref_mut(), loot.as_deref_mut()) else { continue };
+                let fine = t.fine(player) + civil.pending_fine(player);
+                if fine == 0 {
+                    say(&mut server, "«За тобой нет вины, о которой я бы знал. Ступай с миром — и пусть так и будет».".into());
+                    continue;
+                }
+                let crimes = with_pending(civil, player, civil.crimes.get(&player).cloned().unwrap_or_default());
+                let blood = [Violence::Murder, Violence::MurderGuard, Violence::MurderKomes, Violence::AssaultKomes].iter().filter(|v| v.blood()).any(|v| crimes.iter().any(|c| c == v.name()));
+                if blood {
+                    t.change_rep(player, Faction::Garrison, -3.0);
+                    say(&mut server, "«На тебе кровь. Такое судит не милость, а закон: уплати виру сполна или ступай в карцер. И не попадайся моим людям».".into());
+                    continue;
+                }
+                let price = komes::pardon_price(fine);
+                let mut uids = l.uids.clone();
+                let Some(inv) = l.inventories.get_mut(&player) else { continue };
+                match crate::economy::take_money(inv, price, &mut uids) {
+                    Ok(()) => {
+                        l.uids = uids;
+                        server.send_message(player, crate::loot_net::CH_LOOT, encode(&crate::loot_net::LootServerMessage::Inventory(inv.clone())));
+                        settle(civil, t, player);
+                        t.change_rep(player, Faction::Garrison, 2.0);
+                        end_arrest_quiet(civil, player);
+                        say(&mut server, format!("«По моей власти — прощаю. Внеси {} в казну, секретарь запишет. И помни: второй раз милости не жди».", crate::economy::format_money(price)));
+                        send_law(&mut server, player, LawMessage::Notice(format!("Комит простил вас: уплачено {} вместо {}. Розыск снят.", crate::economy::format_money(price), crate::economy::format_money(fine))));
+                    }
+                    Err(e) => say(&mut server, format!("«Милость стоит {} — половина пени. {}. Приходи, когда соберёшь».", crate::economy::format_money(price), e.message())),
+                }
+            }
+            AudienceAsk::Donate => {
+                let (Some(t), Some(l)) = (trade.as_deref_mut(), loot.as_deref_mut()) else { continue };
+                let mut uids = l.uids.clone();
+                let Some(inv) = l.inventories.get_mut(&player) else { continue };
+                match crate::economy::take_money(inv, komes::DONATION, &mut uids) {
+                    Ok(()) => {
+                        l.uids = uids;
+                        server.send_message(player, crate::loot_net::CH_LOOT, encode(&crate::loot_net::LootServerMessage::Inventory(inv.clone())));
+                        t.change_rep(player, Faction::Garrison, 4.0);
+                        t.change_rep(player, Faction::Citizens, 2.0);
+                        if let Some(tw) = towns.as_deref_mut() {
+                            tw.towns.towns[crate::towns::TownId::Herson.idx()].treasury += 1.0;
+                        }
+                        say(&mut server, "«Солид на стены — дело богоугодное. Секретарь, впиши имя дарителя. Город этого не забудет».".into());
+                        send_law(&mut server, player, LawMessage::Notice("Вы пожертвовали солид на стены Херсона. Гарнизон и горожане запомнят.".into()));
+                    }
+                    Err(e) => say(&mut server, format!("«Дар — дело доброй воли, но солида у тебя нет. {}».", e.message())),
+                }
+            }
+        }
+    }
+}
+
+/// Снять задержание стражником без разговора (комит простил).
+fn end_arrest_quiet(civil: &mut CivilWorld, player: u64) {
+    civil.talked.remove(&player);
+    civil.law_provoked.remove(&player);
+}
+
 /// Чем вооружится горожанин этой роли: оружие (для боя) и предмет (для модели в руке).
 fn militia_arms(role: Role, i: usize) -> (WeaponKind, &'static str) {
     let pick = crate::world_clock::unit(i as u64, 0x3A11) < 0.5;
     match role {
-        Role::Soldier | Role::Officer => (WeaponKind::Spatha, "Спата"),
+        Role::Soldier | Role::Officer | Role::Guardsman => (WeaponKind::Spatha, "Спата"),
         // Деревянные вилы в 510 г. в бой не годятся — хватают трезубую острогу или рогатину.
         Role::Farmer if pick => (WeaponKind::Spear, "Рыбацкая острога"),
         Role::Farmer => (WeaponKind::Spear, "Рогатина"),

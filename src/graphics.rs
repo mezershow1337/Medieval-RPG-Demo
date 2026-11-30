@@ -539,6 +539,7 @@ const P_EARTH: f32 = 18.0;
 const P_TERRAIN: f32 = 19.0;
 const P_THATCH: f32 = 20.0;
 const P_LOG: f32 = 21.0;
+const P_VELUM: f32 = 22.0;
 const P_PLAIN: f32 = 30.0;
 
 fn lin(c: Color) -> Vec4 {
@@ -573,6 +574,9 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Brick => (Color::srgb(0.55, 0.25, 0.14), Color::srgb(0.68, 0.63, 0.55), P_BRICK, 1.0, 0.25, 0.8, 0.9, 0.0, 0.0, 0.5, 0.0),
         Mat::OpusMixtum => (Color::srgb(0.68, 0.63, 0.53), Color::srgb(0.62, 0.58, 0.50), P_MIXTUM, 1.0, 0.25, 1.0, 0.9, 0.0, 0.1, 0.55, 0.0),
         Mat::Marble => (Color::srgb(0.88, 0.87, 0.84), Color::srgb(0.52, 0.55, 0.60), P_MARBLE, 1.0, 0.1, 0.25, 0.3, 0.0, 0.0, 0.2, 0.0),
+        // Пол зала: свой мрамор из Blender уже нужного тона; без грязи у земли (пол в доме метут).
+        Mat::HallFloor => (Color::srgb(0.68, 0.66, 0.62), Color::srgb(0.4, 0.42, 0.45), P_MARBLE, 1.0, 0.08, 0.3, 0.35, 0.0, 0.0, 0.0, 0.0),
+        Mat::Velum => (Color::srgb(0.46, 0.24, 0.19), Color::srgb(0.3, 0.1, 0.07), P_VELUM, 1.0, 0.15, 0.3, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Mosaic => (Color::srgb(0.85, 0.80, 0.70), Color::srgb(0.58, 0.18, 0.12), P_MOSAIC, 1.0, 0.1, 0.4, 0.55, 0.0, 0.0, 0.0, 0.0),
         Mat::Earth => (Color::srgb(0.48, 0.41, 0.32), Color::srgb(0.66, 0.62, 0.55), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Terrain => (Color::srgb(0.26, 0.31, 0.215), Color::srgb(0.60, 0.57, 0.50), P_TERRAIN, 1.0, 0.3, 0.8, 0.95, 0.0, 0.0, 0.0, 0.0),
@@ -672,7 +676,7 @@ pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
         // Полотно навесов и мешков — поверх крашеной ткани (они лежали в одной плоскости).
         Mat::Canvas => 17,
-        Mat::Rug | Mat::Banner => 16,
+        Mat::Rug | Mat::Banner | Mat::Velum => 16,
         // Войлок на ткани, ткань на остальном.
         Mat::Felt => 15,
         Mat::Cloth => 14,
@@ -685,7 +689,7 @@ pub fn depth_rank(mat: Mat) -> f32 {
         Mat::Timber => 8,
         Mat::Wood | Mat::GateOak => 7,
         // Черепица — над кладкой фронтонов (кромка кровли ложилась на фронтон).
-        Mat::Tile | Mat::Roof | Mat::Marble => 6,
+        Mat::Tile | Mat::Roof | Mat::Marble | Mat::HallFloor => 6,
         Mat::OpusMixtum | Mat::Brick => 5,
         Mat::Limestone | Mat::Stone | Mat::DarkStone => 4,
         // Бут под соломой; солома выше нуля: подстилка на полу и кожаные вещи на ней иначе совпадали.
@@ -753,6 +757,8 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::Brick => (L_BRICK, L_BRICK, 0.5, 1.0),
         Mat::OpusMixtum => (L_ASHLAR, L_BRICK, 0.7, 1.0),
         Mat::Marble => (L_MARBLE, L_MARBLE, 0.6, 0.4),
+        Mat::HallFloor => (L_HALLFLOOR, L_HALLFLOOR, 0.3, 1.0),
+        Mat::Velum => (L_VELUM, L_VELUM, 0.0, 0.9),
         Mat::Earth => (L_EARTH, L_EARTH, 0.6, 0.9),
         Mat::Terrain => (L_GRASS, L_ROCK, 0.5, 1.0),
         Mat::Wood => (L_WOOD, L_WOOD, 0.85, 0.9),

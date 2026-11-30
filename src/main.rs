@@ -20,6 +20,7 @@ mod brewing_client;
 mod civil_client;
 mod civil_server;
 mod civilians;
+mod komes;
 mod cloud_map;
 mod gpu;
 mod far_terrain;

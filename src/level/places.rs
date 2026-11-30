@@ -98,6 +98,38 @@ pub fn place(id: &str) -> Option<&'static Place> {
     places().iter().find(|p| p.id == id)
 }
 
+/// Где бывает комит и его люди (зал приёмов, плац) — для распорядка дня и окна приёма.
+#[derive(Clone, Copy, Debug)]
+pub struct KomesSpots {
+    /// Перед креслом в зале приёмов (сидит лицом ко входу, `+Z`).
+    pub throne: Vec3,
+    /// Посты телохранителей у кресла.
+    pub throne_guards: [Vec3; 2],
+    /// Конторка секретаря и куда он смотрит.
+    pub desk: (Vec3, f32),
+    /// Где стоит проситель перед трибуналом.
+    pub petitioner: Vec3,
+    /// Где комит проводит смотр на плацу (лицом к строю на юг).
+    pub review: Vec3,
+    /// Наружные грани стен зала.
+    pub hall_min: Vec3,
+    pub hall_max: Vec3,
+}
+
+pub fn komes_spots() -> KomesSpots {
+    use city::aula;
+    let h = aula::hall_rect();
+    KomesSpots {
+        throne: aula::throne_seat(),
+        throne_guards: aula::throne_guards(),
+        desk: aula::secretary_desk(),
+        petitioner: aula::petitioner_spot(),
+        review: public::garrison_point() + Vec3::new(2.0, 0.0, -4.5),
+        hall_min: Vec3::new(h.x0, 0.0, h.z0),
+        hall_max: Vec3::new(h.x1, 9.0, h.z1),
+    }
+}
+
 pub fn place_pos(id: &str) -> Option<Vec3> {
     place(id).map(|p| p.pos)
 }
@@ -172,6 +204,7 @@ fn city_places() -> Vec<Place> {
         p("reservoir", "Резервуар водопровода", "δεξαμενή", Cistern, flat(rr.cx(), rr.z0 - 2.5), 15.0),
         p("garrison", "Цитадель, плац гарнизона", "κάστρον", Garrison, public::garrison_point(), 15.0),
         p("praetorium", "Претория", "πραιτώριον", Praetorium, public::praetorium_point(), 8.0),
+        p("aula", "Зал приёмов комита", "σέκρετον", Praetorium, city::aula::hall_point(), 8.0),
         p("main_gate", "Главные ворота", "πύλη", Gate, flat(gx + 3.0, 157.0), 6.0),
         p("south_gate", "Южные ворота", "πύλη", Gate, flat(sx, 157.0), 6.0),
         p("port_gate", "Терраса над бухтой", "ἄποψις", Gate, flat(276.0, -6.0), 5.0),

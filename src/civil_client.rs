@@ -20,7 +20,10 @@ impl Plugin for CivilClientPlugin {
             .init_resource::<LawUi>()
             .add_systems(Startup, setup_law_ui.after(crate::inventory_ui::setup_fonts))
             .add_systems(Update, (apply_civil, law_input, draw_law_ui).chain())
-            .add_systems(Update, law_demo.before(apply_civil).run_if(crate::settings::env_flag("MRPG_LAW_DEMO")));
+            .add_systems(Update, law_demo.before(apply_civil).run_if(crate::settings::env_flag("MRPG_LAW_DEMO")))
+            .add_systems(Startup, setup_audience_ui.after(crate::inventory_ui::setup_fonts))
+            .add_systems(Update, (audience_input, draw_audience).chain().after(draw_law_ui))
+            .add_systems(Update, audience_demo.before(apply_civil).run_if(crate::settings::env_flag("MRPG_AUDIENCE_DEMO")));
     }
 }
 
@@ -47,12 +50,29 @@ pub struct LawUi {
     pub jailed_until: Option<f32>,
     notice: String,
     notice_until: f32,
+    /// Приём у комита: с кем говорим и его последний ответ.
+    pub audience: Option<Audience>,
+}
+
+/// Приём у комита Херсона.
+pub struct Audience {
+    /// Номер жителя-комита.
+    pub resident: usize,
+    /// Что он сказал последним.
+    pub text: String,
 }
 
 impl LawUi {
-    /// Окно разговора открыто (курсор принадлежит ему, а не бою).
+    /// Окно разговора со стражей или приёма открыто (курсор принадлежит ему, а не бою).
     pub fn open(&self) -> bool {
-        self.halt.is_some()
+        self.halt.is_some() || self.audience.is_some()
+    }
+
+    /// Подойти к комиту: он представляется.
+    pub fn open_audience(&mut self, resident: usize) {
+        if self.halt.is_none() {
+            self.audience = Some(Audience { resident, text: crate::komes::introduction().to_string() });
+        }
     }
 }
 
@@ -153,11 +173,21 @@ fn apply_civil(
                     ui.notice = text;
                     ui.notice_until = now + 6.0;
                 }
-                LawMessage::Halt { fine, crimes, purse, persuade } => ui.halt = Some((fine, crimes, purse, persuade)),
+                LawMessage::Halt { fine, crimes, purse, persuade } => {
+                    // Стражник важнее приёма: окно комита закрывается.
+                    ui.audience = None;
+                    ui.halt = Some((fine, crimes, purse, persuade));
+                }
+                LawMessage::Audience(text) => {
+                    if let Some(a) = ui.audience.as_mut() {
+                        a.text = text;
+                    }
+                }
                 LawMessage::Witnessed { count, secs } => ui.witnessed = (count > 0).then_some((count, now + secs)),
                 LawMessage::HaltEnd => ui.halt = None,
                 LawMessage::Jailed { secs } => {
                     ui.halt = None;
+                    ui.audience = None;
                     ui.jailed_until = Some(now + secs);
                 }
                 LawMessage::Released => {
@@ -257,7 +287,7 @@ fn law_input(
     buttons: Query<(&Interaction, &LawButton), Changed<Interaction>>,
     mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    if !ui.open() {
+    if ui.halt.is_none() {
         return;
     }
     // Пока стражник говорит, курсор свободен: отвечаем мышью или цифрами.
@@ -291,7 +321,7 @@ fn draw_law_ui(
     mut texts: Query<&mut Text, (Without<LawText>, Without<NoticeText>)>,
 ) {
     let now = time.elapsed_secs();
-    let want = if ui.open() { Visibility::Inherited } else { Visibility::Hidden };
+    let want = if ui.halt.is_some() { Visibility::Inherited } else { Visibility::Hidden };
     if **root != want {
         **root = want;
     }
@@ -354,4 +384,167 @@ fn draw_law_ui(
     if notice.0 != line {
         notice.0 = line;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Приём у комита Херсона: игрок подходит к трибуналу в зале и говорит (E).
+
+#[derive(Component)]
+struct AudienceRoot;
+#[derive(Component)]
+struct AudienceStatus;
+#[derive(Component)]
+struct AudienceText;
+/// Кнопки приёма; `None` — «Поклониться и уйти».
+#[derive(Component, Clone, Copy)]
+struct AudienceButton(Option<crate::komes::AudienceAsk>);
+/// Кнопка «Кто ты»: ответ знает сам клиент.
+#[derive(Component)]
+struct AudienceWho;
+
+fn setup_audience_ui(mut commands: Commands, fonts: Res<crate::inventory_ui::UiFonts>) {
+    use crate::komes::AudienceAsk;
+    use crate::ui_theme::{Skin, ink, theme};
+    let font = |size: f32, bold: bool| TextFont {
+        font: if bold { fonts.bold.clone() } else { fonts.regular.clone() }.into(),
+        font_size: bevy::text::FontSize::Px(size),
+        ..default()
+    };
+    commands
+        .spawn((
+            AudienceRoot,
+            ShotKeep,
+            Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
+            Visibility::Hidden,
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Node { flex_direction: FlexDirection::Column, width: px(620), padding: Skin::Wood.padding(), row_gap: px(10), ..default() },
+                theme().skin(Skin::Wood),
+            ))
+            .with_children(|w| {
+                w.spawn(theme().title(format!("{}, {}", crate::komes::NAME, crate::komes::TITLE), 28.0));
+                w.spawn((AudienceStatus, Text::new(""), font(16.0, false), TextColor(ink::DIM)));
+                theme().divider(w);
+                w.spawn((Node { padding: Skin::Parchment.padding(), min_height: px(150), ..default() }, theme().skin(Skin::Parchment))).with_children(|pp| {
+                    pp.spawn((AudienceText, Text::new(""), font(17.0, false), TextColor(ink::INK)));
+                });
+                theme().button_sized(w, "1. Кто ты, господин?", 17.0, (AudienceButton(None), AudienceWho), true);
+                for (ask, label) in [
+                    (AudienceAsk::News, "2. Что слышно в Таврике и за морем?"),
+                    (AudienceAsk::Pardon, "3. Прошу милости: прости мою вину (половина пени)"),
+                    (AudienceAsk::Donate, "4. Пожертвовать солид на стены и баллистариев"),
+                ] {
+                    theme().button_sized(w, label, 17.0, AudienceButton(Some(ask)), true);
+                }
+                theme().button_sized(w, "5. Поклониться и уйти (Esc)", 17.0, AudienceButton(None), true);
+            });
+        });
+}
+
+fn send_audience(client: &mut Option<ResMut<RenetClient>>, ask: crate::komes::AudienceAsk) {
+    if let Some(c) = client.as_deref_mut() {
+        c.send_message(CH_RELIABLE, encode(&ClientMessage::Audience(ask)));
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn audience_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut client: Option<ResMut<RenetClient>>,
+    mut ui: ResMut<LawUi>,
+    acts: Res<crate::life_client::LiveActs>,
+    buttons: Query<(&Interaction, &AudienceButton, Has<AudienceWho>), Changed<Interaction>>,
+    residents: Query<(&ResidentView, &GlobalTransform), Without<Fallen>>,
+    camera: Query<&GlobalTransform, With<crate::player::PlayerCamera>>,
+    mut demo: Local<Option<bool>>,
+) {
+    use crate::komes::{self, AudienceAsk};
+    let Some(a) = ui.audience.as_ref() else { return };
+    let k = a.resident;
+    let demo = *demo.get_or_insert_with(|| crate::settings::env_flag("MRPG_AUDIENCE_DEMO")());
+    // Отошёл, комит ушёл, уснул или погиб — приём окончен.
+    let act = acts.0.get(k).copied().unwrap_or(crate::daily_life::Act::Idle);
+    let here = residents.iter().find(|(r, _)| r.index == k).map(|(_, t)| t.translation());
+    let me = camera.iter().next().map(|t| t.translation());
+    let near = match (here, me) {
+        (Some(h), Some(m)) => Vec2::new(h.x - m.x, h.z - m.z).length() < komes::AUDIENCE_RANGE + 1.5,
+        _ => false,
+    };
+    if !demo && (!near || !komes::can_talk(act)) {
+        ui.audience = None;
+        return;
+    }
+    let mut pick: Option<(Option<AudienceAsk>, bool)> = None;
+    for (key, choice) in [
+        (KeyCode::Digit1, (None, true)),
+        (KeyCode::Digit2, (Some(AudienceAsk::News), false)),
+        (KeyCode::Digit3, (Some(AudienceAsk::Pardon), false)),
+        (KeyCode::Digit4, (Some(AudienceAsk::Donate), false)),
+        (KeyCode::Digit5, (None, false)),
+    ] {
+        if keys.just_pressed(key) {
+            pick = Some(choice);
+        }
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        pick = Some((None, false));
+    }
+    for (interaction, button, who) in &buttons {
+        if *interaction == Interaction::Pressed {
+            pick = Some((button.0, who));
+        }
+    }
+    match pick {
+        Some((None, true)) => {
+            if let Some(a) = ui.audience.as_mut() {
+                a.text = komes::introduction().to_string();
+            }
+        }
+        Some((None, false)) => ui.audience = None,
+        Some((Some(ask), _)) => {
+            // Не в часы приёма прошение не примут — это видно и без сервера.
+            if ask == AudienceAsk::Pardon && !komes::status(act).1 && !demo {
+                if let Some(a) = ui.audience.as_mut() {
+                    a.text = komes::NOT_NOW.to_string();
+                }
+            } else {
+                send_audience(&mut client, ask);
+            }
+        }
+        None => {}
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn draw_audience(
+    ui: Res<LawUi>,
+    acts: Res<crate::life_client::LiveActs>,
+    mut root: Single<&mut Visibility, With<AudienceRoot>>,
+    mut status: Single<&mut Text, (With<AudienceStatus>, Without<AudienceText>)>,
+    mut text: Single<&mut Text, (With<AudienceText>, Without<AudienceStatus>)>,
+) {
+    let want = if ui.audience.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+    if **root != want {
+        **root = want;
+    }
+    let Some(a) = ui.audience.as_ref() else { return };
+    let act = acts.0.get(a.resident).copied().unwrap_or(crate::daily_life::Act::Rule);
+    let (doing, petitions) = crate::komes::status(act);
+    let line = if petitions { format!("Сейчас {doing}. Прошения принимаются.") } else { format!("Сейчас {doing}. Прошения — в часы приёма.") };
+    if status.0 != line {
+        status.0 = line;
+    }
+    if text.0 != a.text {
+        text.0 = a.text.clone();
+    }
+}
+
+/// Снимок окна приёма (`MRPG_AUDIENCE_DEMO=1` вместе с `MRPG_CAM`).
+fn audience_demo(mut ui: ResMut<LawUi>, mut sent: Local<bool>) {
+    if *sent {
+        return;
+    }
+    *sent = true;
+    ui.audience = Some(Audience { resident: usize::MAX, text: crate::komes::introduction().to_string() });
 }

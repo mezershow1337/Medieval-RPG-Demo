@@ -142,6 +142,8 @@ pub enum ClientMessage {
     Holster { on: bool },
     /// Ответ стражнику, который вас остановил.
     Law(crate::civilians::LawAnswer),
+    /// Просьба к комиту на приёме.
+    Audience(crate::komes::AudienceAsk),
     /// Сохранить игру (см. `saves.rs`). `slot` и секрет хозяина (`console_net::host_token`) —
     /// мир и всех в слот; без них (или от друга) — только свой персонаж у хоста.
     SaveGame { slot: Option<u8>, token: u64 },

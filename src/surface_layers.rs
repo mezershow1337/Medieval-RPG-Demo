@@ -94,6 +94,10 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "alprock", source: "Rock030", meters: 5.00, mean: [0.0784, 0.0733, 0.0616] },
     // 41 — створки крепостных ворот: дубовые доски с коваными гвоздями и ржавыми потёками (своя, Blender: tools/textures/blender_gate_oak.py, волокно — Wood060)
     Layer { name: "gate", source: "MrpgGateOak", meters: 1.20, mean: [0.1566, 0.1106, 0.0869] },
+    // 42 — пол зала комита: плиты проконнесского мрамора вперевязку со швами (blender_hall_floor.py)
+    Layer { name: "hallfloor", source: "MrpgHallFloor", meters: 3.60, mean: [0.3763, 0.3756, 0.3663] },
+    // 43 — завеса апсиды: шерсть, крашенная мареной, медальоны в жемчужной кайме (blender_velum.py)
+    Layer { name: "velum", source: "MrpgVelum", meters: 0.60, mean: [0.1587, 0.0413, 0.0258] },
 ];
 
 pub const L_ASHLAR: u32 = 0;
@@ -138,3 +142,5 @@ pub const L_WOOD_C: u32 = 38;
 pub const L_SNOW: u32 = 39;
 pub const L_ALPROCK: u32 = 40;
 pub const L_GATE: u32 = 41;
+pub const L_HALLFLOOR: u32 = 42;
+pub const L_VELUM: u32 = 43;

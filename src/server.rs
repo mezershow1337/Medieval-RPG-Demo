@@ -390,6 +390,10 @@ fn receive_client_messages(
                 civil.answers.push((id, answer));
                 continue;
             }
+            if let ClientMessage::Audience(ask) = msg {
+                civil.audience.push((id, ask));
+                continue;
+            }
             // Сохранить можно и мёртвым, и в карцере.
             if let ClientMessage::SaveGame { slot, token } = msg {
                 saves.0.push(crate::saves_server::SaveRequest { player: id, slot, token });
@@ -416,7 +420,7 @@ fn receive_client_messages(
                     actor.fighter.set_guard(on);
                 }
                 ClientMessage::Holster { on } => actor.holstered = on,
-                ClientMessage::Law(_) | ClientMessage::PlayerState { .. } | ClientMessage::SaveGame { .. } => {}
+                ClientMessage::Law(_) | ClientMessage::Audience(_) | ClientMessage::PlayerState { .. } | ClientMessage::SaveGame { .. } => {}
             }
         }
         // Положение.
