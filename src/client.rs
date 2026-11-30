@@ -221,7 +221,8 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(ClearColor(Color::srgb(0.55, 0.5, 0.48)))
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.7, 0.72, 0.85), brightness: 250.0, ..default() })
         .add_observer(on_netcode_error)
-        .add_systems(Startup, (level::spawn_level, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Startup, (level::spawn_level, level::spawn_level_props, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Update, level::matte_level_props)
         .add_systems(Update, level::release_meshes_after_start)
         .add_systems(
             Update,

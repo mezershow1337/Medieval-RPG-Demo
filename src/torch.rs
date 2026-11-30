@@ -1100,7 +1100,7 @@ fn torch_npc_shots(
     // Первый снимок после большого переноса камеры выходит чёрным — ждём его дольше.
     if *n >= first + if *k == 0 { 40 } else { 12 } {
         let name = format!("npc{}_{}", *k / views.len(), views[view]);
-        info!("факел: снимок {name}");
+        info!("факел: снимок {name}, камера {:.2} смотрит на {:.2}", cam.translation, head);
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
         *k += 1;
         *n = first;

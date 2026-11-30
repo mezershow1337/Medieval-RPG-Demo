@@ -238,6 +238,16 @@ fn main() {
     match args.first().map(String::as_str) {
         // Карта мира сверху в файл PPM (для подбора точек съёмки): `medieval_rpg map файл.ppm`.
         Some("map") => dump_map(args.get(1).map(String::as_str).unwrap_or("map.ppm")),
+        // Кровати уровня рядом с точкой (для подбора точек съёмки): `medieval_rpg beds x z радиус`.
+        Some("beds") => {
+            let f = |i: usize, d: f32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
+            let (x, z, r) = (f(1, 0.0), f(2, 0.0), f(3, 30.0));
+            for bed in &level::shared_full().beds {
+                if bevy::math::Vec2::new(bed.pos.x - x, bed.pos.z - z).length() < r {
+                    println!("кровать {:.2} {:.2} {:.2} вдоль {:?}", bed.pos.x, bed.pos.y, bed.pos.z, bed.along);
+                }
+            }
+        }
         Some("server") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
             let socket = server::bind_socket(port).expect("порт занят");

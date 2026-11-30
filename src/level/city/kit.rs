@@ -681,6 +681,24 @@ pub fn bed(b: &mut Builder, r: Rect) {
     b.bed(r.center(0.62), along);
 }
 
+/// Солдатская койка (казармы, палаты ксенона): модель из Blender (`build_props.py bunk`) —
+/// рама на шипах, верёвочное ложе, соломенный тюфяк, одеяло в ногах, валик в изголовье.
+/// Изголовье — к стороне с большей координатой, если `head_max`.
+pub fn bunk(b: &mut Builder, r: Rect, head_max: bool) {
+    b.invisible.push(Aabb::new(r.min3(0.0), r.max3(0.58)));
+    let along_x = r.w() > r.d();
+    let along = match (along_x, head_max) {
+        (true, true) => Vec3::X,
+        (true, false) => -Vec3::X,
+        (false, true) => Vec3::Z,
+        (false, false) => -Vec3::Z,
+    };
+    let (len, wid) = if along_x { (r.w(), r.d()) } else { (r.d(), r.w()) };
+    // Модель — 1,9 × 0,85 м.
+    b.prop("bunk", r.center(0.0), along, Vec3::new(len / 1.9, 1.0, wid / 0.85));
+    b.bed(r.center(0.62), along);
+}
+
 /// Сундук.
 /// Сундук, который можно обыскать (добыча — по текущей таблице сборщика).
 pub fn chest(b: &mut Builder, p: Vec3, along_x: bool) {

@@ -177,12 +177,18 @@ pub fn peristyle(b: &mut Builder, outer: Rect, depth: f32, h: f32, mat: Mat, ent
 }
 
 /// Ряд коек вдоль длинной стороны комнаты (палата ксенона, казарма).
+/// Полоса `r` — у стены с большей координатой: туда же изголовья.
 pub fn beds_along(b: &mut Builder, r: Rect, rng: &mut Rng) {
-    beds_along_edge(b, r, false, rng);
+    beds_row(b, r, false, true, rng);
 }
 
-/// Койки у дальней стены: `at_max` — у стороны с большей координатой (z1 или x1).
+/// Койки у дальней стены: `at_max` — у стороны с большей координатой (z1 или x1), изголовьем
+/// к ней.
 pub fn beds_along_edge(b: &mut Builder, r: Rect, at_max: bool, rng: &mut Rng) {
+    beds_row(b, r, at_max, at_max, rng);
+}
+
+fn beds_row(b: &mut Builder, r: Rect, at_max: bool, head_max: bool, rng: &mut Rng) {
     let along_x = r.w() > r.d();
     let r = if !at_max { r } else if along_x { Rect::new(r.x0, r.z1 - 2.2, r.x1, r.z1) } else { Rect::new(r.x1 - 2.2, r.z0, r.x1, r.z1) };
     let len = if along_x { r.w() } else { r.d() };
@@ -190,9 +196,14 @@ pub fn beds_along_edge(b: &mut Builder, r: Rect, at_max: bool, rng: &mut Rng) {
     for k in 0..n {
         let s = 0.4 + k as f32 * 1.3;
         let bed = if along_x { Rect::new(r.x0 + s, r.z0 + 0.15, r.x0 + s + 0.85, r.z0 + 2.05) } else { Rect::new(r.x0 + 0.15, r.z0 + s, r.x0 + 2.05, r.z0 + s + 0.85) };
-        kit::bed(b, bed);
+        kit::bunk(b, bed, head_max);
+        // Кувшин в проходе между койками, у изголовья (не в стене за ним).
         if rng.chance(0.4) {
-            let p = if along_x { Vec3::new(bed.cx(), 0.0, bed.z1 + 0.25) } else { Vec3::new(bed.x1 + 0.25, 0.0, bed.cz()) };
+            let p = if along_x {
+                Vec3::new(bed.x1 + 0.22, 0.0, if head_max { bed.z1 - 0.3 } else { bed.z0 + 0.3 })
+            } else {
+                Vec3::new(if head_max { bed.x1 - 0.3 } else { bed.x0 + 0.3 }, 0.0, bed.z1 + 0.22)
+            };
             kit::jug(b, p, 0.25, Mat::Ceramic);
         }
     }
