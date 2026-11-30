@@ -199,8 +199,11 @@ class Builder:
             uv = uv * 0.98 + 0.01
         return Part(src, uv, tris)
 
-    def shell(self, part, offset, smooth_iters=0, scale_xz=None):
-        """Оболочка: вершины сдвинуты по нормали на offset(rest) метров и сглажены."""
+    def shell(self, part, offset, smooth_iters=0, scale_xz=None, min_gap=None):
+        """Оболочка: вершины сдвинуты по нормали на offset(rest) метров и сглажены.
+        min_gap — доля offset, ближе которой к коже вершина не опускается после сглаживания
+        (сглаживание стягивает тонкую оболочку на выпуклом черепе под кожу — кожа
+        проступает пятнами сквозь стрижку и бороду)."""
         src = part.src
         uniq, inv = np.unique(src, return_inverse=True)
         p = self.v[uniq].copy()
@@ -236,6 +239,11 @@ class Builder:
                 acc = np.zeros_like(p)
                 np.add.at(acc, e[:, 0], p[e[:, 1]])
                 p = 0.5 * p + 0.5 * acc / np.maximum(deg, 1)[:, None]
+        if min_gap is not None:
+            v0 = self.v[uniq]
+            d = np.einsum("ij,ij->i", p - v0, n)
+            need = off * min_gap
+            p += n * np.maximum(need - d, 0)[:, None]
         if scale_xz is not None:
             s = scale_xz(r)
             p[:, 0] *= s
@@ -383,10 +391,10 @@ def beard_mask(P, N, style):
     # Линия скул: от уха вниз к углу рта.
     cheek_top = 1.612 - 0.55 * np.maximum(0.047 - ax, 0)
     # Края широкие и мягкие: в шейдере по ним редеют отдельные волоски, а не режется контур.
-    m = smooth(cheek_top + 0.012, cheek_top - 0.022, y) * front
+    m = smooth(cheek_top + 0.016, cheek_top - 0.032, y) * front
     # Снизу — по шее, под подбородком.
     lower = 1.50 if style == "full" else 1.515
-    m *= smooth(lower - 0.02, lower + 0.016, y)
+    m *= smooth(lower - 0.03, lower + 0.02, y)
     # Сзади до ушей.
     m *= smooth(0.079, 0.06, ax) + smooth(-0.07, -0.12, z)
     m = np.clip(m, 0, 1)
@@ -654,6 +662,11 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
         # Средняя яркость текстуры ~1: цвет задаёт оттенок в игре (Outfit::hair_color),
         # иначе тёмные волосы уходят в сплошной чёрный.
         col = srgb(*color) * ((0.75 + 0.6 * strands) * (0.85 + 0.3 * depth))[..., None]
+        if style in ("beard", "beard_short", "moustache"):
+            # Борода: волоски вьются, у внешних прядей светлые концы — блики, видно объём,
+            # а не сплошное тёмное пятно. Внутри (у кожи) — тень.
+            curl = fbm(np.stack([x * 1.4, y * 0.5, z * 1.4], -1), 1600.0, 2, 77 + layer * 5)
+            col = srgb(*color) * ((0.55 + 0.9 * strands * (0.7 + 0.6 * curl)) * (0.7 + 0.65 * depth))[..., None]
         if style in BEARDS:
             m = beard_mask(P, N, {"beard": "full", "beard_short": "short", "moustache": "moustache", "stubble": "short"}[style])
             edge = m * (1.0 if style in ("beard", "moustache") else 0.8)
@@ -667,7 +680,14 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
             edge = smooth(line - 0.004, line + 0.012, y)
             if style == "balding":
                 # Лысина ото лба до макушки, остаётся венчик над ушами и на затылке.
-                bald = smooth(1.685, 1.715, y) * smooth(0.06, 0.0, z) + smooth(0.035, 0.012, z) * smooth(1.69, 1.72, y)
+                bald = smooth(1.675, 1.725, y) * smooth(0.06, 0.0, z) + smooth(0.035, 0.012, z) * smooth(1.69, 1.73, y)
+                # Залысины: у лысеющего волосы на висках перед ушами уходят назад, венчик
+                # начинается от уха — иначе на висках остаются тёмные островки.
+                # Передний край венчика идёт наискось: выше — дальше назад.
+                zb = -0.042 + 0.45 * (y - 1.66)
+                # Виски перед ухом тоже голые: иначе от бакенбарда остаётся тёмный островок,
+                # отрезанный от венчика выемкой над ухом.
+                bald += smooth(zb + 0.012, zb - 0.012, z) * smooth(1.575, 1.6, y)
                 edge *= 1 - np.clip(bald, 0, 1)
             # Над ушами — выемка.
             ear = np.exp(-(((ax - 0.075) / 0.012) ** 2 + ((y - 1.635) / 0.025) ** 2 + ((z + 0.035) / 0.03) ** 2))
@@ -693,13 +713,20 @@ def hair_shader(style, color=(0.2, 0.13, 0.08), layer=0, layers=1):
             # Каждый «волосок» со своим порогом: к краю бороды они редеют по одному,
             # сквозь них видна кожа — нет тёмной маски с ровным контуром.
             # Внутри (edge = 1) нижний слой сплошной, редеют только края и внешние пряди.
-            dens = edge * 1.4 * (1.0 - 0.3 * depth)
+            # К краю бороды внешние пряди редеют раньше внутренних: край тонкий, сквозь
+            # него видна кожа, а не обрез оболочки.
+            dens = edge ** (1.0 + 1.5 * depth) * 1.4 * (1.0 - 0.3 * depth)
             if layers > 1:
                 dens *= np.clip(0.55 + 1.6 * (strands - 0.5) * depth + (1 - depth) * 0.45, 0, 1.2)
             follicle = value_noise(P, 450.0, 91 + layer * 7)
             alpha = smooth(follicle - 0.1, follicle + 0.1, dens)
         else:
-            alpha = smooth(0.35, 0.75, cover)
+            # Край причёски (лоб, виски, венчик лысеющего, затылок) редеет по волоску:
+            # у каждого свой порог, поэтому линия роста не режется ровным контуром.
+            follicle = 0.8 * value_noise(P, 1100.0, 97 + layer * 7)
+            ragged = smooth(follicle - 0.08, follicle + 0.08, (cover - 0.3) * 1.6)
+            w = smooth(0.97, 0.6, edge)
+            alpha = smooth(0.35, 0.75, cover) * (1 - w) + ragged * w
         return {"color": col, "alpha": alpha, "rough": 0.42 + 0.2 * strands, "height": strands}
 
     return f
@@ -799,9 +826,14 @@ def build():
     bld.emit_rigid("eyes", [(eye_mesh, eye_mat)], bone="head", follow=True)
 
     # --- Волосы и борода (оболочки над кожей головы).
+    def is_ear(c):
+        # Ушная раковина торчит вбок от черепа: оболочка волос не должна её облегать
+        # (иначе на ухе тёмные «волоски»).
+        return abs(c[0]) > 0.0745 and 1.58 < c[1] < 1.662 and -0.08 < c[2] < -0.02
+
     def head_shell(keep, off, iters, uv_box=None):
-        part = bld.extract("body", keep, uv_box=uv_box)
-        return bld.shell(part, off, iters)
+        part = bld.extract("body", lambda c: keep(c) and not is_ear(c), uv_box=uv_box)
+        return bld.shell(part, off, iters, min_gap=0.85)
 
     thick_of = {
         "short": lambda r: 0.004 + 0.006 * smooth(1.6, 1.76, r[:, 1]),
@@ -818,7 +850,9 @@ def build():
         layers = HAIR_LAYERS if style in ("short", "long") else HAIR_LAYERS[:2]
         prims = []
         for layer, k in enumerate(layers):
-            part = head_shell(keep, lambda r, k=k: thick(r) * k, 2)
+            # Своя развёртка на всю текстуру: в общей развёртке тела голова занимает малую
+            # долю — пряди выходят крупными пятнами.
+            part = head_shell(keep, lambda r, k=k: thick(r) * k, 2, uv_box=True)
             tex = TEX if layer == 0 else TEX // 2
             mat = bld.material(f"hair_{style}" if layer == 0 else f"hair_{style}.l{layer}", bld.bake(part, tex, hair_shader(style, color, layer, len(layers))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
             prims.append((part, mat))
@@ -828,8 +862,8 @@ def build():
         keep = lambda c: 1.49 < c[1] < 1.63 and c[2] < -0.02 and abs(c[0]) < 0.085
         prims = []
         for layer, k in enumerate(HAIR_LAYERS):
-            part = head_shell(keep, lambda r, k=k: (thick * (0.4 + 0.6 * smooth(1.6, 1.53, r[:, 1]))) * k + 0.0015, 2)
-            mat = bld.material(f"beard_{style}" if layer == 0 else f"beard_{style}.l{layer}", bld.bake(part, TEX // 2, hair_shader("beard" if style == "full" else "beard_short", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
+            part = head_shell(keep, lambda r, k=k: (thick * (0.4 + 0.6 * smooth(1.6, 1.53, r[:, 1]))) * k + 0.0015, 2, uv_box=True)
+            mat = bld.material(f"beard_{style}" if layer == 0 else f"beard_{style}.l{layer}", bld.bake(part, TEX if layer == 0 else TEX // 2, hair_shader("beard" if style == "full" else "beard_short", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
             prims.append((part, mat))
         bld.emit(f"beard.{style}", prims)
 
