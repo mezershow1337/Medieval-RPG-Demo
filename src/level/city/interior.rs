@@ -202,7 +202,7 @@ pub fn bed(b: &mut Builder, f: Rect, rng: &mut Rng) {
     let along = if along_x { Vec3::X } else { Vec3::Z };
     b.bed(f.center(0.62), along);
     // Покрывало: чаще некрашеный войлок или шерсть, реже — марена (красный) или вайда (синий).
-    let cover = match rng.int(5) { 0 | 1 => Mat::Felt, 2 | 3 => Mat::Rug, _ => Mat::Cloth };
+    let cover = match rng.int(5) { 0 => Mat::Felt, 1 | 2 => Mat::Rug, _ => Mat::Cloth };
     let top = kit::MATTRESS_TOP;
     let (c0, c1) = if along_x { (Rect::new(f.x0 + f.w() * 0.32, f.z0 + 0.02, f.x1 - 0.02, f.z1 - 0.02), Rect::new(f.x0 + 0.08, f.z0 + 0.12, f.x0 + 0.42, f.z1 - 0.12)) } else { (Rect::new(f.x0 + 0.02, f.z0 + f.d() * 0.32, f.x1 - 0.02, f.z1 - 0.02), Rect::new(f.x0 + 0.12, f.z0 + 0.08, f.x1 - 0.12, f.z0 + 0.42)) };
     // Покрывало лежит по тюфяку мягко, край свисает с открытой стороны складками.

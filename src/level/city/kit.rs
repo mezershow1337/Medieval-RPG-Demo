@@ -683,8 +683,10 @@ pub fn bed(b: &mut Builder, r: Rect) {
     } else {
         (Rect::new(r.x0 + 0.03, r.z1 - r.d() * 0.66, r.x1 - 0.03, r.z1 - 0.05), Rect::new(r.x0 + 0.14, r.z0 + 0.1, r.x1 - 0.14, r.z0 + 0.5))
     };
-    // Войлочное одеяло на две трети тюфяка: голый тюфяк в полутьме читался белой доской.
-    pillow(b, Mat::Felt, foot, MATTRESS_TOP - 0.02, 0.06);
+    // Шерстяное одеяло на две трети тюфяка: голый тюфяк в полутьме читался белой доской, а
+    // светлый войлок — тоже. Одеяла крашеные (вайда, марена) — у каждой кровати своё.
+    let pick = ((r.x0 * 7.3 + r.z0 * 3.1).abs() as u32) % 3;
+    pillow(b, if pick == 0 { Mat::Rug } else { Mat::Cloth }, foot, MATTRESS_TOP - 0.02, 0.06);
     pillow(b, Mat::Canvas, head, MATTRESS_TOP - 0.01, 0.12);
     let along = if along_x { Vec3::X } else { Vec3::Z };
     b.bed(r.center(0.62), along);
