@@ -68,7 +68,7 @@ pub fn peristyle(b: &mut Builder, outer: Rect, depth: f32, h: f32, mat: Mat, ent
     for (x, z) in [(outer.x0, outer.z0), (outer.x1, outer.z0), (outer.x0, outer.z1), (outer.x1, outer.z1)] {
         let sx = if x > outer.cx() { -1.0 } else { 1.0 };
         let sz = if z > outer.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, x + sx * ot / 2.0, z + sz * ot / 2.0, h, ot);
+        kit::quoins(b, x + sx * ot / 2.0, z + sz * ot / 2.0, sx, sz, h, ot);
     }
     let mut rooms = Vec::new();
     // Северный и южный корпуса — на всю ширину; западный и восточный — между ними.
@@ -1365,7 +1365,7 @@ fn keep(b: &mut Builder) {
     // Цоколь с откосом и угловые камни.
     for (x, z) in [(k.x0, k.z0), (k.x1, k.z0), (k.x0, k.z1), (k.x1, k.z1)] {
         let (sx, sz) = (if x > k.cx() { -1.0 } else { 1.0 }, if z > k.cz() { -1.0 } else { 1.0 });
-        kit::quoins(b, x + sx * 0.35, z + sz * 0.35, top, 0.7);
+        kit::quoins(b, x + sx * 0.35, z + sz * 0.35, sx, sz, top, 0.7);
     }
     for level in 0..KEEP_LEVELS {
         let (y0, y1) = (level as f32 * fh, (level + 1) as f32 * fh);

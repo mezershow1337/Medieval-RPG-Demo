@@ -322,8 +322,8 @@ fn tavern(b: &mut Builder, rng: &mut Rng) {
         kit::wall_x(t, r.x0, r.x1, r.z1 - wt / 2.0, wt, h, &[], Mat::Rubble);
         kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x0 + wt / 2.0, wt, h, &[Op::Window { s: 0.0, w: 0.7, sill: 1.3, top: 2.1 }], Mat::Rubble);
         kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x1 - wt / 2.0, wt, h, &[], Mat::Rubble);
-        kit::quoins(t, r.x0 + wt / 2.0, r.z0 + wt / 2.0, h, wt);
-        kit::quoins(t, r.x1 - wt / 2.0, r.z0 + wt / 2.0, h, wt);
+        kit::quoins(t, r.x0 + wt / 2.0, r.z0 + wt / 2.0, 1.0, 1.0, h, wt);
+        kit::quoins(t, r.x1 - wt / 2.0, r.z0 + wt / 2.0, -1.0, 1.0, h, wt);
         kit::gable_roof(t, r, h, 1.7, true, 0.45, Mat::Rubble);
         t.decor([r.x0 + wt, 0.0, r.z0 + wt], [r.x1 - wt, 0.04, r.z1 - wt], Mat::Earth);
         // Стойка корчмарки в восточной половине и пифосы за ней.
@@ -399,8 +399,8 @@ fn farmhouse(b: &mut Builder, plot: Rect, front: Side, k: usize, rng: &mut Rng) 
         let part_x = 0.0;
         let mid = (za + zb) / 2.0;
         kit::wall_z(t, za, zb, part_x, 0.45, h, &[Op::Door { s: mid, w: 1.0, h: 2.0 }], Mat::Rubble);
-        kit::quoins(t, house.x0 + wt / 2.0, z(7.0 + wt / 2.0), h, wt);
-        kit::quoins(t, house.x1 - wt / 2.0, z(7.0 + wt / 2.0), h, wt);
+        kit::quoins(t, house.x0 + wt / 2.0, z(7.0 + wt / 2.0), 1.0, (z(13.0) - z(7.0)).signum(), h, wt);
+        kit::quoins(t, house.x1 - wt / 2.0, z(7.0 + wt / 2.0), -1.0, (z(13.0) - z(7.0)).signum(), h, wt);
         kit::gable_roof(t, house, h, 1.5, true, 0.4, Mat::Rubble);
         let floor = Rect::new(house.x0 + wt, za, house.x1 - wt, zb);
         t.decor([floor.x0, 0.0, floor.z0], [floor.x1, 0.03, floor.z1], Mat::Earth);

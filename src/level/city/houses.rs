@@ -554,7 +554,7 @@ fn house(b: &mut Builder, f: Frame, shops: bool, special: Shop, rng: &mut Rng, m
         let p = f.p(u, 0.0, v);
         let sx = if p.x > f.r.cx() { -1.0 } else { 1.0 };
         let sz = if p.z > f.r.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, h_front, OUTER_T);
+        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, sx, sz, h_front, OUTER_T);
     }
     // Навесы над лавками.
     let mut frng = Rng::new(if shape.seed != 0 { shape.seed.wrapping_mul(131) } else { (f.r.x0 * 7.0 + f.r.z0 * 131.0) as i32 as u32 } ^ 0x5eed);
@@ -945,7 +945,7 @@ fn townhouse(b: &mut Builder, f: Frame, shop: bool, rng: &mut Rng, mode: LotMode
         let p = f.p(u, 0.0, v);
         let sx = if p.x > f.r.cx() { -1.0 } else { 1.0 };
         let sz = if p.z > f.r.cz() { -1.0 } else { 1.0 };
-        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, h, OUTER_T);
+        kit::quoins(b, p.x + sx * OUTER_T / 2.0, p.z + sz * OUTER_T / 2.0, sx, sz, h, OUTER_T);
     }
     if shop {
         let cloth = [Mat::Canvas, Mat::Canvas, Mat::Rug, Mat::Felt, Mat::Cloth][frng.int(5)];

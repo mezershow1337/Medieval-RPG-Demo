@@ -320,6 +320,8 @@ fn slab_grave(b: &mut Builder, p: Vec2, rng: &mut Rng) {
     let base = Vec3::new(p.x, y, p.y);
     let m = b.mesh(Mat::Rubble);
     m.cuboid(base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
+    // Твердь под плитами: по могиле можно пройти, и трава не прорастает сквозь камень.
+    kit::hidden(b, base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.2, 0.5));
     let m = b.mesh(Mat::Limestone);
     let n = 3;
     for k in 0..n {
@@ -451,7 +453,7 @@ fn kleros(b: &mut Builder) {
         kit::wall_x(t, tw.x0, tw.x1, tw.z1 - 0.4, 0.8, 8.0, &[Op::Door { s: 3.6, w: 1.1, h: 2.1 }], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x0 + 0.4, 0.8, 8.0, &[], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x1 - 0.4, 0.8, 8.0, &[Op::Window { s: 3.6, w: 0.5, sill: 5.0, top: 5.9 }], Mat::Limestone);
-        kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, 8.0, 0.8);
+        kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, -1.0, -1.0, 8.0, 0.8);
         kit::hip_roof(t, tw, 8.0, 1.6, 0.3);
         for k in 0..3 {
             kit::pithos(t, Vec3::new(2.0 + k as f32 * 1.4, 0.0, 2.3), 1.4, 0.3);

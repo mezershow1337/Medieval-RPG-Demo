@@ -552,7 +552,7 @@ pub fn iron_yard(b: &mut Builder, f: super::houses::Frame) {
     kit::wall_z(b, st.z0 + 0.5, st.z1 - 0.5, st.x1 - 0.25, 0.5, sh, &[], Mat::Rubble);
     for (x, z) in [(st.x0, st.z0), (st.x1, st.z0)] {
         let sx = if x > st.cx() { -1.0 } else { 1.0 };
-        kit::quoins(b, x + sx * 0.25, z + 0.25, sh, 0.5);
+        kit::quoins(b, x + sx * 0.25, z + 0.25, sx, 1.0, sh, 0.5);
     }
     kit::gable_roof(b, st, sh, 1.1, false, 0.4, Mat::Rubble);
     let inside = st.inset(0.5);

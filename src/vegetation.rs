@@ -638,6 +638,11 @@ fn update_grass(
                 },
                 WindKind::Grass,
             ));
+            // Пучки в тени стены или дерева были чёрными: рассеянного света неба им, как и
+            // листве, добавляем (трава просвечивает).
+            if let Some(mut m) = foliage.get_mut(&h) {
+                m.extension.dir.w = 1.6;
+            }
             wind.0.push((h.clone(), WindKind::Grass));
             h
         })
