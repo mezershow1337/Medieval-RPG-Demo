@@ -474,7 +474,8 @@ fn wild_spot(rng: &mut Rng, level: &LevelColliders, center: Vec3, radius: f32) -
         let a = rng.f32() * std::f32::consts::TAU;
         let d = rng.range_f32(radius * 0.9, radius * 2.5 + 14.0);
         let (x, z) = (center.x + a.cos() * d, center.z + a.sin() * d);
-        if crate::level::inside_city(x, z) {
+        // Не в городе и не посреди дороги.
+        if crate::level::inside_city(x, z) || crate::level::roads::road_edge_distance(x, z) < 0.7 {
             continue;
         }
         let y = crate::level::ground_y(x, z);

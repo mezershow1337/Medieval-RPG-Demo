@@ -870,7 +870,8 @@ fn brigand_camps(b: &mut Builder) {
 
 // ---------------- травы ----------------
 
-/// Заросли лекарственных трав (см. [`places::herb_patches`]): у каждого вида — свой облик.
+/// Заросли лекарственных трав (см. [`places::herb_patches`]): травы — модели из Blender
+/// (tools/vegetation/blender_herbs.py, [`PlantKind::Herb`]); можжевельник и дуб — деревья.
 fn herbs(b: &mut Builder) {
     for (i, h) in places::herb_patches().iter().enumerate() {
         let mut rng = Rng::new(9000 + i as u32 * 31);
@@ -879,13 +880,45 @@ fn herbs(b: &mut Builder) {
             "quercus" => 4,
             "juniperus" => 7,
             "rosa" => 6,
-            _ => (h.radius * h.radius * 1.2) as usize + 6,
+            // Низкий чабрец и подорожник растут ковром — их больше.
+            "thymus" | "plantago" | "mentha" => (h.radius * h.radius * 2.2) as usize + 10,
+            // Густые кусты (шалфей, полынь, зверобой) — по 3–6 тыс. треугольников, их не больше прежнего.
+            _ => (h.radius * h.radius * 1.1) as usize + 6,
         };
         for _ in 0..n {
             let a = rng.range(0.0, TAU);
             let d = h.radius * rng.f().sqrt();
-            let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.03;
+            let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.02;
+            // По наезженной дороге травы не растут (заросли местами задевают обочину).
+            if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
+                continue;
+            }
             herb_plant(b, p, h.herb, &mut rng);
+        }
+    }
+}
+
+fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
+    match herb {
+        "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
+        "quercus" => {
+            if rng.chance(0.5) {
+                kit::oak(b, p, rng.range(6.0, 9.0), rng);
+            } else {
+                kit::shrub(b, p, 1.6);
+            }
+        }
+        _ => {
+            let Some(i) = crate::level::herb_index(herb) else { return };
+            let s = rng.range(0.75, 1.2);
+            let yaw = rng.range(0.0, TAU);
+            let v = rng.int(2) as u32;
+            let h = crate::level::HERBS[i].1 * s * if herb == "rosa" { 0.9 } else { 1.0 };
+            b.plant(PlantKind::Herb, p, h, yaw, i as u32 * 2 + v);
+            if herb == "rosa" {
+                // Колючий шиповник не пройти насквозь.
+                kit::hidden(b, p - Vec3::new(0.5, 0.0, 0.5), p + Vec3::new(0.5, h * 0.8, 0.5));
+            }
         }
     }
 }
@@ -926,98 +959,6 @@ fn mound(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat) {
         let up = Vec3::Y.cross(dir).cross(mid - root).normalize_or(Vec3::Y);
         m.beam(root, mid, w, 0.006, up);
         m.beam(mid, tip, w * 0.6, 0.005, up);
-    }
-}
-
-/// Розетка прикорневых листьев (подорожник).
-fn rosette(b: &mut Builder, p: Vec3, r: f32, rng: &mut Rng) {
-    let m = b.mesh(Mat::HerbGreen);
-    let n = 6;
-    let a0 = rng.range(0.0, TAU);
-    for k in 0..n {
-        let a = a0 + k as f32 / n as f32 * TAU;
-        m.obox(p + Vec3::new(a.cos() * r * 0.5, 0.03, a.sin() * r * 0.5), Vec3::new(r * 0.5, 0.01, r * 0.18), a);
-    }
-}
-
-fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
-    let s = rng.range(0.75, 1.25);
-    match herb {
-        "salvia" => {
-            mound(b, p, 0.35 * s, 0.45 * s, Mat::HerbSilver);
-            stems(b, p + Vec3::Y * 0.3 * s, 5, 0.4 * s, 0.15, Mat::PetalPurple, 0.04, rng);
-        }
-        "thymus" => {
-            mound(b, p, 0.28 * s, 0.12 * s, Mat::HerbGreen);
-            b.mesh(Mat::PetalPink).lathe(p + Vec3::Y * 0.06 * s, &[(0.0, 0.0), (0.24 * s, 0.02), (0.18 * s, 0.07 * s), (0.0, 0.09 * s)], 7);
-        }
-        "hypericum" => stems(b, p, 6, 0.6 * s, 0.12, Mat::PetalYellow, 0.05, rng),
-        "hyoscyamus" => {
-            mound(b, p, 0.32 * s, 0.3 * s, Mat::HerbGreen);
-            stems(b, p, 3, 0.7 * s, 0.1, Mat::PetalYellow, 0.06, rng);
-        }
-        "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
-        "artemisia" => {
-            mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbSilver);
-            stems(b, p, 4, 0.75 * s, 0.2, Mat::HerbSilver, 0.05, rng);
-        }
-        "achillea" => {
-            rosette(b, p, 0.18 * s, rng);
-            for _ in 0..3 {
-                let a = rng.range(0.0, TAU);
-                let top = p + Vec3::new(a.cos() * 0.08, 0.55 * s, a.sin() * 0.08);
-                b.mesh(Mat::HerbGreen).beam(p, top, 0.01, 0.01, Vec3::X);
-                b.mesh(Mat::PetalWhite).lathe(top, &[(0.0, 0.0), (0.1, 0.02), (0.09, 0.04), (0.0, 0.045)], 7);
-            }
-        }
-        "plantago" => {
-            rosette(b, p, 0.22 * s, rng);
-            stems(b, p, 3, 0.3 * s, 0.05, Mat::HerbGreen, 0.02, rng);
-        }
-        "rosa" => {
-            let h = 1.3 * s;
-            kit::shrub(b, p, h);
-            for _ in 0..10 {
-                let a = rng.range(0.0, TAU);
-                let y = rng.range(0.3, 0.9) * h;
-                let r = 0.8 * s * (1.0 - (y / h - 0.45).powi(2) * 1.6).max(0.3);
-                b.mesh(Mat::PetalPink).lathe(p + Vec3::new(a.cos() * r, y, a.sin() * r), &[(0.0, 0.0), (0.05, 0.02), (0.0, 0.04)], 5);
-            }
-            kit::hidden(b, p - Vec3::new(0.5, 0.0, 0.5), p + Vec3::new(0.5, h * 0.8, 0.5));
-        }
-        "malva" => {
-            mound(b, p, 0.25 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p, 4, 0.8 * s, 0.12, Mat::PetalPurple, 0.05, rng);
-        }
-        "papaver" => stems(b, p, 3, 0.5 * s, 0.08, Mat::PetalRed, 0.06, rng),
-        "mentha" => {
-            mound(b, p, 0.3 * s, 0.35 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.2, 4, 0.25 * s, 0.15, Mat::PetalPurple, 0.03, rng);
-        }
-        "rubia" => {
-            mound(b, p, 0.5 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.15, 5, 0.15 * s, 0.35, Mat::PetalYellow, 0.02, rng);
-        }
-        "isatis" => {
-            rosette(b, p, 0.2 * s, rng);
-            stems(b, p, 4, 1.0 * s, 0.1, Mat::PetalYellow, 0.12, rng);
-        }
-        "quercus" => {
-            if rng.chance(0.5) {
-                kit::oak(b, p, rng.range(6.0, 9.0), rng);
-            } else {
-                kit::shrub(b, p, 1.6);
-            }
-        }
-        "symphytum" => {
-            mound(b, p, 0.45 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.3, 4, 0.4 * s, 0.2, Mat::PetalPurple, 0.04, rng);
-        }
-        "inula" => {
-            mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p, 3, 1.6 * s, 0.15, Mat::PetalYellow, 0.09, rng);
-        }
-        _ => mound(b, p, 0.3 * s, 0.3 * s, Mat::HerbGreen),
     }
 }
 

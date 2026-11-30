@@ -113,6 +113,8 @@ pub enum Mat {
     PetalPurple,
     PetalWhite,
     PetalRed,
+    /// Розовые лепестки: прежние «шарики» шиповника и чабреца; теперь травы — модели (запас).
+    #[allow(dead_code)]
     PetalPink,
     /// Дублёная кожа: обувь, ремни, мехи.
     Leather,
@@ -196,6 +198,33 @@ pub enum PlantKind {
     Fir,
     /// Глыба известняка (фотоскан).
     Rock,
+    /// Лекарственная трава из `models/vegetation/herbs.glb` (tools/vegetation/blender_herbs.py):
+    /// вид — `variant / 2` по таблице [`HERBS`], вариант модели — `variant % 2`.
+    Herb,
+}
+
+/// Виды трав в `herbs.glb` (порядок — как SPECIES в blender_herbs.py) и высота модели, м.
+pub const HERBS: &[(&str, f32)] = &[
+    ("salvia", 0.55),
+    ("thymus", 0.14),
+    ("hypericum", 0.65),
+    ("hyoscyamus", 0.6),
+    ("artemisia", 0.8),
+    ("achillea", 0.5),
+    ("plantago", 0.3),
+    ("rosa", 1.5),
+    ("malva", 0.8),
+    ("papaver", 0.5),
+    ("mentha", 0.45),
+    ("rubia", 0.5),
+    ("isatis", 0.95),
+    ("symphytum", 0.8),
+    ("inula", 1.6),
+];
+
+/// Номер вида травы в [`HERBS`].
+pub fn herb_index(name: &str) -> Option<usize> {
+    HERBS.iter().position(|(n, _)| *n == name)
 }
 
 /// Где стоит растение: основание, высота (м), поворот и номер варианта модели.
