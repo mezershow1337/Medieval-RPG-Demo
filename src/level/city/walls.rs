@@ -210,7 +210,6 @@ fn straight_wall(b: &mut Builder, a: Vec2, c: Vec2, gates: &[f32], towers: &[f32
     let line = if along_x { a.y } else { a.x };
     let f = if along_x { kit::fx() } else { kit::fz() };
     let ops: Vec<Op> = gates.iter().map(|&s| Op::Arch { s, w: GATE_W, spring: 3.6 }).collect();
-    let o = if along_x { out.y } else { out.x };
     let p2 = |s: f32| if along_x { Vec2::new(s, line) } else { Vec2::new(line, s) };
     // Середины всех башен на этой стене: простых и воротных.
     let gate_tower = |g: f32, s: f32| g + s * (GATE_W / 2.0 + TOWER_ALONG / 2.0 + 0.3);
@@ -234,21 +233,12 @@ fn straight_wall(b: &mut Builder, a: Vec2, c: Vec2, gates: &[f32], towers: &[f32
             cur = r;
         }
     }
-    // Над воротами — площадка с зубцами и ворота: створки открыты внутрь.
+    // Над воротами — площадка с зубцами; в арке — дубовые ворота у наружной грани стены,
+    // распахнуты внутрь, в город (городские ворота не запирают: их закрыли бы только при осаде).
     for &g in gates {
-        let d_in = -o;
-        for s in [-1.0f32, 1.0] {
-            let hinge = p2(g + s * (GATE_W / 2.0 - 0.1));
-            let hinge = Vec3::new(hinge.x, 0.0, hinge.y) + Vec3::new(out.x, 0.0, out.y) * (-WALL_T / 2.0 + 0.1);
-            let leaf_dir = if along_x { Vec3::new(0.0, 0.0, d_in) } else { Vec3::new(d_in, 0.0, 0.0) };
-            let leaf_side = if along_x { Vec3::new(s, 0.0, 0.0) } else { Vec3::new(0.0, 0.0, s) };
-            let c = hinge + leaf_dir * 1.1 - leaf_side * 0.06 + Vec3::Y * 2.3;
-            let yaw = if along_x { std::f32::consts::FRAC_PI_2 } else { 0.0 };
-            b.mesh(Mat::Wood).obox(c, Vec3::new(1.1, 2.3, 0.07), yaw);
-            for y in [0.6, 2.3, 4.0] {
-                b.mesh(Mat::Iron).obox(c + Vec3::new(0.0, y - 2.3, 0.0) - leaf_side * 0.02, Vec3::new(1.05, 0.06, 0.08), yaw);
-            }
-        }
+        let out3 = Vec3::new(out.x, 0.0, out.y).normalize();
+        let at = p2(g);
+        gate(b, Vec3::new(at.x, 0.0, at.y) + out3 * (WALL_T / 2.0 - 0.75), along_x, GATE_W, 3.6, -out3, false);
         // Факелы снаружи и внутри.
         for side in [1.0f32, -1.0] {
             let p = p2(g + 3.2) + out * side * (WALL_T / 2.0 + 0.3);
@@ -324,4 +314,65 @@ fn stairs_to_walls(b: &mut Builder) {
     let z = -162.75;
     b.at(r.cx(), z);
     kit::stairs(b, Vec3::new(r.x0, 0.0, z), Vec3::X, 1.6, WALL_H, Mat::Limestone);
+}
+
+/// Насколько каменные откосы арки (`kit::wall`, `Op::Arch`) выступают в проём.
+const ARCH_JAMB: f32 = 0.14;
+
+/// Ворота в арке толстой стены: дубовая рама (колоды у откосов, перемычка у пят арки, над ней —
+/// глухой дощатый тимпан до свода), гнёзда засова в откосах и проём под две створки
+/// (`DoorSpec` с [`GateSpec`]: створки, засов и анимацию рисует клиент, `doors.rs`/`gates.rs`).
+/// `c` — середина порога на той глубине, где встанут створки; `width`, `spring` — как у арки.
+/// Створки ниже пят арки: распахнутые, они ложатся вдоль стен прохода, где свод уже низкий.
+pub fn gate(b: &mut Builder, c: Vec3, along_x: bool, width: f32, spring: f32, inward: Vec3, curfew: bool) {
+    use crate::level::{DoorSpec, GATE_BAR_OUT, GATE_BAR_Y, GATE_PLANK, GATE_POST, GateSpec};
+    let along = if along_x { Vec3::X } else { Vec3::Z };
+    let e = width / 2.0 - ARCH_JAMB;
+    let lintel = spring - 0.25;
+    let r = width / 2.0;
+    let boxed = |a: Vec3, b: Vec3| (a.min(b), a.max(b));
+    for s in [-1.0f32, 1.0] {
+        // Колода у откоса — на ней петли; заходит в каменный откос (без щели, где светит).
+        let (lo, hi) = boxed(c + along * s * (e - GATE_POST) - inward * 0.09, c + along * s * (r + 0.04) + inward * 0.09 + Vec3::Y * lintel);
+        b.solid_v((lo, hi), Mat::GateOak);
+        // Гнездо засова в откосе: тёмный квадрат на камне.
+        let bar = c + inward * (GATE_PLANK / 2.0 + GATE_BAR_OUT) + Vec3::Y * GATE_BAR_Y;
+        let (lo, hi) = boxed(bar + along * s * (e - 0.004) - inward * 0.11 - Vec3::Y * 0.125, bar + along * s * (e + 0.01) + inward * 0.11 + Vec3::Y * 0.125);
+        b.mesh(Mat::Soot).cuboid(lo, hi);
+    }
+    // Перемычка над створками (концы — в кладке под импостами).
+    let (lo, hi) = boxed(c - along * (r - 0.02) - inward * 0.1 + Vec3::Y * lintel, c + along * (r - 0.02) + inward * 0.1 + Vec3::Y * (lintel + 0.26));
+    b.solid_v((lo, hi), Mat::GateOak);
+    // Притвор снаружи под перемычкой: сомкнутые створки упираются в него верхом (створки ходят
+    // внутрь, распахнуть он не мешает), и над ними не светится щель.
+    let (lo, hi) = boxed(c - along * e - inward * (GATE_PLANK / 2.0 + 0.09) + Vec3::Y * (lintel - 0.12), c + along * e - inward * (GATE_PLANK / 2.0 + 0.003) + Vec3::Y * lintel);
+    b.mesh(Mat::GateOak).cuboid(lo, hi);
+    // Тимпан: глухой щит под сводом (полукруг арки на этой глубине) в два слоя досок,
+    // толщиной с перемычку. Тонкая доска пропускала в тень свода полоску солнца: смещение
+    // теней по нормали больше её толщины. Низ заходит в перемычку.
+    let base = lintel + 0.26;
+    let foot = base - 0.06;
+    let steps = 18;
+    let mut pts = vec![c + along * (r - 0.01) + Vec3::Y * foot];
+    for k in 0..=steps {
+        let a = std::f32::consts::PI * k as f32 / steps as f32;
+        let (u, y) = ((r - 0.01) * a.cos(), spring + (r - 0.01) * a.sin());
+        if y > base {
+            pts.push(c + along * u + Vec3::Y * y);
+        }
+    }
+    pts.push(c - along * (r - 0.01) + Vec3::Y * foot);
+    let m = b.mesh(Mat::GateOak);
+    for side in [-1.0f32, 1.0] {
+        let face: Vec<Vec3> = pts.iter().map(|p| *p + inward * side * 0.1).collect();
+        let uvs: Vec<Vec2> = face.iter().map(|p| Vec2::new(p.dot(along), p.y)).collect();
+        m.polygon(&face, &uvs, inward * side);
+    }
+    // Торец по дуге (прижат к своду).
+    for w in pts.windows(2) {
+        let n = ((w[0] + w[1]) / 2.0 - (c + Vec3::Y * spring)).normalize_or_zero();
+        m.quad([w[0] - inward * 0.1, w[1] - inward * 0.1, w[1] + inward * 0.1, w[0] + inward * 0.1], n);
+    }
+    kit::hidden(b, (c - along * r - inward * 0.05).min(c + along * r + inward * 0.05).with_y(base), (c - along * r - inward * 0.05).max(c + along * r + inward * 0.05).with_y(spring + r));
+    b.door(DoorSpec { center: c, along_x, width: 2.0 * e, height: lintel, wall_t: WALL_T, double: true, open: true, gate: Some(GateSpec { inward, curfew }), flip: false });
 }

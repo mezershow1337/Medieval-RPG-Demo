@@ -54,6 +54,7 @@ https://polyhaven.com/license): можно использовать, менят�
 | wood_c | [old_planks_02](https://polyhaven.com/a/old_planks_02) (Poly Haven, Rob Tuytel) | вариант досок: старые, с сучками |
 | snow | [Snow006](https://ambientcg.com/view?id=Snow006) | снег Главной гряды (скачан Blender'ом на ПК владельца) |
 | alprock | [Rock030](https://ambientcg.com/view?id=Rock030) | серая скала высокогорья (скачан Blender'ом на ПК владельца) |
+| gate | своя (Blender: tools/textures/blender_gate_oak.py); волокно — [Wood060](https://ambientcg.com/view?id=Wood060) | створки крепостных ворот: дубовые доски, кованые гвозди, ржавые потёки |
 
 `vegetation/seaweed_atlas.png` (цистозира, зостера, ульва, филлофора) отрендерен в Blender скриптом
 `tools/vegetation/blender_seaweed.py` и упакован `tools/vegetation/pack_seaweed_atlas.py`; вся

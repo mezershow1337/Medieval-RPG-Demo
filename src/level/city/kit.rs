@@ -195,7 +195,7 @@ fn opening(b: &mut Builder, f: WallFrame, o: Op, l: f32, r: f32, y0: f32, y1: f3
         Op::Door { h, w, .. } => {
             let top = (y0 + h).min(y1);
             // Створка: двустворчатые ворота и ставни лавок (широкие — открыты днём).
-            b.door(DoorSpec { center: f.p(o.s(), y0, dm), along_x: f.along_x, width: w, height: top - y0, wall_t: d1 - d0, double: w > 1.9, open: w > 2.5 });
+            b.door(DoorSpec { center: f.p(o.s(), y0, dm), along_x: f.along_x, width: w, height: top - y0, wall_t: d1 - d0, double: w > 1.9, open: w > 2.5, gate: None, flip: false });
             b.solid_v(f.bounds((l, r), (top, y1), (d0, d1)), mat);
             // Деревянная перемычка и каменные откосы.
             let (a, c) = f.bounds((l - 0.25, r + 0.25), (top - 0.02, top + 0.22), (d0 - 0.03, d1 + 0.03));
@@ -248,7 +248,7 @@ fn opening(b: &mut Builder, f: WallFrame, o: Op, l: f32, r: f32, y0: f32, y1: f3
                 let (a, c) = f.bounds((s - 0.16, s + 0.16), (sill, top), (d0 - 0.02, d1 + 0.02));
                 b.mesh(trim).cuboid(a, c);
             }
-            b.door(DoorSpec { center: f.p(o.s(), sill, dm), along_x: f.along_x, width: w, height: top - sill, wall_t: d1 - d0, double: false, open: false });
+            b.door(DoorSpec { center: f.p(o.s(), sill, dm), along_x: f.along_x, width: w, height: top - sill, wall_t: d1 - d0, double: false, open: false, gate: None, flip: false });
         }
         Op::Arch { w, spring, .. } => {
             let apex = (y0 + spring + w / 2.0).min(y1);

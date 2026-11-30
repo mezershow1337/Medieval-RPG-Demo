@@ -178,6 +178,11 @@ struct Accel {
 struct DoorFlags {
     first: usize,
     open: Vec<std::sync::atomic::AtomicBool>,
+    /// Открытые створки: коробки после закрытых (с индекса `leaf_first`), у каждой — номер двери;
+    /// мешают, только пока дверь открыта и створки навешены (у недостроенного дома их нет).
+    leaf_first: usize,
+    leaf_of: Vec<u32>,
+    leafless: Vec<std::sync::atomic::AtomicBool>,
     /// Тела жителей: коробки после дверей (с индекса `bodies_first`); погибший не мешает.
     bodies_first: usize,
     gone: Vec<std::sync::atomic::AtomicBool>,
@@ -238,10 +243,19 @@ impl LevelColliders {
 
     /// То же плюс переключаемые группы коробок: `(коробка, номер группы)`, групп — `groups`
     /// (все выключены, пока не включат [`LevelColliders::set_switch`]).
-    pub fn with_switches(mut boxes: Vec<Aabb>, ground: Option<HeightField>, doors: Vec<(Aabb, bool)>, bodies: Vec<Aabb>, switches: Vec<(Aabb, u32)>, groups: usize) -> Self {
+    pub fn with_switches(boxes: Vec<Aabb>, ground: Option<HeightField>, doors: Vec<(Aabb, bool)>, bodies: Vec<Aabb>, switches: Vec<(Aabb, u32)>, groups: usize) -> Self {
+        Self::with_leaves(boxes, ground, doors, Vec::new(), bodies, switches, groups)
+    }
+
+    /// То же плюс коробки открытых створок: `(коробка, номер двери)` — твёрдые, пока дверь открыта.
+    pub fn with_leaves(mut boxes: Vec<Aabb>, ground: Option<HeightField>, doors: Vec<(Aabb, bool)>, leaves: Vec<(Aabb, u32)>, bodies: Vec<Aabb>, switches: Vec<(Aabb, u32)>, groups: usize) -> Self {
         let first = boxes.len();
         let open = doors.iter().map(|(_, o)| std::sync::atomic::AtomicBool::new(*o)).collect();
+        let leafless = doors.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         boxes.extend(doors.iter().map(|(a, _)| *a));
+        let leaf_first = boxes.len();
+        let leaf_of = leaves.iter().map(|(_, d)| *d).collect();
+        boxes.extend(leaves.iter().map(|(a, _)| *a));
         let bodies_first = boxes.len();
         let gone = bodies.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         boxes.extend(bodies);
@@ -250,7 +264,7 @@ impl LevelColliders {
         boxes.extend(switches.iter().map(|(a, _)| *a));
         let switch_on = (0..groups).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let grid = Grid::build(&boxes);
-        LevelColliders(boxes, Accel { grid, ground: ground.map(std::sync::Arc::new), doors: std::sync::Arc::new(DoorFlags { first, open, bodies_first, gone, switch_first, switch_of, switch_on }) })
+        LevelColliders(boxes, Accel { grid, ground: ground.map(std::sync::Arc::new), doors: std::sync::Arc::new(DoorFlags { first, open, leaf_first, leaf_of, leafless, bodies_first, gone, switch_first, switch_of, switch_on }) })
     }
 
     /// Неподвижные коробки, которых нет в раскладке уровня, а ставятся позже (прилавки торговцев:
@@ -312,6 +326,21 @@ impl LevelColliders {
         (id < self.door_count()).then(|| self.0[self.1.doors.first + id])
     }
 
+    /// Коробки открытых створок двери (по месту, где створки встают, распахнувшись).
+    pub fn door_leaf_boxes(&self, id: usize) -> impl Iterator<Item = Aabb> + '_ {
+        let d = &self.1.doors;
+        let k0 = d.leaf_of.partition_point(|&x| (x as usize) < id);
+        let k1 = d.leaf_of.partition_point(|&x| (x as usize) <= id);
+        (k0..k1).map(move |k| self.0[d.leaf_first + k])
+    }
+
+    /// Створок нет (недостроенный дом): открытая дверь — пустой проём.
+    pub fn set_door_leafless(&self, id: usize, leafless: bool) {
+        if let Some(f) = self.1.doors.leafless.get(id) {
+            f.store(leafless, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Открывает или закрывает все двери сразу (для проверок проходимости).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_all_doors(&self, open: bool) {
@@ -348,8 +377,12 @@ impl LevelColliders {
                 let i = i as usize;
                 if i < doors.first {
                     true
-                } else if i < doors.bodies_first {
+                } else if i < doors.leaf_first {
                     !doors.open.get(i - doors.first).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                } else if i < doors.bodies_first {
+                    let id = doors.leaf_of[i - doors.leaf_first] as usize;
+                    let on = |v: &Vec<std::sync::atomic::AtomicBool>| v.get(id).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+                    on(&doors.open) && !on(&doors.leafless)
                 } else if i < doors.switch_first {
                     !doors.gone.get(i - doors.bodies_first).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
                 } else if let Some(g) = doors.switch_of.get(i - doors.switch_first) {

@@ -157,12 +157,21 @@ fn apply_switches(ui: &TownUi, level: &crate::collision::LevelColliders) {
 }
 
 /// Створки дверей недостроенных домов не рисуем.
-fn hide_unbuilt_doors(ui: Res<TownUi>, mut leaves: Query<(&crate::doors::DoorLeaf, &mut Visibility)>, mut done: Local<Vec<u8>>) {
+fn hide_unbuilt_doors(ui: Res<TownUi>, level: Option<Res<crate::collision::LevelColliders>>, mut leaves: Query<(&crate::doors::DoorLeaf, &mut Visibility)>, mut done: Local<Vec<u8>>) {
     if *done == ui.sites {
         return;
     }
     *done = ui.sites.clone();
     let cat = estates();
+    // Нет створок — нет и их коллизии.
+    if let Some(level) = level.as_deref() {
+        for (s, doors) in cat.site_doors.iter().enumerate() {
+            let built = ui.sites.get(s).copied().unwrap_or(0) >= SITE_DONE;
+            for d in doors {
+                level.set_door_leafless(*d as usize, !built);
+            }
+        }
+    }
     for (leaf, mut vis) in &mut leaves {
         for (s, doors) in cat.site_doors.iter().enumerate() {
             if doors.contains(&leaf.id) {

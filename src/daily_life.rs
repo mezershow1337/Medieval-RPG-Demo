@@ -992,6 +992,11 @@ impl Town {
         let (min, max) = nav_bounds(&residents);
         let level = crate::level::colliders(layout);
         level.set_all_doors(true);
+        // Сетка проходов — как будто створок нет: жители сами открывают двери, а полуметровые
+        // клетки иначе «теряют» узкий проём, к откосу которого прижата створка.
+        for d in 0..level.door_count() {
+            level.set_door_leafless(d, true);
+        }
         for i in 0..residents.len() {
             level.set_body_gone(i, true);
         }

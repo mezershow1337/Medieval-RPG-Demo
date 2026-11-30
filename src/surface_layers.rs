@@ -92,6 +92,8 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "snow", source: "Snow006", meters: 3.00, mean: [0.5659, 0.5725, 0.5763] },
     // 40 — серый сланец и известняк высокогорья: скалы Главной гряды
     Layer { name: "alprock", source: "Rock030", meters: 5.00, mean: [0.0784, 0.0733, 0.0616] },
+    // 41 — створки крепостных ворот: дубовые доски с коваными гвоздями и ржавыми потёками (своя, Blender: tools/textures/blender_gate_oak.py, волокно — Wood060)
+    Layer { name: "gate", source: "MrpgGateOak", meters: 1.20, mean: [0.1566, 0.1106, 0.0869] },
 ];
 
 pub const L_ASHLAR: u32 = 0;
@@ -135,3 +137,4 @@ pub const L_WOOD_B: u32 = 37;
 pub const L_WOOD_C: u32 = 38;
 pub const L_SNOW: u32 = 39;
 pub const L_ALPROCK: u32 = 40;
+pub const L_GATE: u32 = 41;

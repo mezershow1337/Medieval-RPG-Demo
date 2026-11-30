@@ -82,6 +82,11 @@ impl Locks {
         }
     }
 
+    /// Может ли житель открыть дверь: в купленный или снятый игроком дом без ключа не войти.
+    pub fn npc_may_open(&self, door: u32) -> bool {
+        !self.frozen.contains(&door) && !self.door_estate.get(&door).is_some_and(|e| self.allowed.contains_key(e))
+    }
+
     /// Сундук стоит в доме этого игрока (купленном, снятом или где он гость).
     pub fn own_container(&self, container: u32, player: u64) -> bool {
         self.container_estate.get(&container).and_then(|e| self.allowed.get(e)).is_some_and(|who| who.contains(&player))
@@ -420,6 +425,8 @@ fn apply_switches(tw: &TownWorld, level: &LevelColliders, locks: &mut Locks) {
     for (s, doors) in cat.site_doors.iter().enumerate() {
         let built = tw.towns.sites.get(s).copied().unwrap_or(0) >= SITE_DONE;
         for d in doors {
+            // Пока дом не достроен, створок нет: проём пустой.
+            level.set_door_leafless(*d as usize, !built);
             if !built {
                 locks.frozen.insert(*d);
                 level.set_door_open(*d as usize, true);
