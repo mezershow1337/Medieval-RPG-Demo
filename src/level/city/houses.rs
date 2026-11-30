@@ -1781,34 +1781,32 @@ fn pergola(b: &mut Builder, f: &Frame, u0: f32, u1: f32, v: f32, rng: &mut Rng) 
             kit::hidden(b, q - Vec3::new(0.06, 0.0, 0.06), q + Vec3::new(0.06, h, 0.06));
         }
     }
-    // Лоза: узловатый ствол вьётся по столбу.
+    // Лоза (модель из Blender, `tools/vegetation/blender_vine_arbor.py`): у каждого столба по
+    // кусту, то в одном ряду, то в другом. Штамб поднимается рядом со столбом, рукава и
+    // побеги лежат на жердях пологом, за краем свисают плети, грозди — сквозь просветы.
+    // Размеры беседки выше (столб 2,35, жерди через 0,45 на глубину 1,8) — те же, что в модели.
     let mut seed = Rng::new(((u0 * 53.0 + v * 29.0 + f.r.x0 * 7.0) as i32 as u32) ^ 0x71e5);
+    let along = (f.p(u0 + 1.0, 0.0, v) - f.p(u0, 0.0, v)).normalize_or_zero();
     for k in 0..=n {
-        if seed.chance(0.25) {
-            continue;
-        }
         let u = u0 + (u1 - u0) * k as f32 / n as f32;
-        let dv = if seed.chance(0.5) { 0.0 } else { deep };
-        let pts: Vec<Vec3> = (0..=6).map(|i| {
-            let t = i as f32 / 6.0;
-            let a = t * 5.0 + k as f32;
-            f.p(u + a.cos() * 0.07, t * (h + 0.05), v + dv + a.sin() * 0.07)
-        }).collect();
-        b.mesh(Mat::Timber).beam_path(&pts, 0.025, 0.025, Vec3::X);
-    }
-    // Шапка листвы: низкие неровные подушки внахлёст, местами свисают плети.
-    let leaves = b.mesh(Mat::Leaves);
-    let count = ((u1 - u0) * 1.6) as usize + 2;
-    for _ in 0..count {
-        let (u, dv) = (seed.range(u0 - 0.1, u1 + 0.1), seed.range(-0.1, deep + 0.1));
-        let r = seed.range(0.45, 0.8);
-        let top = seed.range(0.16, 0.3);
-        let p = f.p(u, h + 0.06, v + dv);
-        leaves.lathe(p, &[(0.0, -0.1), (r * 0.7, -0.08), (r, 0.02), (r * 0.8, top * 0.7), (r * 0.4, top), (0.0, top * 1.05)], 7);
-        if seed.chance(0.3) {
-            let q = f.p(u + seed.range(-0.3, 0.3), h - 0.35, v + dv + seed.range(-0.3, 0.3));
-            leaves.lathe(q, &[(0.0, -0.25), (0.12, -0.1), (0.16, 0.2), (0.0, 0.4)], 5);
-        }
+        let far = seed.chance(0.5);
+        let (dv, inward) = if far { (deep, -1.0) } else { (0.0, 1.0) };
+        let d = (f.p(u, 0.0, v + dv + inward) - f.p(u, 0.0, v + dv)).normalize_or_zero();
+        // Модель смотрит внутрь беседки своей осью −Z.
+        let yaw = (-d.x).atan2(-d.z);
+        let local_x = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+        let plus = local_x.dot(along) > 0.0;
+        // У крайних столбов — модель с короткой стороной наружу (там кончаются жерди).
+        let model = if k == 0 {
+            if plus { 2 } else { 3 }
+        } else if k == n {
+            if plus { 3 } else { 2 }
+        } else {
+            seed.int(2) as u32
+        };
+        // Во дворах — чёрный столовый виноград (белый снизу, против неба, выходил бледным пятном).
+        let variant = model | crate::vegetation::VINE_ARBOR | (255 << 8) | (1 << 24);
+        b.plant(super::super::PlantKind::Vine, f.p(u, 0.0, v + dv), 1.0, yaw, variant);
     }
     let _ = rng;
 }

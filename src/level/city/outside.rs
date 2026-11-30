@@ -19,6 +19,7 @@ pub(crate) mod mines;
 pub(crate) mod fishing;
 pub(crate) mod highlands;
 pub(crate) mod village;
+pub(crate) mod vineyard;
 
 const ROAD_W: f32 = 4.0;
 
@@ -453,26 +454,9 @@ fn memorial_chapel(b: &mut Builder, c: Vec2) {
 /// Клер — надел херсонесского земледельца: виноградники за низкими каменными оградами
 /// и усадьба с оборонительной башней, давильней, пифосами и жилым домом.
 fn kleros(b: &mut Builder) {
-    // Виноградники: участки по 40 × 28 м.
-    let mut rng = Rng::new(2050);
-    for (px, pz) in [(-262.0f32, 232.0f32), (-218.0, 232.0), (-174.0, 232.0), (-262.0, 264.0), (-218.0, 264.0)] {
-        let plot = Rect::new(px, pz, px + 40.0, pz + 28.0);
-        b.at(plot.cx(), plot.cz());
-        low_wall(b, Vec2::new(plot.x0, plot.z0), Vec2::new(plot.x1, plot.z0));
-        low_wall(b, Vec2::new(plot.x0, plot.z1), Vec2::new(plot.x1 - 4.0, plot.z1));
-        low_wall(b, Vec2::new(plot.x0, plot.z0), Vec2::new(plot.x0, plot.z1));
-        low_wall(b, Vec2::new(plot.x1, plot.z0), Vec2::new(plot.x1, plot.z1));
-        let mut z = plot.z0 + 2.0;
-        while z < plot.z1 - 1.5 {
-            let mut x = plot.x0 + 2.0;
-            while x < plot.x1 - 2.0 {
-                let x1 = (x + 9.0).min(plot.x1 - 2.0);
-                kit::vine_row(b, g(x, z), g(x1, z), rng.range(1.1, 1.4));
-                x = x1 + 1.5;
-            }
-            z += 2.4;
-        }
-    }
+    // Виноградник (участки, плантажные стенки, лозы на кольях) и давильня перед усадьбой.
+    vineyard::vineyard(b);
+    vineyard::winery_build(b);
     // Усадьба.
     let f = KLEROS_FARM;
     let y = terrace(b, kleros_yard().inset(-0.6), Mat::Rubble);
@@ -511,8 +495,7 @@ fn kleros(b: &mut Builder) {
         let mut rr = Rng::new(31);
         extras(t, Rect::new(8.6, 10.6, 14.75, 15.4), L::Kitchen, &["Корзина с припасами"], &[(Role::Housewife, Vec3::new(11.5, 0.0, 12.6), Vec3::new(10.5, 0.0, 13.6))], &mut rr);
         extras(t, Rect::new(1.0, 7.5, 7.5, 9.5), L::Household, &[], &[(Role::Farmer, Vec3::new(5.0, 0.0, 8.5), Vec3::new(10.0, 0.0, 3.5))], &mut rr);
-        // Давильня, пифосы для сусла, ручная мельница, поленница.
-        kit::wine_press(t, Rect::new(9.0, 2.0, 12.0, 5.0));
+        // Пифосы для сусла, ручная мельница, поленница (давильня — за воротами, `vineyard`).
         for k in 0..4 {
             kit::pithos(t, Vec3::new(16.5 + k as f32 * 1.2, 0.0, 2.0), 1.3, 0.6);
         }

@@ -1184,23 +1184,16 @@ pub fn shrub(b: &mut Builder, p: Vec3, h: f32) {
 
 /// Виноградная лоза на шпалере (беседка во дворе или ряд в винограднике).
 pub fn vine_row(b: &mut Builder, a: Vec3, c: Vec3, h: f32) {
-    let len = a.distance(c);
-    let n = (len / 1.6).ceil() as usize;
-    let dir = (c - a) / n as f32;
-    let m = b.mesh(Mat::Wood);
-    for k in 0..=n {
-        let p = a + dir * k as f32;
-        m.beam(p, p + Vec3::Y * h, 0.03, 0.03, Vec3::X);
-    }
-    m.beam(a + Vec3::Y * h, c + Vec3::Y * h, 0.01, 0.01, Vec3::Y);
-    // Лоза — кусты-модели с листвой (как на шпалерах усадьбы), по одному между столбами:
-    // раньше здесь были гладкие зелёные «шапки», висевшие под проволокой.
-    // Шаг — как у шпалер усадьбы (2–2,6 м): кусты смыкаются кронами, а растений не слишком много.
-    let along = (c - a).normalize_or_zero();
-    let mut t = 0.7;
-    while t < len - 0.3 {
-        shrub(b, a + along * t, h * 1.15);
-        t += 2.3;
+    // Лозы на кольях (модель куста — `PlantKind::Vine`, см. outside/vineyard.rs). Высота по
+    // земле: точки ряда в городе лежат на полу двора (y задан), за стенами — по рельефу.
+    let len = a.xz().distance(c.xz());
+    let n = (len / 1.5).floor() as usize + 1;
+    let scale = ((h - 0.1) / super::outside::vineyard::VINE_TIE).clamp(0.8, 1.15);
+    for k in 0..n {
+        let t = if n > 1 { k as f32 / (n - 1) as f32 } else { 0.5 };
+        let p = a.lerp(c, t);
+        let f = ((p.x * 12.9898 + p.z * 78.233).sin() * 43758.547).fract().abs();
+        super::outside::vineyard::vine_at(b, p, scale * (0.94 + 0.1 * f), f * TAU, (f * 97.0) as u32 % 3, f > 0.5, 255, 0, 1);
     }
 }
 

@@ -63,6 +63,7 @@ mod mining;
 mod mining_client;
 mod mining_net;
 mod mining_server;
+mod vineyard_client;
 mod loot_client;
 mod loot_net;
 mod loot_server;

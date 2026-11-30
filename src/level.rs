@@ -26,6 +26,9 @@ mod zfight;
 pub use places::*;
 /// Полуширина главной улицы Херсона.
 pub const MAIN_STREET_HALF: f32 = city::MAIN_HALF;
+/// Виноградник клера и давильня (точки для `vineyard_client`).
+pub(crate) use city::outside::vineyard;
+pub(crate) use city::outside::{kleros_floor, kleros_yard};
 pub use spawns::{SpawnChoice, pick_spawn, spawn_spot, spawn_spots};
 pub use terrain::{PORT_SHIFT, SHORE_Y, WATER_Y, city_distance as city_wall_distance, fbm, ground_y, height_at, height_lod, inside_city, mesh_y};
 
@@ -36,7 +39,7 @@ pub fn road_distance(x: f32, z: f32) -> f32 {
 
 /// Голая земля без травы: кострища и натоптанные тропы рудника, площадка порта под обрывом.
 pub fn bare_ground(x: f32, z: f32) -> bool {
-    city::outside::mines::bare_ground(Vec2::new(x, z)) || terrain::port_ground(x, z)
+    city::outside::mines::bare_ground(Vec2::new(x, z)) || terrain::port_ground(x, z) || city::outside::vineyard::bare(Vec2::new(x, z))
 }
 
 use crate::collision::{Aabb, HeightField, LevelColliders};
@@ -208,6 +211,10 @@ pub enum PlantKind {
     /// Лекарственная трава из `models/vegetation/herbs.glb` (tools/vegetation/blender_herbs.py):
     /// вид — `variant / 2` по таблице [`HERBS`], вариант модели — `variant % 2`.
     Herb,
+    /// Виноградная лоза на колу. `variant`: биты 0–1 — модель, бит 2 — сорт (0 — чёрный,
+    /// 1 — белый), биты 8–15 — ряд в очереди сбора (255 — не на клере), 16–23 — лоза в ряду,
+    /// 24–31 — лоз в ряду (см. `vineyard_client`).
+    Vine,
 }
 
 /// Виды трав в `herbs.glb` (порядок — как SPECIES в blender_herbs.py) и высота модели, м.
