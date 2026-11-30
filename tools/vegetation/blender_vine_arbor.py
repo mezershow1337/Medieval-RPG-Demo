@@ -230,7 +230,11 @@ def canopy_leaves(rnd, shoots, phase, lod, xmin, xmax):
                     nrm = (out * 0.75 + Z * 0.35).normalized()
                 else:
                     up = (side_dir * sgn * 0.8 + d * 0.25 + Z * rnd.uniform(0.25, 0.7)).normalized()
-                    nrm = (Z * 0.85 + side_dir * sgn * 0.25).normalized()
+                    # Нормаль — к небу с разбросом: иначе весь полог освещён одинаково, и сверху
+                    # он читается ровной зелёной плитой, а не листвой.
+                    az = rnd.uniform(0, math.tau)
+                    tilt = rnd.uniform(0.15, 0.75)
+                    nrm = (Z + Vector((math.cos(az), math.sin(az), 0.0)) * tilt + side_dir * sgn * 0.2).normalized()
                 if hanging:
                     side = up.cross(out).normalized()
                     side = Quaternion(up, rnd.uniform(-0.4, 0.4)) @ side
