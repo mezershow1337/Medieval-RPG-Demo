@@ -271,7 +271,7 @@ def clusters(rnd, shoots, phase):
     return out[:7]
 
 
-def fruit_mesh(name, rnd, spots, phase, lod):
+def fruit_mesh(name, rnd, spots, phase, lod, stalk=0.03):
     bm = bmesh.new()
     # Первый слой UV уходит в TEXCOORD_0, второй — в TEXCOORD_1: шейдер листвы ждёт ветер во
     # втором канале (без него конвейер не собирается и кадр не рисуется до конца).
@@ -283,7 +283,7 @@ def fruit_mesh(name, rnd, spots, phase, lod):
         length = rnd.uniform(0.13, 0.19)
         width = length * rnd.uniform(0.5, 0.62)
         # Плодоножка.
-        top = p - Vector((0, 0, 0.03))
+        top = p - Vector((0, 0, stalk))
         if lod == 0:
             # Плодоножка — от узла побега до плеч грозди (иначе гроздь висит в воздухе).
             st = bt.Branch([p + Vector((0, 0, 0.012)), top - Vector((0, 0, 0.012))], [0.0042, 0.0034], 3)

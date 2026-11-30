@@ -46,7 +46,12 @@ const TREES: &[(PlantKind, &str, u32)] = &[
     (PlantKind::Shrub, "shrub", 3),
     (PlantKind::Fir, "fir", 3),
     (PlantKind::Vine, "vine", 3),
+    // Лоза на беседке во дворе (`pergola` в houses.rs): 0, 1 — у среднего столба, 2 и 3 — у крайних.
+    (PlantKind::Vine, "vine_arbor", 4),
 ];
+
+/// Бит варианта лозы: куст на беседке (модель `vine_arbor_{variant & 3}`), а не на колу.
+pub const VINE_ARBOR: u32 = 8;
 
 /// Фотосканы камней (Poly Haven, CC0), `models/rocks/<id>.glb`.
 const ROCKS: &[&str] = &["rock_07", "rock_09", "stone_01", "namaqualand_boulder_02", "rock_face_01"];
@@ -222,6 +227,8 @@ struct TreeModel {
     imp: Option<Handle<Mesh>>,
     /// Грозди лозы (ближний и дальний LOD).
     fruit: Option<(Handle<Mesh>, Handle<Mesh>)>,
+    /// Номер модели лозы на беседке (`vine_arbor_N`).
+    arbor: Option<u32>,
     bark: Handle<FoliageMaterial>,
     leaf: Handle<FoliageMaterial>,
     imp_mat: Handle<FoliageMaterial>,
@@ -536,6 +543,7 @@ fn spawn_plants(
         models.entry(*kind).or_default().push(TreeModel {
             kind: *kind,
             height,
+            arbor: id.strip_prefix("vine_arbor_").and_then(|n| n.parse().ok()),
             lod0: (b0, l0),
             lod1: (b1, l1),
             imp,
@@ -599,8 +607,20 @@ fn spawn_plants(
             continue;
         }
         let Some(list) = models.get(&plant.kind).filter(|l| !l.is_empty()) else { continue };
-        let model = if plant.kind == PlantKind::Vine { plant.variant & 3 } else { plant.variant };
-        let m = &list[model as usize % list.len()];
+        let m = if plant.kind == PlantKind::Vine {
+            // Беседочная лоза — только своя модель (у крайнего столба короткая сторона должна
+            // прийтись на конец жердей); кустов на колу три, их выбирают по кругу.
+            if plant.variant & VINE_ARBOR != 0 {
+                let Some(m) = list.iter().find(|m| m.arbor == Some(plant.variant & 3)) else { continue };
+                m
+            } else {
+                let staked = list.iter().filter(|m| m.arbor.is_none());
+                let Some(m) = staked.clone().nth((plant.variant & 3) as usize % staked.count().max(1)) else { continue };
+                m
+            }
+        } else {
+            &list[plant.variant as usize % list.len()]
+        };
         // У лозы `height` — масштаб модели: подвязка побегов должна прийтись на верх кола.
         let (s, height) = if plant.kind == PlantKind::Vine { (plant.height, plant.height * m.height) } else { (plant.height / m.height, plant.height) };
         // Высокая ель стройнее низкой: растёт вверх, а не вширь.
