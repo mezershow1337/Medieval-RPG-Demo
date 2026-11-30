@@ -540,8 +540,9 @@ fn spring(b: &mut Builder) {
 /// прежние гранёные «шары» на столбе.
 fn willow(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = (rng.range(0.0, TAU), (rng.range(0.0, 3.0)) as u32);
-    b.plant(PlantKind::Oak, p - Vec3::Y * 0.15, h * 1.35, yaw, v);
-    kit::hidden(b, p - Vec3::new(0.3, 0.2, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3));
+    if b.plant(PlantKind::Oak, p - Vec3::Y * 0.15, h * 1.35, yaw, v) {
+        kit::hidden(b, p - Vec3::new(0.3, 0.2, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3));
+    }
 }
 
 // ---------------- готское селение ----------------
@@ -1195,8 +1196,9 @@ fn wilderness(b: &mut Builder, roads: &[Vec<Vec2>]) {
             let q = g(p.x, p.y) - Vec3::Y * 0.15;
             // Каждая четвёртая ель — великан: бор с ровной кромкой издали похож на забор.
             let h = 9.0 + size * 8.5 + if variant % 4 == 0 { 3.0 + size * 5.0 } else { 0.0 };
-            b.plant(PlantKind::Fir, q, h, yaw, variant);
-            b.invisible.push(Aabb::new(q - Vec3::new(0.25, 0.0, 0.25), q + Vec3::new(0.25, h * 0.5, 0.25)));
+            if b.plant(PlantKind::Fir, q, h, yaw, variant) {
+                b.invisible.push(Aabb::new(q - Vec3::new(0.25, 0.0, 0.25), q + Vec3::new(0.25, h * 0.5, 0.25)));
+            }
         }
         z += 7.0;
     }
@@ -1390,3 +1392,4 @@ fn camp_forge(b: &mut Builder, r: Rect, name: &'static str) {
         kit::forge_set(t, name, Vec3::new(l.x0 + 1.3, 0.0, l.cz() + 0.15), Vec3::X, true);
     });
 }
+

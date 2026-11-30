@@ -1044,23 +1044,26 @@ fn look_of(rng: &mut Rng, draws: usize) -> (f32, u32) {
 /// Инжир (смоковница) — обычное дерево херсонесских дворов.
 pub fn fig_tree(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = look_of(rng, 16);
-    b.plant(PlantKind::Fig, p, h, yaw, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.18, 0.0, 0.18), p + Vec3::new(0.18, h * 0.5, 0.18)));
+    if b.plant(PlantKind::Fig, p, h, yaw, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.18, 0.0, 0.18), p + Vec3::new(0.18, h * 0.5, 0.18)));
+    }
 }
 
 /// Кипарис.
 pub fn cypress(b: &mut Builder, p: Vec3, h: f32) {
     let v = ((p.x * 7.3 + p.z * 3.1).abs() as u32) % 16;
-    b.plant(PlantKind::Cypress, p, h, (p.x * 0.37 + p.z * 0.11) % TAU, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.6, 0.3)));
+    if b.plant(PlantKind::Cypress, p, h, (p.x * 0.37 + p.z * 0.11) % TAU, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.6, 0.3)));
+    }
 }
 
 /// Можжевельник высокий (Juniperus excelsa) — кустарник или невысокое дерево крымских склонов.
 pub fn juniper(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let n = 3 + rng.int(3);
     let (yaw, v) = look_of(rng, 3 * n);
-    b.plant(PlantKind::Juniper, p, h, yaw, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.5, 0.25)));
+    if b.plant(PlantKind::Juniper, p, h, yaw, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.5, 0.25)));
+    }
 }
 
 /// Крымская сосна.
@@ -1068,19 +1071,18 @@ pub fn pine(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = look_of(rng, 3);
     // В бору сосны стройные, конусом, с хвоей до земли (три из четырёх); старые одиночные —
     // зонтиком. Вид берём из номера варианта — лишних чисел из `rng` не тянем.
-    if v % 4 != 0 {
-        b.plant(PlantKind::Fir, p, h * 1.3, yaw, v / 4 + v);
-    } else {
-        b.plant(PlantKind::Pine, p, h, yaw, v);
+    let grown = if v % 4 != 0 { b.plant(PlantKind::Fir, p, h * 1.3, yaw, v / 4 + v) } else { b.plant(PlantKind::Pine, p, h, yaw, v) };
+    if grown {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.6, 0.25)));
     }
-    b.invisible.push(Aabb::new(p - Vec3::new(0.25, 0.0, 0.25), p + Vec3::new(0.25, h * 0.6, 0.25)));
 }
 
 /// Дуб пушистый (предгорья).
 pub fn oak(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     let (yaw, v) = look_of(rng, 17);
-    b.plant(PlantKind::Oak, p, h, yaw, v);
-    b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3)));
+    if b.plant(PlantKind::Oak, p, h, yaw, v) {
+        b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3)));
+    }
 }
 
 /// Кочан в розетке листьев (капуста, свёкла, салат): округлая голова, вокруг неё три листа
