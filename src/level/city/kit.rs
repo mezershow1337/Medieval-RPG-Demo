@@ -617,6 +617,93 @@ pub fn pithos(b: &mut Builder, p: Vec3, h: f32, buried: f32) {
     }
 }
 
+/// Сетка поверхности по двум параметрам: `pt(i, j)` — точка (i по кругу или вдоль, j — по
+/// высоте), нормали — по соседям (гладко). `inward` — лицом внутрь.
+pub fn grid_shell(m: &mut MeshBuilder, na: usize, nh: usize, inward: bool, pt: &dyn Fn(usize, usize) -> Vec3, uv: &dyn Fn(usize, usize) -> Vec2) {
+    let mut ids = vec![vec![0u32; nh + 1]; na + 1];
+    for i in 0..=na {
+        for j in 0..=nh {
+            let c = pt(i, j);
+            let du = pt((i + 1).min(na), j) - pt(i.saturating_sub(1), j);
+            let dv = pt(i, (j + 1).min(nh)) - pt(i, j.saturating_sub(1));
+            let mut n = dv.cross(du).normalize_or(Vec3::Y);
+            if inward {
+                n = -n;
+            }
+            ids[i][j] = m.vert(c, n, uv(i, j));
+        }
+    }
+    for i in 0..na {
+        for j in 0..nh {
+            let (q0, q1, q2, q3) = (ids[i][j], ids[i + 1][j], ids[i + 1][j + 1], ids[i][j + 1]);
+            if inward {
+                m.index_tri(q0, q1, q2);
+                m.index_tri(q0, q2, q3);
+            } else {
+                m.index_tri(q0, q2, q1);
+                m.index_tri(q0, q3, q2);
+            }
+        }
+    }
+}
+
+/// Сохнущее бельё, перекинутое через верёвку или жердь от `p0` до `p1`: полотно сложено
+/// пополам через верёвку (сзади короткий конец, спереди длинный), внизу расходится складками,
+/// край неровный. `n` — сторона «лица». Плоские прямоугольники издали читались красными и
+/// синими кубами. Иногда это туника: рукава свисают по бокам, по полотну — две полосы-клавы
+/// (крашеная шерсть), как носили в VI веке.
+pub fn laundry(b: &mut Builder, mat: Mat, p0: Vec3, p1: Vec3, drop: f32, n: Vec3, seed: u32) {
+    let mut rng = Rng::new(seed.wrapping_mul(2654435761) ^ 0x1A0D);
+    let w = p0.distance(p1);
+    if w < 0.05 {
+        return;
+    }
+    let along = (p1 - p0) / w;
+    let n = (n - along * n.dot(along)).with_y(0.0).normalize_or(Vec3::X);
+    let ph = rng.range(0.0, TAU);
+    let folds = (w / 0.2).max(1.5);
+    let tunic = mat == Mat::Canvas && w > 0.32 && rng.chance(0.4);
+    let (cols, rows) = (((w / 0.07) as usize).clamp(4, 14), 5usize);
+    let wave = move |u: f32, v: f32| 0.022 * v * (u * TAU * folds * 0.5 + ph).sin() + 0.008 * (u * 17.0 + ph * 2.0).sin() * v;
+    // Длинный конец спереди и короткий сзади; край внизу чуть неровный.
+    let front = move |u: f32, v: f32| -> Vec3 {
+        let hem = 1.0 + 0.05 * (u * 9.0 + ph).sin();
+        let top = p0 + along * (u * w);
+        top - Vec3::Y * (v * drop * hem) + n * (0.005 + wave(u, v)) + along * (0.015 * v * (u - 0.5))
+    };
+    let back = move |u: f32, v: f32| -> Vec3 {
+        let top = p0 + along * (u * w);
+        top - Vec3::Y * (v * drop * 0.38 * (1.0 + 0.08 * (u * 6.0 + ph).cos())) - n * (0.005 + 0.6 * wave(u, v))
+    };
+    let uvs = move |i: usize, j: usize| Vec2::new(i as f32 / cols as f32 * w, j as f32 / rows as f32 * drop);
+    for layer in [&front as &dyn Fn(f32, f32) -> Vec3, &back] {
+        let pt = |i: usize, j: usize| layer(i as f32 / cols as f32, j as f32 / rows as f32);
+        let m = b.mesh(mat);
+        grid_shell(m, cols, rows, false, &pt, &uvs);
+        grid_shell(m, cols, rows, true, &pt, &uvs);
+    }
+    if tunic {
+        // Клавы: две узкие полосы от плеч вниз по лицевой стороне.
+        let stripe = if rng.chance(0.6) { Mat::Rug } else { Mat::Cloth };
+        for c in [0.3f32, 0.7] {
+            let pts: Vec<Vec3> = (0..=rows).map(|j| front(c, j as f32 / rows as f32 * 0.92) + n * 0.004).collect();
+            b.mesh(stripe).beam_path(&pts, 0.018, 0.0015, n);
+        }
+        // Рукава свисают по бокам от плеч.
+        for (edge, out) in [(p0, -along), (p1, along)] {
+            let len = drop * 0.42;
+            let sl = |i: usize, j: usize| -> Vec3 {
+                let (u, v) = (i as f32 / 3.0, j as f32 / 3.0);
+                edge + out * (0.03 + 0.1 * v) - Vec3::Y * (v * len) + along * 0.0 + n * (0.006 + 0.03 * u - 0.015)
+            };
+            let sv = |i: usize, j: usize| Vec2::new(i as f32 * 0.1, j as f32 * 0.1);
+            let m = b.mesh(mat);
+            grid_shell(m, 3, 3, false, &sl, &sv);
+            grid_shell(m, 3, 3, true, &sl, &sv);
+        }
+    }
+}
+
 /// Кувшин/горшок (мелкая посуда на полках и столах).
 pub fn jug(b: &mut Builder, p: Vec3, h: f32, mat: Mat) {
     let r = h * 0.35;
@@ -1078,27 +1165,167 @@ pub fn chest_body(b: &mut Builder, p: Vec3, along_x: bool) {
     }
 }
 
-/// Полка у стены с посудой: `r` — прямоугольник полки (узкий), `levels` ярусов.
+/// Стеллаж: четыре стойки, полки из досок, по бокам — перекладины; на полках товар по роду
+/// `wares`: `Canvas` — свитки (стопками) и кодексы, `Ceramic` — кувшины, стопки мисок,
+/// горшки с крышками, `Leather` — сложенные кожи и сумы, прочее — сосуды из этого материала.
+/// Раньше на всех полках стояли одинаковые «кувшины», и свитки в библиотеке были белыми
+/// сосудами.
 pub fn shelf(b: &mut Builder, r: Rect, levels: usize, rng: &mut Rng, wares: Mat) {
-    b.invisible.push(Aabb::new(r.min3(0.0), r.max3(0.4 + 0.5 * levels as f32)));
+    let top = 0.4 + 0.5 * levels as f32;
+    b.invisible.push(Aabb::new(r.min3(0.0), r.max3(top)));
     let along_x = r.w() > r.d();
-    for k in 0..levels {
-        let y = 0.4 + 0.5 * k as f32;
-        b.mesh(Mat::Wood).cuboid(r.min3(y - 0.04), r.max3(y));
-        let len = if along_x { r.w() } else { r.d() };
-        let n = (len / 0.22) as usize;
-        for i in 0..n {
-            if rng.chance(0.25) {
-                continue;
-            }
-            let t = (i as f32 + 0.5) / n as f32;
-            let p = if along_x { Vec3::new(r.x0 + r.w() * t, y, r.cz()) } else { Vec3::new(r.cx(), y, r.z0 + r.d() * t) };
-            jug(b, p, rng.range(0.14, 0.3), wares);
+    let (len, depth) = if along_x { (r.w(), r.d()) } else { (r.d(), r.w()) };
+    let at = |t: f32, dd: f32, y: f32| if along_x { Vec3::new(r.x0 + t, y, r.z0 + dd) } else { Vec3::new(r.x0 + dd, y, r.z0 + t) };
+    let along = if along_x { Vec3::X } else { Vec3::Z };
+    let across = if along_x { Vec3::Z } else { Vec3::X };
+    let m = b.mesh(Mat::Wood);
+    for (t, dd) in [(0.0, 0.0), (len, 0.0), (0.0, depth), (len, depth)] {
+        let c = at(t.clamp(0.025, len - 0.025), dd.clamp(0.025, depth - 0.025), 0.0);
+        m.cuboid(c - Vec3::new(0.025, 0.0, 0.025), c + Vec3::new(0.025, top + 0.02, 0.025));
+    }
+    // Длинный стеллаж делится на пролёты: промежуточные стойки спереди и сзади полок
+    // (полки прибиты к ним), иначе четырёхметровые доски висели без опоры.
+    let bays = (len / 1.0).round().max(1.0) as usize;
+    for k in 1..bays {
+        let t = len * k as f32 / bays as f32;
+        for (d0, d1) in [(-0.04, 0.0), (depth, depth + 0.04)] {
+            let (a, c) = (at(t - 0.025, d0, 0.0), at(t + 0.025, d1, top + 0.02));
+            m.cuboid(a.min(c), a.max(c));
         }
     }
-    let m = b.mesh(Mat::Wood);
-    for (x, z) in [(r.x0, r.z0), (r.x1, r.z1)] {
-        m.cuboid(Vec3::new(x - 0.03, 0.0, z - 0.03), Vec3::new(x + 0.03, 0.4 + 0.5 * levels as f32, z + 0.03));
+    for k in 0..levels {
+        let y = 0.4 + 0.5 * k as f32;
+        m.cuboid(r.min3(y - 0.035), r.max3(y));
+        // Бортик сзади и перекладины по бокам — полки держатся, а не висят на двух стойках.
+        let (b0, b1) = (at(0.03, depth - 0.02, y), at(len - 0.03, depth - 0.02, y));
+        m.beam_along(b0 + Vec3::Y * 0.05, b1 + Vec3::Y * 0.05, 0.012, 0.03, Vec3::Y);
+        for t in [0.025, len - 0.025] {
+            m.beam_along(at(t, 0.02, y + 0.2), at(t, depth - 0.02, y + 0.2), 0.012, 0.012, Vec3::Y);
+        }
+    }
+    m.cuboid(r.min3(top - 0.02), r.max3(top + 0.01));
+    for k in 0..levels {
+        let y = 0.4 + 0.5 * k as f32;
+        let mut t = 0.08;
+        while t < len - 0.1 {
+            if rng.chance(0.15) {
+                t += 0.18;
+                continue;
+            }
+            let p = at(t, depth * 0.5, y);
+            let used = match wares {
+                Mat::Canvas => {
+                    if rng.chance(0.25) {
+                        // Кодекс плашмя: кожаный переплёт, обрез страниц.
+                        let (w, h, th) = (rng.range(0.16, 0.22), (depth - 0.08).min(0.26), rng.range(0.04, 0.07));
+                        let c = p + along * (w * 0.5);
+                        let half = (along * (w * 0.5) + across * (h * 0.5)).abs();
+                        let inset = Vec3::new(0.008, 0.0, 0.008);
+                        let lm = b.mesh(Mat::Leather);
+                        lm.cuboid(c - half, c + half + Vec3::Y * 0.008);
+                        lm.cuboid(c - half + Vec3::Y * (th - 0.008), c + half + Vec3::Y * th);
+                        // Корешок — по ближнему к началу полки краю.
+                        let sp = c - along * (w * 0.5);
+                        lm.cuboid(sp - (across * (h * 0.5)).abs(), sp + (across * (h * 0.5)).abs() + along.abs() * 0.01 + Vec3::Y * th);
+                        b.mesh(Mat::Canvas).cuboid(c - half + inset + Vec3::Y * 0.008, c + half - inset + Vec3::Y * (th - 0.008));
+                        w + 0.04
+                    } else {
+                        // Стопка свитков поперёк полки: торцы с деревянными навершиями.
+                        let n = 2 + rng.int(3) as usize;
+                        let rr = rng.range(0.022, 0.034);
+                        let ln = (depth - 0.06).min(rng.range(0.24, 0.32));
+                        let mut placed = 0.0f32;
+                        for row in 0..2usize {
+                            let cnt = if row == 0 { n } else { n.saturating_sub(1) };
+                            for i in 0..cnt {
+                                let x = t + rr + (i as f32 + row as f32 * 0.5) * rr * 2.05;
+                                let c = at(x, depth * 0.5, y + rr + row as f32 * rr * 1.7);
+                                let a0 = c - across * (ln * 0.5);
+                                let a1 = c + across * (ln * 0.5);
+                                rod(b, Mat::Canvas, a0, a1, rr, 9);
+                                for (e, s) in [(a0, -1.0f32), (a1, 1.0)] {
+                                    rod(b, Mat::Wood, e, e + across * (s * 0.02), rr * 0.45, 6);
+                                }
+                                placed = placed.max(x + rr - t);
+                            }
+                        }
+                        placed + 0.03
+                    }
+                }
+                Mat::Ceramic => match rng.int(4) {
+                    0 => {
+                        super::cozy::bowl_stack(b, p + along * 0.1, 2 + rng.int(4) as usize);
+                        0.22
+                    }
+                    1 => {
+                        super::cozy::lidded_pot(b, p + along * 0.1);
+                        0.22
+                    }
+                    _ => {
+                        let h = rng.range(0.14, 0.3);
+                        jug(b, p + along * (h * 0.35), h, Mat::Ceramic);
+                        h * 0.7 + 0.06
+                    }
+                },
+                Mat::Leather => {
+                    // Сложенные кожи стопкой.
+                    let (w, n) = (rng.range(0.25, 0.4), 2 + rng.int(3) as usize);
+                    for i in 0..n {
+                        let c0 = at(t, 0.04, y + 0.002 + i as f32 * 0.035);
+                        let c1 = at(t + w, depth - 0.04, y);
+                        let rr = Rect::new(c0.x.min(c1.x), c0.z.min(c1.z), c0.x.max(c1.x), c0.z.max(c1.z));
+                        pillow(b, Mat::Leather, rr.inset(0.01 * i as f32), y + i as f32 * 0.035, 0.032);
+                    }
+                    w + 0.05
+                }
+                _ => {
+                    let h = rng.range(0.14, 0.3);
+                    jug(b, p + along * (h * 0.35), h, wares);
+                    h * 0.7 + 0.06
+                }
+            };
+            t += used.max(0.1);
+        }
+    }
+}
+
+/// Круглый стержень (свиток, навершие, прут) от `a` до `c`, с торцами.
+pub fn rod(b: &mut Builder, mat: Mat, a: Vec3, c: Vec3, r: f32, sides: usize) {
+    let len = a.distance(c);
+    if len < 1e-3 {
+        return;
+    }
+    let d = (c - a) / len;
+    let up = if d.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let s = d.cross(up).normalize();
+    let w = s.cross(d);
+    let m = b.mesh(mat);
+    let ids: Vec<(u32, u32)> = (0..=sides)
+        .map(|k| {
+            let ang = TAU * k as f32 / sides as f32;
+            let dir = s * ang.cos() + w * ang.sin();
+            let v = ang * r;
+            (m.vert(a + dir * r, dir, Vec2::new(0.0, v)), m.vert(c + dir * r, dir, Vec2::new(len, v)))
+        })
+        .collect();
+    for k in 0..sides {
+        let ((a0, b0), (a1, b1)) = (ids[k], ids[k + 1]);
+        m.index_tri(a0, b0, b1);
+        m.index_tri(a0, b1, a1);
+    }
+    for (e, out) in [(a, -d), (c, d)] {
+        let cv = m.vert(e, out, Vec2::ZERO);
+        let rim: Vec<u32> = (0..=sides).map(|k| {
+            let ang = TAU * k as f32 / sides as f32;
+            m.vert(e + (s * ang.cos() + w * ang.sin()) * r, out, Vec2::new(ang.cos() * r, ang.sin() * r))
+        }).collect();
+        for k in 0..sides {
+            if out.dot(d) > 0.0 {
+                m.index_tri(cv, rim[k + 1], rim[k]);
+            } else {
+                m.index_tri(cv, rim[k], rim[k + 1]);
+            }
+        }
     }
 }
 
@@ -1317,17 +1544,182 @@ fn chain_link(b: &mut Builder, c: Vec3, turn: bool) {
     b.mesh(Mat::Iron).beam_path(&pts, 0.004, 0.004, n);
 }
 
-/// Хлебная печь — глиняный купол (как танур/подовая печь) с устьем.
-pub fn bread_oven(b: &mut Builder, p: Vec3, r: f32) {
-    hidden(b, Vec3::new(p.x - r * 0.75, 0.0, p.z - r * 0.75), Vec3::new(p.x + r * 0.75, r * 1.1, p.z + r * 0.75));
-    let prof: Vec<(f32, f32)> = (0..=8).map(|k| {
-        let a = k as f32 / 8.0 * FRAC_PI_2;
-        (a.cos() * r, 0.35 + a.sin() * r * 0.85)
+/// Хлебная печь во дворе: на бутовом подиуме с плитой — глиняный купол ручной лепки (не
+/// точёный, с подтёками обмазки), спереди арка устья с закопчённым сводом и тёмным нутром,
+/// наверху дымник. У устья — зола, рядом прислонены лопата для хлеба и глиняная заслонка.
+/// Белое гладкое «яйцо» без устья было пустышкой. `out` — куда смотрит устье.
+pub fn bread_oven(b: &mut Builder, p: Vec3, r: f32, out: Vec3) {
+    let out = out.with_y(0.0).normalize_or(Vec3::X);
+    let side = Vec3::Y.cross(out);
+    let ph = (p.x * 3.7 + p.z * 1.3).sin() * 3.0;
+    let plinth_h = 0.55;
+    let half = r * 0.98;
+    // Спереди подиум длиннее: рабочий уступ перед устьем, куда выгребают золу.
+    let ledge = 0.22;
+    hidden(b, Vec3::new(p.x - half - ledge, p.y, p.z - half - ledge), Vec3::new(p.x + half + ledge, p.y + plinth_h + r * 0.85, p.z + half + ledge));
+    // Подиум: бутовая кладка и известняковая плита сверху с напуском.
+    let corners = |h: f32, e: f32| {
+        let f = half + e + ledge;
+        [p - out * (half + e) - side * (half + e), p + out * f - side * (half + e), p + out * f + side * (half + e), p - out * (half + e) + side * (half + e)].map(|q| q + Vec3::Y * h)
+    };
+    {
+        let m = b.mesh(Mat::Rubble);
+        let lo = corners(0.0, 0.0);
+        let hi = corners(plinth_h - 0.07, 0.0);
+        for k in 0..4 {
+            let (a, c) = (lo[k], lo[(k + 1) % 4]);
+            let (a2, c2) = (hi[k], hi[(k + 1) % 4]);
+            let n = (c - a).cross(Vec3::Y).normalize_or(Vec3::X);
+            m.quad([a, c, c2, a2], n);
+        }
+        let m = b.mesh(Mat::Limestone);
+        let top = corners(plinth_h, 0.04);
+        let low = corners(plinth_h - 0.07, 0.04);
+        m.quad(top, Vec3::Y);
+        for k in 0..4 {
+            let n = (top[(k + 1) % 4] - top[k]).cross(Vec3::Y).normalize_or(Vec3::X);
+            m.quad([low[k], low[(k + 1) % 4], top[(k + 1) % 4], top[k]], n);
+        }
+    }
+    // Купол: обмазка из глины с соломой, чуть кривой; к макушке — дымник. Сдвинут назад,
+    // чтобы спереди уместилось выступающее устье.
+    let base = p + Vec3::Y * plinth_h - out * 0.08;
+    let (rd, hd) = (r * 0.83, r * 0.76);
+    let segs = 28;
+    let rows = 9;
+    let dome = move |a: f32, t: f32| -> Vec3 {
+        let wob = 1.0 + 0.035 * (3.0 * a + ph).sin() + 0.02 * (5.0 * a + ph * 1.7).sin() * t;
+        let e = t * 0.94 * FRAC_PI_2;
+        let rr = rd * e.cos() * wob + 0.03 * (1.0 - t);
+        let yy = hd * e.sin() * (1.0 + 0.03 * (2.0 * a + ph).cos());
+        Vec3::new(a.cos() * rr, yy, a.sin() * rr)
+    };
+    let m = b.mesh(Mat::PlasterOchre);
+    grid_shell(m, segs, rows, false, &|i, j| base + dome(TAU * i as f32 / segs as f32, j as f32 / rows as f32), &|i, j| Vec2::new(i as f32 / segs as f32 * TAU * rd, (rows - j) as f32 / rows as f32 * hd * 1.4));
+    // Дымник: глиняное горлышко с закопчённым краем.
+    let top_r = rd * (0.94 * FRAC_PI_2).cos();
+    let top_y = hd * (0.94 * FRAC_PI_2).sin();
+    b.mesh(Mat::PlasterOchre).lathe(base + Vec3::Y * (top_y - 0.03), &[(top_r + 0.02, 0.0), (0.09, 0.07), (0.085, 0.12)], 12);
+    b.mesh(Mat::Soot).lathe_arc(base + Vec3::Y * (top_y + 0.09), &[(0.085, 0.03), (0.06, -0.12)], 0.0, TAU, 10, true);
+    b.mesh(Mat::Coals).disc(base + Vec3::Y * (top_y - 0.03), 0.06, 8, true);
+    // Устье: короткий выступающий «козырёк» из обмазки; свод внутри закопчён, в глубине —
+    // тёмный под с углями. Задняя стенка лежит чуть перед куполом (с запасом на его кривизну),
+    // так обмазка купола не закрывает проём.
+    let (aw, ah) = (0.24f32, 0.34f32);
+    let front = base + out * (rd + 0.2);
+    let inside = base + out * (rd * 0.75);
+    let arch = |c: Vec3, w: f32, h: f32, s: f32| -> Vec3 {
+        let a = s * std::f32::consts::PI;
+        let (x, y) = if a < 0.0 { (0.0, 0.0) } else { (a.cos(), a.sin()) };
+        c + side * (x * w) + Vec3::Y * (h - w + y * w).max(0.0)
+    };
+    // Точка задней стенки за вершиной `q` лицевой арки: по глубине купола на её высоте.
+    let back_of = |q: Vec3| -> Vec3 {
+        let rel = q - base;
+        let (x, y) = (rel.dot(side), rel.y);
+        let e = (y / (hd * 0.97)).clamp(0.0, 0.999).asin();
+        let rr = rd * 1.06 * e.cos() + 0.03;
+        let d = (rr * rr - x * x).max(0.0).sqrt() + 0.008;
+        base + side * x + Vec3::Y * y + out * d
+    };
+    let n = 10;
+    {
+        let m = b.mesh(Mat::PlasterOchre);
+        // Лицевое кольцо арки (толщина 9 см).
+        for k in 0..n {
+            let (s0, s1) = (k as f32 / n as f32, (k + 1) as f32 / n as f32);
+            let (i0, i1) = (arch(front, aw, ah, s0), arch(front, aw, ah, s1));
+            let (o0, o1) = (arch(front, aw + 0.09, ah + 0.09, s0), arch(front, aw + 0.09, ah + 0.09, s1));
+            m.quad([o0, o1, i1, i0], out);
+            // Наружная поверхность козырька — уходит в купол.
+            let (b0, b1) = (arch(inside, aw + 0.09, ah + 0.09, s0), arch(inside, aw + 0.09, ah + 0.09, s1));
+            let up = ((o0 + o1) * 0.5 - (front + Vec3::Y * (ah - aw))).normalize_or(Vec3::Y);
+            m.quad([b0, b1, o1, o0], up);
+        }
+        // Щёки арки до плиты.
+        for sgn in [-1.0f32, 1.0] {
+            let (i0, o0) = (front + side * (sgn * aw), front + side * (sgn * (aw + 0.09)));
+            let (i1, o1) = (i0 + Vec3::Y * (ah - aw), o0 + Vec3::Y * (ah - aw));
+            m.quad([o0, i0, i1, o1], out);
+            let (bo0, bo1) = (inside + side * (sgn * (aw + 0.09)), inside + side * (sgn * (aw + 0.09)) + Vec3::Y * (ah - aw));
+            m.quad([bo0, o0, o1, bo1], side * sgn);
+        }
+    }
+    {
+        // Туннель устья одной гладкой сеткой: правая щека, свод, левая щека — сажа.
+        // Отдельные квады со своими нормалями расходились при сдвиге по глубине, светились щели.
+        let path = |i: usize| -> Vec3 {
+            match i {
+                0 => front + side * aw,
+                i if i == n + 2 => front - side * aw,
+                i => arch(front, aw, ah, (i - 1) as f32 / n as f32),
+            }
+        };
+        let m = b.mesh(Mat::Soot);
+        grid_shell(m, n + 2, 1, true, &|i, j| if j == 0 { path(i) } else { back_of(path(i)) }, &|i, j| Vec2::new(i as f32 * 0.08, j as f32 * 0.2));
+        // Под устья — закопчённая плита до самой задней стенки (по тем же точкам, что и туннель).
+        let floor = |i: usize, j: usize| -> Vec3 {
+            let q = path(i).with_y(front.y);
+            (if j == 0 { q } else { back_of(q) }) + Vec3::Y * 0.008
+        };
+        grid_shell(m, n + 2, 1, false, &floor, &|i, j| Vec2::new(i as f32 * 0.06, j as f32 * 0.2));
+        // Копоть над устьем: полоса по краю кольца и на козырьке сверху.
+        let m = b.mesh(Mat::Soot);
+        let ring = |j: usize, s: f32| -> Vec3 {
+            match j {
+                // С запасом в сантиметр: обмазку сдвиг против мерцания выносит вперёд, и
+                // копоть в 3 мм пряталась под ней.
+                0 => arch(front + out * 0.012, aw + 0.055, ah + 0.055, s),
+                1 => arch(front + out * 0.012, aw + 0.102, ah + 0.102, s),
+                _ => arch(front - out * 0.09, aw + 0.103, ah + 0.103, s),
+            }
+        };
+        grid_shell(m, n, 2, false, &|i, j| ring(j, i as f32 / n as f32), &|i, j| Vec2::new(i as f32 * 0.08, j as f32 * 0.04));
+        // Задняя стенка: угли и темнота в глубине — сеткой по кривизне купола, иначе
+        // выпуклая обмазка пробивала плоскую стенку посередине.
+        let m = b.mesh(Mat::Coals);
+        let rws = 4usize;
+        // Колонки стенки — по тем же точкам кромки, что и свод туннеля: иначе между ними
+        // светились щели.
+        let wall = |i: usize, j: usize| -> Vec3 {
+            let q = path(i);
+            back_of(q.with_y(front.y + (q.y - front.y) * j as f32 / rws as f32))
+        };
+        grid_shell(m, n + 2, rws, false, &wall, &|i, j| Vec2::new(i as f32 * 0.06, j as f32 * 0.08));
+    }
+    // На уступе перед устьем — зола; у подиума — лопата для хлеба и глиняная заслонка.
+    let mut rng = Rng::new(((p.x * 11.0 + p.z * 5.0) as i32 as u32) ^ 0x0E77);
+    let ash = p + Vec3::Y * (plinth_h + 0.004) + out * (half + ledge * 0.45);
+    let mt = b.mesh(Mat::Soot);
+    let pts: Vec<Vec3> = (0..14).map(|k| {
+        let a = k as f32 / 14.0 * TAU;
+        ash + (out * a.cos() * 0.06 + side * a.sin() * 0.15) * rng.range(0.45, 1.1)
     }).collect();
-    let mut full = vec![(r, 0.0)];
-    full.extend(prof);
-    b.mesh(Mat::Plaster).lathe(p, &full, 12);
-    b.mesh(Mat::Coals).cuboid(p + Vec3::new(r - 0.05, 0.3, -0.2), p + Vec3::new(r + 0.02, 0.7, 0.2));
+    for k in 0..14 {
+        mt.tri(ash + Vec3::Y * 0.004, pts[(k + 1) % 14], pts[k], Vec3::Y);
+    }
+    // Лопата прислонена к подиуму сбоку: лопасть стоит на земле, черенок лежит на ребре
+    // плиты и торчит вверх рядом с куполом, не касаясь его.
+    let dir = (side + out * 0.6).normalize();
+    let d_edge = (half + 0.04) / dir.dot(side);
+    let edge = p + dir * d_edge + Vec3::Y * (plinth_h + 0.02);
+    let foot = p + dir * (d_edge + 0.32) + Vec3::Y * 0.015;
+    let ax = (edge - foot).normalize();
+    let top = foot + ax * 1.55;
+    pole(b, foot + ax * 0.36, top, 0.018);
+    {
+        let m = b.mesh(Mat::Wood);
+        let across = ax.cross(dir).normalize_or(Vec3::X);
+        let nrm = across.cross(ax).normalize_or(dir);
+        let w = across * 0.14;
+        let th = nrm * 0.008;
+        let b1 = foot + ax * 0.38;
+        m.quad([foot - w + th, foot + w + th, b1 + w * 0.6 + th, b1 - w * 0.6 + th], nrm);
+        m.quad([foot - w - th, b1 - w * 0.6 - th, b1 + w * 0.6 - th, foot + w - th], -nrm);
+    }
+    // Заслонка — круглая глиняная плита с ручкой, лежит у подиума.
+    let lid = p + out * (half + ledge + 0.32) - side * (half * 0.45);
+    b.mesh(Mat::PlasterOchre).lathe(lid, &[(0.0, 0.0), (0.23, 0.0), (0.24, 0.025), (0.2, 0.04), (0.04, 0.04), (0.035, 0.09), (0.0, 0.1)], 12);
 }
 
 /// Устье цистерны: круглый каменный венец, внутри — тёмная вода.
@@ -1641,67 +2033,94 @@ pub fn oak(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
     b.invisible.push(Aabb::new(p - Vec3::new(0.3, 0.0, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3)));
 }
 
-/// Кочан в розетке листьев (капуста, свёкла, салат): округлая голова, вокруг неё три листа
-/// чашей и пять отогнутых наружу, разной длины. `turn` — поворот розетки, у каждого кочана свой.
-/// Треугольников ~270: огородов много, а кадр должен держать 60 FPS.
+/// Огородное растение из Blender (tools/models/blender_crops.py → assets/models/crops/crops.bin):
+/// меш в своих осях (Y вверх, основание в нуле), у листьев в UV метка жилок для шейдера.
+struct CropMesh {
+    name: String,
+    pos: Vec<Vec3>,
+    nrm: Vec<Vec3>,
+    uv: Vec<Vec2>,
+    idx: Vec<u32>,
+}
+
+fn crop_meshes() -> &'static [CropMesh] {
+    static MESHES: std::sync::OnceLock<Vec<CropMesh>> = std::sync::OnceLock::new();
+    MESHES.get_or_init(|| {
+        let data: &[u8] = include_bytes!("../../../assets/models/crops/crops.bin");
+        let mut at = 4usize;
+        let u32_at = |at: &mut usize| {
+            let v = u32::from_le_bytes(data[*at..*at + 4].try_into().unwrap());
+            *at += 4;
+            v
+        };
+        let f32_at = |at: &mut usize| {
+            let v = f32::from_le_bytes(data[*at..*at + 4].try_into().unwrap());
+            *at += 4;
+            v
+        };
+        assert_eq!(&data[..4], b"CROP");
+        let n = u32_at(&mut at);
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let len = data[at] as usize;
+            at += 1;
+            let name = String::from_utf8_lossy(&data[at..at + len]).into_owned();
+            at += len;
+            let (nv, ni) = (u32_at(&mut at) as usize, u32_at(&mut at) as usize);
+            let (mut pos, mut nrm, mut uv) = (Vec::with_capacity(nv), Vec::with_capacity(nv), Vec::with_capacity(nv));
+            for _ in 0..nv {
+                let mut f = [0f32; 8];
+                for x in &mut f {
+                    *x = f32_at(&mut at);
+                }
+                pos.push(Vec3::new(f[0], f[1], f[2]));
+                nrm.push(Vec3::new(f[3], f[4], f[5]));
+                uv.push(Vec2::new(f[6], f[7]));
+            }
+            let idx = (0..ni).map(|_| u32_at(&mut at)).collect();
+            out.push(CropMesh { name, pos, nrm, uv, idx });
+        }
+        out
+    })
+}
+
+/// Ставит растение `name_v` (вариант по `turn`) в точку `p`: масштаб по осям, поворот `turn`.
+fn place_crop(b: &mut Builder, mat: Mat, name: &str, p: Vec3, scale: Vec3, turn: f32) {
+    let v = if ((turn * 7.31).sin() * 43758.547).fract().abs() < 0.5 { 0 } else { 1 };
+    let full = format!("{name}_{v}");
+    let Some(c) = crop_meshes().iter().find(|c| c.name == full) else { return };
+    let rot = Quat::from_rotation_y(turn);
+    let inv = Vec3::ONE / scale.max(Vec3::splat(1e-3));
+    let m = b.mesh(mat);
+    let mut first = None;
+    for i in 0..c.pos.len() {
+        let q = p + rot * (c.pos[i] * scale);
+        let n = (rot * (c.nrm[i] * inv)).normalize_or(Vec3::Y);
+        let id = m.vert(q, n, c.uv[i]);
+        first.get_or_insert(id);
+    }
+    let o = first.unwrap_or(0);
+    for t in c.idx.chunks_exact(3) {
+        m.index_tri(o + t[0], o + t[1], o + t[2]);
+    }
+}
+
+/// Капуста (у ромеев VI века — листовая «крамбе», кочанной ещё не знали): кочерыжка, розетка
+/// больших волнистых листьев, внутренние стоят чашей. Модель из Blender, два варианта; у листьев
+/// жилки и светлый черешок (шейдер по UV). `tall` вытягивает растение вверх. Сизые сорта —
+/// `Mat::HerbSilver`. Раньше кочан собирался из угловатых пластин — издали «бумажные» лопасти.
 pub fn cabbage(b: &mut Builder, mat: Mat, p: Vec3, s: f32, tall: f32, turn: f32) {
-    let m = b.mesh(mat);
-    let (r, h) = (0.125 * s, 0.2 * s * tall);
-    let head: Vec<(f32, f32)> = (0..=5)
-        .map(|k| {
-            let t = k as f32 / 5.0 * std::f32::consts::PI;
-            (r * t.sin().max(0.0), 0.025 * s + h * 0.5 * (1.0 - t.cos()))
-        })
-        .collect();
-    m.lathe(p, &head, 8);
-    // Листья чашей: прижаты к голове, верх чуть отходит.
-    for k in 0..3 {
-        let a = turn + 0.5 + k as f32 * TAU / 3.0;
-        let cup = [(0.05 * s, 0.02 * s), (0.15 * s, 0.09 * s * tall), (0.165 * s, 0.19 * s * tall), (0.14 * s, 0.26 * s * tall)];
-        // Кончик листа уже основания: с ровным срезом лист выглядел бумажной лопастью.
-        for inward in [false, true] {
-            m.lathe_arc(p, &cup[..3], a - 0.75, a + 0.75, 2, inward);
-            m.lathe_arc(p, &cup[2..], a - 0.42, a + 0.42, 2, inward);
-        }
-    }
-    // Наружные листья: лежат розеткой, через один короче и ниже.
-    for k in 0..5 {
-        let f = ((turn * 7.3 + k as f32 * 2.1).sin() * 0.5 + 0.5) * 0.3;
-        let a = turn + k as f32 * TAU / 5.0 + f;
-        let (len, lift) = if k % 2 == 0 { (1.0 + f * 0.4, 1.0) } else { (0.82, 0.55 + f) };
-        let leaf = [(0.05 * s, 0.012), (0.16 * s * len, 0.035 * s * lift), (0.25 * s * len, 0.1 * s * lift * tall), (0.31 * s * len, 0.19 * s * lift * tall)];
-        for inward in [false, true] {
-            m.lathe_arc(p, &leaf[..3], a - 0.5, a + 0.5, 2, inward);
-            m.lathe_arc(p, &leaf[2..], a - 0.27, a + 0.27, 1, inward);
-        }
-    }
+    place_crop(b, mat, "krambe", p, Vec3::new(s, s * tall, s), turn);
 }
 
-/// Перья лука-порея и чеснока: пучок узких листьев веером, кончики отгибаются.
+/// Лук-порей и чеснок: белый ложный стебель и веер сложенных по жилке перьев, концы поникают.
 pub fn leek(b: &mut Builder, mat: Mat, p: Vec3, s: f32, turn: f32) {
-    let m = b.mesh(mat);
-    for k in 0..5 {
-        let f = (turn * 5.1 + k as f32 * 1.7).sin() * 0.5 + 0.5;
-        let a = turn + k as f32 * TAU / 5.0 + f * 0.6;
-        let h = (0.3 + 0.16 * f) * s;
-        let blade = [(0.006, 0.0), (0.03 * s, h * 0.45), (0.075 * s, h * 0.85), (0.14 * s, h * (0.98 - 0.12 * f))];
-        m.lathe_arc(p, &blade, a - 0.22, a + 0.22, 1, false);
-        m.lathe_arc(p, &blade, a - 0.22, a + 0.22, 1, true);
-    }
+    place_crop(b, mat, "prason", p, Vec3::splat(s * 0.95), turn);
 }
 
-/// Кустик зелени (мята, шалфей, салат): низкая пышная розетка листьев в два яруса.
+/// Кустик зелени (салат, мангольд, мята): низкая розетка морщинистых листьев по спирали.
 pub fn herb(b: &mut Builder, mat: Mat, p: Vec3, s: f32, turn: f32) {
-    let m = b.mesh(mat);
-    for k in 0..7 {
-        let f = (turn * 4.3 + k as f32 * 2.3).sin() * 0.5 + 0.5;
-        let a = turn + k as f32 * TAU / 7.0 + f * 0.4;
-        let up = if k % 2 == 0 { 1.0 } else { 1.7 };
-        let reach = if k % 2 == 0 { 1.0 } else { 0.6 };
-        let leaf = [(0.015, 0.01), (0.08 * s * reach, 0.05 * s * up), (0.15 * s * reach, 0.09 * s * up), (0.2 * s * reach, (0.08 + 0.03 * f) * s * up)];
-        m.lathe_arc(p, &leaf, a - 0.36, a + 0.36, 1, false);
-        m.lathe_arc(p, &leaf, a - 0.36, a + 0.36, 1, true);
-    }
+    place_crop(b, mat, "greens", p, Vec3::splat(s), turn);
 }
 
 /// Куст шибляка (шиповник, боярышник, держидерево) — без коллизии.

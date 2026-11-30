@@ -39,7 +39,7 @@ impl Surface {
         Some(match mat {
             Cobble | Stone | DarkStone | Floor | Trim | Paving | Limestone | Rubble | Plaster | Brick | OpusMixtum | Marble | Mosaic | Signinum | Gold | Iron | Bronze | Coals | Ochre | Glass | Bedrock | Limonite | Shingle | Limewash | PlasterOchre | PlasterRose => Surface::Stone,
             Wood | Timber | Bread | Wicker | Icon => Surface::Wood,
-            Earth | Soot => Surface::Dirt,
+            Earth | Soot | Tilled => Surface::Dirt,
             Grass | Terrain | Leaves | Conifer | HerbGreen | HerbSilver | PetalYellow | PetalPurple | PetalWhite | PetalRed | PetalPink | Thatch => Surface::Grass,
             Rug | Cloth | Felt | Canvas | Sacking | Banner | Leather | Rope => Surface::Cloth,
             Tile | Roof | Ceramic => Surface::Tile,

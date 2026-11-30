@@ -105,11 +105,7 @@ pub struct GroundView {
 
 #[derive(Resource)]
 struct LootAssets {
-    corpse_body: Handle<Mesh>,
-    corpse_head: Handle<Mesh>,
     blood: Handle<Mesh>,
-    corpse_mat: Handle<StandardMaterial>,
-    corpse_empty_mat: Handle<StandardMaterial>,
     blood_mat: Handle<StandardMaterial>,
     /// Светящийся круг под ценной вещью и его материалы по качеству.
     halo: Handle<Mesh>,
@@ -137,11 +133,7 @@ fn setup_loot_assets(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, m
     let halo_mat = Quality::ALL.iter().map(|q| glow_mat(&mut materials, *q, 0.12, [0.0, 0.0, 0.6, 1.0, 1.6, 2.4][q.index()])).collect();
     let beam_mat = Quality::ALL.iter().map(|q| glow_mat(&mut materials, *q, 0.25, 3.0)).collect();
     commands.insert_resource(LootAssets {
-        corpse_body: meshes.add(Capsule3d::new(0.28, 1.0)),
-        corpse_head: meshes.add(Sphere::new(0.2)),
         blood: meshes.add(Cylinder::new(0.75, 0.01)),
-        corpse_mat: materials.add(StandardMaterial { base_color: Color::srgb(0.42, 0.42, 0.45), metallic: 0.6, perceptual_roughness: 0.45, ..default() }),
-        corpse_empty_mat: materials.add(StandardMaterial { base_color: Color::srgb(0.25, 0.24, 0.24), perceptual_roughness: 0.9, ..default() }),
         blood_mat: materials.add(StandardMaterial { base_color: Color::srgb(0.25, 0.02, 0.02), perceptual_roughness: 0.3, ..default() }),
         halo: meshes.add(Circle::new(0.32)),
         halo_mat,
@@ -185,7 +177,6 @@ fn receive_loot(
     models: Res<ItemModels>,
     mut corpses: Query<(&mut CorpseView, Option<&Children>)>,
     mut pending: ResMut<PendingCorpses>,
-    mut mats: Query<&mut MeshMaterial3d<StandardMaterial>>,
     time: Res<Time>,
     mut grab: ResMut<crate::props_client::PropGrab>,
     mut motions: Query<&mut crate::props_client::PropMotion>,
@@ -228,17 +219,12 @@ fn receive_loot(
                     continue;
                 }
                 let pos: Vec3 = pos.into();
-                let mat = if empty { assets.corpse_empty_mat.clone() } else { assets.corpse_mat.clone() };
+                let name_for_body = name.clone();
                 let e = commands
                     .spawn((CorpseView { id, name, empty }, Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)), Visibility::default()))
                     .with_children(|p| {
-                        // Лежит на спине вдоль оси Z.
-                        p.spawn((
-                            Mesh3d(assets.corpse_body.clone()),
-                            MeshMaterial3d(mat.clone()),
-                            Transform::from_xyz(0.0, 0.28, 0.1).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-                        ));
-                        p.spawn((Mesh3d(assets.corpse_head.clone()), MeshMaterial3d(mat), Transform::from_xyz(0.0, 0.22, -0.75)));
+                        // Человек лежит навзничь в своей одежде, оружие рядом.
+                        crate::client::spawn_loot_body(p, &name_for_body, id);
                         p.spawn((Mesh3d(assets.blood.clone()), MeshMaterial3d(assets.blood_mat.clone()), Transform::from_xyz(0.1, 0.006, -0.3)));
                     })
                     .id();
@@ -251,16 +237,6 @@ fn receive_loot(
                 for (mut view, _) in &mut corpses {
                     if view.id == id {
                         view.empty = empty;
-                    }
-                }
-                // Своя модель: тусклый цвет у обысканного тела.
-                let Some(e) = index.0.get(&id) else { continue };
-                let Ok((_, Some(children))) = corpses.get_mut(*e) else { continue };
-                let mat = if empty { assets.corpse_empty_mat.clone() } else { assets.corpse_mat.clone() };
-                // Тело и голова — первые два ребёнка.
-                for child in children.iter().take(2) {
-                    if let Ok(mut m) = mats.get_mut(child) {
-                        m.0 = mat.clone();
                     }
                 }
             }

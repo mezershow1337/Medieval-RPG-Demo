@@ -559,8 +559,7 @@ pub fn washing_line(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
         let mat = [Mat::Canvas, Mat::Cloth, Mat::Canvas, Mat::Rug][rng.int(4)];
         let drop = rng.range(0.6, 1.1);
         let n = Vec3::new(-dir.z, 0.0, dir.x);
-        b.mesh(mat).quad([p0, p1, p1 - Vec3::Y * drop, p0 - Vec3::Y * drop], n);
-        b.mesh(mat).quad([p1, p0, p0 - Vec3::Y * drop, p1 - Vec3::Y * drop], -n);
+        kit::laundry(b, mat, p0, p1, drop, n, (s * 100.0) as u32 ^ (a.x * 13.0 + a.z * 7.0) as i32 as u32);
         s += w + 0.3;
     }
 }

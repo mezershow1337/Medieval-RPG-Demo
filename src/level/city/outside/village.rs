@@ -552,7 +552,7 @@ fn gardens(b: &mut Builder, rng: &mut Rng) {
             // Грядка — вал земли; на нём кочаны или ботва.
             let a = g(r.x0 + 1.0, z);
             let c = g(r.x1 - 1.0, z);
-            ridge(b, a, c, 0.45, 0.14);
+            ridge_of(b, Mat::Tilled, a, c, 0.45, 0.14);
             let mut x = r.x0 + 1.4;
             while x < r.x1 - 1.2 {
                 let p = g(x, z) + Vec3::Y * 0.1;
@@ -573,13 +573,18 @@ fn gardens(b: &mut Builder, rng: &mut Rng) {
 
 /// Вал земли от `a` до `c` (грядка, борозда), по рельефу кусками.
 fn ridge(b: &mut Builder, a: Vec3, c: Vec3, half_w: f32, h: f32) {
+    ridge_of(b, Mat::Earth, a, c, half_w, h);
+}
+
+/// Вал из материала `mat`: на огородах — вскопанная тёмная земля.
+fn ridge_of(b: &mut Builder, mat: Mat, a: Vec3, c: Vec3, half_w: f32, h: f32) {
     let n = ((a.xz().distance(c.xz())) / 4.0).ceil().max(1.0) as usize;
     let mut pts = Vec::with_capacity(n + 1);
     for k in 0..=n {
         let p = a.lerp(c, k as f32 / n as f32);
         pts.push(Vec3::new(p.x, ground_y(p.x, p.z) + h * 0.4, p.z));
     }
-    b.mesh(Mat::Earth).beam_path(&pts, half_w, h * 0.6, Vec3::Y);
+    b.mesh(mat).beam_path(&pts, half_w, h * 0.6, Vec3::Y);
 }
 
 /// Пашня к югу от села: после жатвы — борозды под озимые и копны снопов на сжатых полосах.

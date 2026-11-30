@@ -145,6 +145,8 @@ pub enum Mat {
     /// Верёвка, бечёвка, шнур, леска: пенька. Без сдвига против мерцания (у ткани он до 1,8 см и
     /// раздувал тонкую верёвку в жердь).
     Rope,
+    /// Вскопанная огородная земля: темнее и рыхлее утоптанной дворовой.
+    Tilled,
 }
 
 impl Mat {
@@ -1888,6 +1890,71 @@ mod look_tests {
         }
         for p in seen.iter().filter(|p| std::env::var("MRPG_PROBE_LOW").is_err() || p.y < -10.0).take(16) {
             println!("{want} {p:?}");
+        }
+    }
+
+    /// Небольшие отдельные скопления материала (печи, сосуды) — для снимков:
+    /// `MRPG_PROBE_MAT=PlasterOchre cargo test --bin medieval_rpg print_lumps -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_lumps() {
+        keep_meshes();
+        let want = std::env::var("MRPG_PROBE_MAT").unwrap_or_else(|_| "PlasterOchre".into());
+        let layout = shared_full();
+        let mut lumps: Vec<(Vec3, Vec3)> = Vec::new();
+        for ((mat, _), mb) in &layout.decor {
+            if format!("{mat:?}") != want {
+                continue;
+            }
+            for tri in mb.triangles() {
+                let m = (tri[0] + tri[1] + tri[2]) / 3.0;
+                if let Some(l) = lumps.iter_mut().find(|l| (l.0.min(m).distance(l.1.max(m))) < 3.0) {
+                    l.0 = l.0.min(m);
+                    l.1 = l.1.max(m);
+                } else {
+                    lumps.push((m, m));
+                }
+            }
+        }
+        for (lo, hi) in lumps.iter().filter(|(lo, hi)| (hi.y - lo.y) > 0.4 && (hi.x - lo.x) < 2.6 && (hi.z - lo.z) < 2.6).take(12) {
+            println!("{want} {lo:.2} .. {hi:.2}");
+        }
+    }
+
+    /// Что стоит у точек: `MRPG_PROBE_AT="x,y,z,r;…" cargo test … print_near -- --ignored` —
+    /// по каждому материалу декора и по блокам: габарит частей, попавших в шар.
+    #[test]
+    #[ignore]
+    fn print_near() {
+        keep_meshes();
+        let spec = std::env::var("MRPG_PROBE_AT").unwrap_or_else(|_| "0,0,0,5".into());
+        let layout = shared_full();
+        for pt in spec.split(';') {
+            let v: Vec<f32> = pt.split(',').map(|x| x.trim().parse().unwrap()).collect();
+            let (c, r) = (Vec3::new(v[0], v[1], v[2]), v[3]);
+            println!("== {c:?} r {r}");
+            for ((mat, var), mb) in &layout.decor {
+                let mut lo = Vec3::splat(f32::MAX);
+                let mut hi = Vec3::splat(f32::MIN);
+                let mut n = 0;
+                for tri in mb.triangles() {
+                    let m = (tri[0] + tri[1] + tri[2]) / 3.0;
+                    if m.distance(c) < r {
+                        lo = lo.min(m);
+                        hi = hi.max(m);
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    println!("decor {mat:?}/{var:?} tris {n} {lo:.2} .. {hi:.2}");
+                }
+            }
+            for bl in layout.blocks.iter().chain(layout.roofs.iter()) {
+                let m = (bl.aabb.min + bl.aabb.max) * 0.5;
+                if m.distance(c) < r {
+                    println!("block {:?} {:.2} .. {:.2}", bl.mat, bl.aabb.min, bl.aabb.max);
+                }
+            }
         }
     }
 

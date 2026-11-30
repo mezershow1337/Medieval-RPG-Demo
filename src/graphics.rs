@@ -515,6 +515,8 @@ const P_CANVAS: f32 = 31.0;
 const P_CERAMIC: f32 = 32.0;
 /// Икона: картина из слоя фото по UV 0..1, без тайлинга и перекраски.
 const P_ICON: f32 = 33.0;
+/// Тканый ковёр: фото переплетения + узор килима (каймы, зигзаг, ромбы), см. surface.wesl.
+const P_RUG: f32 = 34.0;
 
 fn lin(c: Color) -> Vec4 {
     let l = c.to_linear();
@@ -549,6 +551,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Marble => (Color::srgb(0.88, 0.87, 0.84), Color::srgb(0.52, 0.55, 0.60), P_MARBLE, 1.0, 0.1, 0.25, 0.3, 0.0, 0.0, 0.2, 0.0),
         Mat::Mosaic => (Color::srgb(0.85, 0.80, 0.70), Color::srgb(0.58, 0.18, 0.12), P_MOSAIC, 1.0, 0.1, 0.4, 0.55, 0.0, 0.0, 0.0, 0.0),
         Mat::Earth => (Color::srgb(0.48, 0.41, 0.32), Color::srgb(0.66, 0.62, 0.55), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Tilled => (Color::srgb(0.22, 0.16, 0.11), Color::srgb(0.36, 0.29, 0.21), P_PLAIN, 1.0, 0.35, 0.9, 0.97, 0.0, 0.0, 0.0, 0.0),
         Mat::Terrain => (Color::srgb(0.26, 0.31, 0.215), Color::srgb(0.60, 0.57, 0.50), P_TERRAIN, 1.0, 0.3, 0.8, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Signinum => (Color::srgb(0.68, 0.45, 0.38), Color::srgb(0.50, 0.33, 0.28), P_PLASTER, 1.6, 0.25, 0.4, 0.8, 0.0, 0.1, 0.6, 0.0),
         Mat::Canvas => (Color::srgb(0.5, 0.44, 0.34), Color::srgb(0.44, 0.39, 0.3), P_CANVAS, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
@@ -557,7 +560,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Icon => (Color::srgb(0.5, 0.36, 0.22), Color::srgb(0.3, 0.2, 0.12), P_ICON, 1.0, 0.0, 0.3, 0.55, 0.0, 0.0, 0.0, 0.0),
         Mat::Felt => (Color::srgb(0.52, 0.47, 0.4), Color::srgb(0.36, 0.31, 0.26), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
         // Шерсть, крашенная мареной (ковры, покрывала) и вайдой (покрывала, занавеси).
-        Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_PLAIN, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
+        Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_RUG, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
         Mat::Cloth => (Color::srgb(0.27, 0.31, 0.41), Color::srgb(0.16, 0.19, 0.27), P_PLAIN, 1.0, 0.25, 0.3, 1.0, 0.0, 0.0, 0.2, 0.0),
         // Солома и камыш: стебли по развёртке вниз по скату (раньше — узор досок, кровли выглядели дощатыми).
         Mat::Thatch => (Color::srgb(0.5, 0.43, 0.31), Color::srgb(0.3, 0.24, 0.14), P_THATCH, 1.0, 0.4, 1.0, 1.0, 0.0, 0.3, 0.0, 0.0),
@@ -623,7 +626,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
 fn wet_capacity(mat: Mat) -> f32 {
     match mat {
         Mat::Paving | Mat::Cobble => 1.0,
-        Mat::Earth => 0.9,
+        Mat::Earth | Mat::Tilled => 0.9,
         Mat::Tile | Mat::Roof => 0.8,
         Mat::Terrain => 0.7,
         Mat::Marble => 0.6,
@@ -715,6 +718,7 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::OpusMixtum => (L_ASHLAR, L_BRICK, 0.7, 1.0),
         Mat::Marble => (L_MARBLE, L_MARBLE, 0.6, 0.4),
         Mat::Earth => (L_EARTH, L_EARTH, 0.6, 0.9),
+        Mat::Tilled => (L_SOIL, L_SOIL, 0.8, 1.0),
         Mat::Terrain => (L_GRASS, L_ROCK, 0.5, 1.0),
         Mat::Wood => (L_WOOD, L_WOOD, 0.85, 0.9),
         // Своя черепица (запечена в Blender) уже нужного тона — перекрашиваем слегка.

@@ -1334,9 +1334,7 @@ fn finish(b: &mut Builder, f: &Frame, windows: &[(f32, f32, f32, f32)], fin: &Fi
                     let top1 = f.p(u, top - 0.21, -v - len);
                     let sag = along * rng.range(-0.012, 0.012);
                     let q = [top0, top1, top1 - Vec3::Y * drop + sag, top0 - Vec3::Y * (drop * rng.range(0.85, 1.0)) + sag];
-                    let m = b.mesh(cloth);
-                    m.quad(q, along);
-                    m.quad(q, -along);
+                    kit::laundry(b, cloth, q[0], q[1], drop, along, (q[0].x * 31.0 + q[0].z * 17.0 + q[0].y * 5.0) as i32 as u32);
                     v += len + 0.08;
                 }
             }
@@ -1720,7 +1718,7 @@ fn courtyard(b: &mut Builder, f: &Frame, (u0, u1): (f32, f32), (v0, v1): (f32, f
     let corner = f.p(u1 - 1.4, 0.0, v1 - 1.4);
     let corner_free = back_door.is_none_or(|door_u| door_u < u1 - 3.6) && side_gate.is_none_or(|gv| gv < v1 - 4.4);
     match if corner_free { rng.int(5) } else { rng.int(5) + 5 } {
-        0 => kit::bread_oven(b, corner, 0.8),
+        0 => kit::bread_oven(b, corner, 0.8, f.p(u1 - 2.4, 0.0, v1 - 2.4) - corner),
         1 => kit::wine_press(b, f.rect(u1 - 2.4, u1 - 0.6, v1 - 2.2, v1 - 0.4).inset(0.0)),
         2 => kit::hand_mill(b, corner),
         3 => kit::woodpile(b, f.rect(u1 - 0.9, u1 - 0.2, v1 - 3.2, v1 - 0.8), 0.8),
@@ -1819,10 +1817,7 @@ fn clothesline(b: &mut Builder, a: Vec3, c: Vec3, rng: &mut Rng) {
         let drop = rng.range(0.5, 1.05);
         let cloth = [Mat::Canvas, Mat::Canvas, Mat::Canvas, Mat::Felt, Mat::Cloth, Mat::Rug][rng.int(6)];
         let (p0, p1) = (rope(t), rope(t + w));
-        let q = [p0, p1, p1 - Vec3::Y * drop, p0 - Vec3::Y * (drop * rng.range(0.9, 1.0))];
-        let m = b.mesh(cloth);
-        m.quad(q, side);
-        m.quad(q, -side);
+        kit::laundry(b, cloth, p0, p1, drop * rng.range(0.9, 1.0), side, (p0.x * 31.0 + p0.z * 17.0) as i32 as u32);
         t += w + rng.range(0.02, 0.06);
     }
 }
@@ -2060,7 +2055,7 @@ fn kitchen_garden(b: &mut Builder, r: Rect, inside: &impl Fn(f32, f32) -> bool, 
             continue;
         }
         let hgt = rng.range(0.1, 0.17);
-        b.mesh(Mat::Earth).cuboid(bed.min3(0.0), bed.max3(hgt));
+        b.mesh(Mat::Tilled).cuboid(bed.min3(0.0), bed.max3(hgt));
         let crop = rng.int(6);
         // Шаг посадки ~0,55 м; меш скромный — огородов много, а кадр должен держать 60 FPS.
         let n = ((s1 - s0) / 0.55) as usize;
@@ -2120,7 +2115,7 @@ fn kitchen_garden(b: &mut Builder, r: Rect, inside: &impl Fn(f32, f32) -> bool, 
             }
             // Вскопано под посев: бороздки.
             _ => {
-                let m = b.mesh(Mat::Earth);
+                let m = b.mesh(Mat::Tilled);
                 let k_n = 3;
                 for k in 0..k_n {
                     let v = t + wdt * (k as f32 + 0.5) / k_n as f32;
