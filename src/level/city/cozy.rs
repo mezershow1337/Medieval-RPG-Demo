@@ -485,6 +485,8 @@ pub fn amphora_ring(b: &mut Builder, p: Vec3, rng: &mut Rng) {
         m.beam(p + Vec3::new(a.cos() * (r_out + 0.03), 0.0, a.sin() * (r_out + 0.03)), p + Vec3::new(a.cos() * (r_out - 0.01), 0.33, a.sin() * (r_out - 0.01)), 0.015, 0.015, Vec3::Y);
     }
     kit::amphora(b, p + Vec3::Y * 0.12, 0.85, kind);
+    let e = r_out + 0.03;
+    kit::hidden(b, p - Vec3::new(e, 0.0, e), p + Vec3::new(e, 0.97, e));
 }
 
 /// Мотки пряжи на шесте у стены и прялка-веретено, прислонённая рядом.

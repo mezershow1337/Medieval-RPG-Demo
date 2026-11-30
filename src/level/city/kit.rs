@@ -610,6 +610,10 @@ fn amphora_profile(kind: u32) -> &'static [(f32, f32)] {
 pub fn amphora(b: &mut Builder, p: Vec3, scale: f32, kind: u32) {
     let prof = amphora_profile(kind);
     let scaled: Vec<(f32, f32)> = prof.iter().map(|&(r, y)| (r * scale, y * scale)).collect();
+    // Твёрдая: сквозь амфору не проходят, и житель не встаёт в неё у кладовой.
+    let rmax = scaled.iter().fold(0.0f32, |a, s| a.max(s.0)) * 0.85;
+    let top = scaled.last().map_or(0.0, |s| s.1);
+    hidden(b, p - Vec3::new(rmax, 0.0, rmax), p + Vec3::new(rmax, top, rmax));
     let m = b.mesh(Mat::Ceramic);
     m.lathe(p, &scaled, 16);
     let neck_y = scaled[scaled.len() - 3].1;

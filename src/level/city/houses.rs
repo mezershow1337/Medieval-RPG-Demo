@@ -1773,6 +1773,14 @@ fn pergola(b: &mut Builder, f: &Frame, u0: f32, u1: f32, v: f32, rng: &mut Rng) 
         let dv = deep * j as f32 / 4.0;
         m.beam(f.p(u0 - 0.3, h + 0.07, v + dv), f.p(u1 + 0.3, h + 0.07, v + dv), 0.022, 0.022, Vec3::Y);
     }
+    // Столбы твёрдые: сквозь них не проходят и у них не встают.
+    for k in 0..=n {
+        let u = u0 + (u1 - u0) * k as f32 / n as f32;
+        for dv in [0.0, deep] {
+            let q = f.p(u, 0.0, v + dv);
+            kit::hidden(b, q - Vec3::new(0.06, 0.0, 0.06), q + Vec3::new(0.06, h, 0.06));
+        }
+    }
     // Лоза: узловатый ствол вьётся по столбу.
     let mut seed = Rng::new(((u0 * 53.0 + v * 29.0 + f.r.x0 * 7.0) as i32 as u32) ^ 0x71e5);
     for k in 0..=n {

@@ -31,7 +31,26 @@ pub const CELL: f32 = 0.5;
 const STEP: f32 = 0.42;
 /// Тело для проверки прохода (чуть уже игрока, чтобы проходить в двери).
 const NAV_BODY: Body = Body { half_width: 0.22, height: 1.7 };
+/// Тело с запасом на присест, наклон и руки: где человек останавливается за делом.
+const ROOMY_BODY: Body = Body { half_width: 0.4, height: 1.7 };
 const UNREACHED: u16 = u16::MAX;
+
+/// Ученик на своём месте сидит на школьной скамье (она без столкновений): и в свободный час,
+/// и за едой он сидит с табличкой, а не стоит в скамье и не бродит между рядами.
+fn students_sit(role: Role, home: Vec3, segs: &mut [Seg]) {
+    if role != Role::Student {
+        return;
+    }
+    for s in segs {
+        if let Seg::Stay(st) = s
+            && st.pos.distance(home) < 0.05
+            && matches!(st.act, Act::Idle | Act::Write | Act::Eat | Act::Drink)
+        {
+            st.act = Act::Write;
+            st.rounds = None;
+        }
+    }
+}
 
 /// Где можно ходить: высота пола в каждой клетке (NaN — нельзя).
 pub struct Nav {
@@ -40,6 +59,10 @@ pub struct Nav {
     nx: i32,
     nz: i32,
     floor: Vec<f32>,
+    /// Просторно: вокруг клетки ни стены, ни мебели на ширину плеч с запасом — здесь можно
+    /// остановиться за делом (у сундука, очага, в паре шагов от места), не уткнувшись лицом
+    /// в стену, откос двери или висящие на стене пучки трав.
+    roomy: Vec<bool>,
 }
 
 const DIRS: [(i32, i32, u16); 8] = [(1, 0, 2), (-1, 0, 2), (0, 1, 2), (0, -1, 2), (1, 1, 3), (1, -1, 3), (-1, 1, 3), (-1, -1, 3)];
@@ -59,7 +82,16 @@ impl Nav {
                 }
             }
         }
-        Nav { x0: min.x, z0: min.y, nx, nz, floor }
+        let roomy = floor
+            .iter()
+            .enumerate()
+            .map(|(c, y)| {
+                let (i, k) = (c as i32 % nx, c as i32 / nx);
+                let p = Vec3::new(min.x + (i as f32 + 0.5) * CELL, *y + 0.05, min.y + (k as f32 + 0.5) * CELL);
+                !y.is_nan() && level.body_is_free(&ROOMY_BODY, p)
+            })
+            .collect();
+        Nav { x0: min.x, z0: min.y, nx, nz, floor, roomy }
     }
 
     fn idx(&self, i: i32, k: i32) -> Option<usize> {
@@ -76,6 +108,10 @@ impl Nav {
 
     pub fn walkable(&self, c: usize) -> bool {
         !self.floor[c].is_nan()
+    }
+
+    pub fn roomy(&self, c: usize) -> bool {
+        self.roomy[c]
     }
 
     fn point(&self, c: usize) -> Vec3 {
@@ -780,19 +816,19 @@ struct Station {
 }
 
 /// Проходимая клетка у предмета в `target` на полу высоты `floor_y`: не вплотную и не дальше `reach` м.
-fn stand_near(nav: &Nav, target: Vec3, floor_y: f32, reach: f32) -> Option<Vec3> {
+fn stand_near(nav: &Nav, target: Vec3, floor_y: f32, near: f32, reach: f32, roomy: bool) -> Option<Vec3> {
     let (ci, ck) = (((target.x - nav.x0) / CELL).floor() as i32, ((target.z - nav.z0) / CELL).floor() as i32);
     let n = (reach / CELL).ceil() as i32;
     let mut best: Option<(f32, usize)> = None;
     for dk in -n..=n {
         for di in -n..=n {
             let Some(c) = nav.idx(ci + di, ck + dk) else { continue };
-            if !nav.walkable(c) || (nav.floor[c] - floor_y).abs() > 0.45 {
+            if !nav.walkable(c) || (nav.floor[c] - floor_y).abs() > 0.45 || (roomy && !nav.roomy(c)) {
                 continue;
             }
             let p = nav.point(c);
             let d = Vec2::new(p.x - target.x, p.z - target.z).length();
-            if !(0.45..=reach).contains(&d) {
+            if !(near..=reach).contains(&d) {
                 continue;
             }
             if best.is_none_or(|(b, _)| d < b) {
@@ -822,7 +858,13 @@ impl Station {
     fn new(nav: &Nav, from: Vec3, target: Vec3, kind: Kind) -> Option<Station> {
         // Угли горна — в глубине кладки: к ним тянутся клещами с края.
         let reach = if kind == Kind::Fire { 2.3 } else { 1.6 };
-        let stand = stand_near(nav, target, from.y, reach)?;
+        // Очаг — каменное кольцо в 0,6 м: на корточках у края, а не ногами в углях. У горна
+        // мастер тянется клещами сквозь кладку — ему простор не нужен.
+        // Шкаф: его точка — у самых створок на высоте груди; присевший тянется руками на
+        // полметра вперёд, и с 0,45 м руки уходили сквозь закрытые створки внутрь шкафа.
+        let cupboard = kind == Kind::Store && target.y - from.y > 0.85;
+        let near = if kind == Kind::Hearth || cupboard { 0.8 } else { 0.45 };
+        let stand = stand_near(nav, target, from.y, near, reach, kind != Kind::Fire)?;
         // К горну — хоть шаг; к остальному ближе метра не «ходят»: и так под рукой.
         if kind != Kind::Fire && from.distance(stand) < 0.9 {
             return None;
@@ -837,7 +879,7 @@ impl Station {
             let a = (unit(seed, k) + k as f32 / 12.0) * std::f32::consts::TAU;
             let r = 2.0 + 1.5 * unit(seed, k + 50);
             let q = from + Vec3::new(a.cos(), 0.0, a.sin()) * r;
-            let c = nav.cell_at(q.x, q.z).filter(|c| nav.walkable(*c) && (nav.floor[*c] - from.y).abs() < 0.3)?;
+            let c = nav.cell_at(q.x, q.z).filter(|c| nav.walkable(*c) && nav.roomy(*c) && (nav.floor[*c] - from.y).abs() < 0.3)?;
             let q = nav.point(c);
             nav.straight(from, q).then(|| {
                 let d = from.distance(q);
@@ -1296,6 +1338,7 @@ impl Town {
                 };
                 segs.push(Seg::Stay(Stay { t0, t1, pos, yaw, act, partner: None, lie, rounds: None }));
             }
+            students_sit(r.role, home, &mut segs);
             return Plan { segs };
         };
         let speed = match r.role {
@@ -1384,6 +1427,7 @@ impl Town {
             // День всегда начинается на месте (на случай, если первым шагом оказалась дорога).
             segs.insert(0, Seg::Stay(Stay { t0: 0.0, t1: 0.0, pos: home, yaw: r.yaw, act: Act::Idle, partner: None, lie: None, rounds: None }));
         }
+        students_sit(r.role, home, &mut segs);
         Plan { segs }
     }
 
@@ -1488,7 +1532,8 @@ fn street_spots(nav: &Nav, agora: Option<&Field>) -> Vec<Spot> {
             let q = p + Vec3::new(a.cos(), 0.0, a.sin()) * 1.3;
             let Some(qc) = nav.nearest(q, 0.3) else { continue };
             let q = nav.point(qc);
-            if nav.straight(p, q) {
+            // Собеседник тоже стоит на просторе, а не в дверном проёме.
+            if nav.roomy(qc) && nav.straight(p, q) {
                 out.push(Spot { pos: p, yaw: yaw_to(p, q), partner: q });
             }
         }
@@ -2125,6 +2170,59 @@ mod tests {
                 assert_eq!(pa.state(t), pb.state(t));
             }
         }
+    }
+
+    /// Где люди стоят (дома, на работе, в гостях, на отлучках): ни шкаф, ни стена, ни бочка не
+    /// проходят сквозь тело. Лежащие и ушедшие в комнаты не считаются.
+    #[test]
+    fn residents_not_inside_furniture() {
+        let town = test_town();
+        let layout = crate::level::shared_full();
+        let mut pts: Vec<(Vec3, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |p: Vec3, what: String| {
+            if seen.insert(((p.x * 20.0) as i32, (p.y * 20.0) as i32, (p.z * 20.0) as i32)) {
+                pts.push((p, what));
+            }
+        };
+        // Ученики сидят на скамьях — им положено быть «в лавке».
+        let seated = |i: usize| town.residents[i].role == Role::Student;
+        for (i, r) in town.residents.iter().enumerate() {
+            if !seated(i) {
+                add(r.pos, format!("{i} {:?} дома", r.role));
+            }
+        }
+        for day in 0..3 {
+            let plans = town.plan_day(day);
+            for (i, p) in plans.people.iter().enumerate() {
+                for s in &p.segs {
+                    let Seg::Stay(st) = s else { continue };
+                    if !matches!(st.act, Act::Sleep | Act::Away | Act::Lie) && !(seated(i) && st.act == Act::Write) {
+                        add(st.pos, format!("{i} {:?} {:?}", town.residents[i].role, st.act));
+                    }
+                    for e in st.rounds.iter().flat_map(|r| &r.errands) {
+                        add(*e.pts.last().unwrap(), format!("{i} {:?} отлучка {:?}", town.residents[i].role, e.act));
+                    }
+                }
+            }
+        }
+        let feet: Vec<Vec3> = pts.iter().map(|p| p.0).collect();
+        let cut = crate::level::audit::bodies_cut(&layout, &feet, 0.2);
+        let bad: Vec<String> = pts.iter().zip(&cut).filter_map(|((p, w), c)| c.map(|(m, at)| format!("{w} в {m:?} у ({:.1},{:.1},{:.1}) / ноги ({:.2},{:.2},{:.2})", at.x, at.y, at.z, p.x, p.y, p.z))).collect();
+        // `MRPG_PROBE_PARTS=1` — ещё и границы детали, которая режет тело (найти, что это).
+        if std::env::var("MRPG_PROBE_PARTS").is_ok() {
+            for ((p, w), c) in pts.iter().zip(&cut) {
+                let Some((m, at)) = c else { continue };
+                let b = crate::level::audit::part_box_at(&layout, *m, *at);
+                eprintln!("деталь: {w} {m:?} ноги {p} -> {b:?}");
+            }
+        }
+        eprintln!("мест {}, в мебели и стенах {}", pts.len(), bad.len());
+        for b in &bad {
+            eprintln!("  {b}");
+        }
+        // Осталось: тонкие столбики (лоток на рынке, прислонённый к стене черенок) у пары мест.
+        assert!(bad.len() <= 4, "внутри мебели и стен: {:?}", &bad[..bad.len().min(10)]);
     }
 
     #[test]

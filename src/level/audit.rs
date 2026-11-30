@@ -301,6 +301,74 @@ fn tri_box(t: &[Vec3; 3]) -> (Vec3, Vec3) {
 }
 
 /// Проверить раскладку уровня.
+/// Что рисованное проходит сквозь стоящего человека: для каждой точки ног — материал и середина
+/// первого треугольника, который режет тело (стена, шкаф, лавка, бочка), или `None`.
+/// Тело — столб радиуса `r` от колена до макушки; пол, ковры и низкие ступени под ногами не
+/// считаются. Нужна проверке «жители не стоят внутри мебели и стен».
+pub fn bodies_cut(layout: &Layout, feet: &[Vec3], r: f32) -> Vec<Option<(Mat, Vec3)>> {
+    let mut tris: Vec<(Mat, [Vec3; 3])> = Vec::new();
+    for (k, mb) in &layout.decor {
+        if !is_ground(k.0) && !skip(k.0) {
+            tris.extend(mb.triangles().map(|t| (k.0, t)));
+        }
+    }
+    for b in layout.blocks.iter().chain(&layout.roofs) {
+        let size = b.aabb.max - b.aabb.min;
+        if skip(b.mat) || size.x > 300.0 || size.z > 300.0 {
+            continue;
+        }
+        tris.extend(cuboid_tris(b.aabb.min, b.aabb.max).into_iter().map(|t| (b.mat, t)));
+    }
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, (_, t)) in tris.iter().enumerate() {
+        let (lo, hi) = xz_box(t, r);
+        for gx in (lo.x / CELL).floor() as i32..=(hi.x / CELL).floor() as i32 {
+            for gz in (lo.y / CELL).floor() as i32..=(hi.y / CELL).floor() as i32 {
+                grid.entry((gx, gz)).or_default().push(i);
+            }
+        }
+    }
+    let empty = Vec::new();
+    feet.iter()
+        .map(|&p| {
+            let near = grid.get(&((p.x / CELL).floor() as i32, (p.z / CELL).floor() as i32)).unwrap_or(&empty);
+            // Лучи от оси тела наружу на нескольких высотах и сама ось от колена до темени.
+            let mut segs = vec![(p + Vec3::Y * 0.45, p + Vec3::Y * 1.65)];
+            for h in [0.45, 0.8, 1.15, 1.5] {
+                let c = p + Vec3::Y * h;
+                for k in 0..8 {
+                    let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                    segs.push((c, c + Vec3::new(a.cos(), 0.0, a.sin()) * r));
+                }
+            }
+            near.iter().find_map(|&i| {
+                let (m, t) = &tris[i];
+                segs.iter().any(|(a, b)| seg_tri(*a, *b, t)).then(|| (*m, (t[0] + t[1] + t[2]) / 3.0))
+            })
+        })
+        .collect()
+}
+
+/// Границы связной детали материала `mat`, к которой относится треугольник с серединой `at`
+/// (для разбора: что именно режет тело). Ищет в радиусе 3 м.
+#[cfg(test)]
+pub fn part_box_at(layout: &Layout, mat: Mat, at: Vec3) -> Option<(Vec3, Vec3, usize)> {
+    let mut parts = Vec::new();
+    for (k, mb) in &layout.decor {
+        if k.0 != mat {
+            continue;
+        }
+        let mut near = MeshBuilder::default();
+        for t in mb.triangles() {
+            if t.iter().all(|p| p.distance(at) < 3.0) {
+                near.tri(t[0], t[1], t[2], (t[1] - t[0]).cross(t[2] - t[0]));
+            }
+        }
+        split(mat, &near, &mut parts);
+    }
+    parts.iter().find(|p| p.tris.iter().any(|t| ((t[0] + t[1] + t[2]) / 3.0).distance(at) < 1e-3)).map(|p| (p.min, p.max, p.tris.len()))
+}
+
 pub fn audit(layout: &Layout) -> Vec<Issue> {
     let started = std::time::Instant::now();
     let mut parts: Vec<Part> = Vec::new();

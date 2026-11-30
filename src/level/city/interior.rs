@@ -196,6 +196,11 @@ impl Room {
 
     /// Место для человека (0,6 × 0,6 м), ближайшее к `want`.
     pub fn spot(&self, want: Vec3) -> Option<Vec3> {
+        self.spot_where(want, |_| true)
+    }
+
+    /// Как [`Room::spot`], но только среди мест, где `ok`.
+    pub fn spot_where(&self, want: Vec3, ok: impl Fn(Vec3) -> bool) -> Option<Vec3> {
         let mut best: Option<(f32, Vec3)> = None;
         let r = self.r.inset(0.45);
         let mut x = r.x0;
@@ -203,7 +208,7 @@ impl Room {
             let mut z = r.z0;
             while z <= r.z1 {
                 let f = Rect::new(x - 0.35, z - 0.35, x + 0.35, z + 0.35);
-                if self.free(f) {
+                if self.free(f) && ok(Vec3::new(x, 0.0, z)) {
                     let p = Vec3::new(x, 0.0, z);
                     let d = p.distance_squared(Vec3::new(want.x, 0.0, want.z));
                     if best.is_none_or(|(bd, _)| d < bd) {
@@ -219,7 +224,22 @@ impl Room {
 
     /// Поставить жителя рядом с `want`, лицом к точке `look`.
     pub fn resident(&mut self, b: &mut Builder, want: Vec3, look: Vec3, role: Role) -> bool {
-        let Some(p) = self.spot(want) else { return false };
+        // Что поставлено после того, как комнату начали обставлять (ложа, лавки, табуреты, котлы):
+        // житель не встаёт ни в постель, ни в лавку. Ложа и лавки высотой ровно 0,45 м
+        // в `used` не попадают — для мебели рядом это проход, а стоять в них нельзя.
+        // Стены вокруг отсекаем тем, что они не заходят в комнату глубже штукатурки (ложе во
+        // всю длину маленькой спальни — не стена).
+        let r = self.r.inset(0.06);
+        let solid = b.blocks.iter().filter(|k| k.solid).map(|k| k.aabb);
+        let extra: Vec<Rect> = solid
+            .chain(b.invisible.iter().copied())
+            .filter(|a| a.max.y > 0.3 && a.min.y < 1.8 && a.min.x < r.x1 && a.max.x > r.x0 && a.min.z < r.z1 && a.max.z > r.z0)
+            .map(|a| Rect::new(a.min.x, a.min.z, a.max.x, a.max.z))
+            .collect();
+        // Ученики сидят на скамьях, больные лежат на ложах — им как раз туда.
+        let seated = matches!(role, Role::Student | Role::Patient);
+        let clear = |p: Vec3| seated || extra.iter().all(|e| !overlaps(&e.inset(-0.3), &Rect::new(p.x, p.z, p.x, p.z)));
+        let Some(p) = self.spot_where(want, clear) else { return false };
         let d = look - p;
         let yaw = if d.length_squared() > 0.01 { (-d.x).atan2(-d.z) } else { 0.0 };
         b.resident(p, yaw, role);
@@ -314,6 +334,7 @@ pub fn basket(b: &mut Builder, p: Vec3, r: f32, h: f32, fill: Mat, name: Option<
 
 /// Треногий табурет.
 pub fn stool(b: &mut Builder, p: Vec3) {
+    kit::hidden(b, p - Vec3::new(0.18, 0.0, 0.18), p + Vec3::new(0.18, 0.47, 0.18));
     let m = b.mesh(Mat::Wood);
     m.lathe(p + Vec3::Y * 0.42, &[(0.0, 0.0), (0.18, 0.0), (0.18, 0.05), (0.0, 0.05)], 10);
     for k in 0..3 {
@@ -410,6 +431,8 @@ pub fn hanging_bunches(b: &mut Builder, a: Vec3, c: Vec3, n: usize) {
 
 /// Тренога с медным котлом над очагом.
 pub fn tripod_cauldron(b: &mut Builder, p: Vec3) {
+    // Ноги треноги расходятся на 0,55 м: сквозь них не проходят и в них не встают.
+    kit::hidden(b, p - Vec3::new(0.42, 0.0, 0.42), p + Vec3::new(0.42, 1.1, 0.42));
     let m = b.mesh(Mat::Iron);
     for k in 0..3 {
         let a = k as f32 * std::f32::consts::TAU / 3.0;
