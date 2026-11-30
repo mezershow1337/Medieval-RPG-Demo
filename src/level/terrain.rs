@@ -132,7 +132,13 @@ pub fn coast(x: f32, z: f32) -> f32 {
     // Открытое море на севере; у замка берег выдаётся мысом.
     let north = z - (-198.0 + 5.0 * (x * 0.021).sin() + 3.0 * (x * 0.067 + 1.0).sin() - 24.0 * (-((x + 262.0) / 55.0).powi(2)).exp());
     // Запад: обрыв вдоль стены, южнее берег уходит на запад к Песочной бухте.
-    let west_line = if z < 60.0 { -334.0 + 6.0 * (z * 0.03).sin() - 22.0 * (-((z + 118.0) / 55.0).powi(2)).exp() } else { -334.0 - (z - 60.0) * 0.8 };
+    let mut west_line = if z < 60.0 { -334.0 + 6.0 * (z * 0.03).sin() - 22.0 * (-((z + 118.0) / 55.0).powi(2)).exp() } else { -334.0 - (z - 60.0) * 0.8 };
+    // Дальше к югу берег уходит из прямой: мысы и бухты в сотни метров (на старой карте —
+    // прежняя прямая: там берег западнее её края).
+    if z > 1200.0 {
+        let w = smoothstep(1200.0, 2600.0, z);
+        west_line += w * ((fbm(z * 0.0011, 3.7, 401) - 0.47) * 1400.0 + (fbm(z * 0.0042, 8.1, 409) - 0.47) * 320.0);
+    }
     let west = x - west_line;
     // Карантинная бухта: длинный узкий залив с севера на юг. У города она отступает от стены,
     // в глубине сужается к набережной порта.
@@ -229,8 +235,17 @@ fn quarry_rise(x: f32, z: f32) -> f32 {
     ((4.0 + bumps * cut) * side * north * south).max(0.0)
 }
 
+/// На сколько метров точка за краем старой карты (±WORLD_HALF по X, от −WORLD_HALF до
+/// `mountains::MESH_SOUTH` по Z); 0 — на ней. Всё, что добавлено для дальней земли (горы до
+/// горизонта, извилистый дальний берег), внутри карты равно нулю: там земля прежняя.
+pub fn beyond_map(x: f32, z: f32) -> f32 {
+    let dx = (x.abs() - WORLD_HALF).max(0.0);
+    let dz = (-WORLD_HALF - z).max(0.0).max(z - super::mountains::MESH_SOUTH);
+    Vec2::new(dx, dz).length()
+}
+
 /// Высота суши без учёта моря.
-fn land(x: f32, z: f32) -> f32 {
+fn land(x: f32, z: f32, spacing: f32) -> f32 {
     let d = city_distance(x, z);
     let k = smoothstep(20.0, 240.0, d);
     // Плато поднимается к югу, к предгорьям.
@@ -243,10 +258,19 @@ fn land(x: f32, z: f32) -> f32 {
         (-(dd / w).powi(2)).exp()
     };
     let east = (-((x - balka_x(z)) / 26.0).powi(2)).exp();
-    let r = ravine(-480.0, -0.25, 30.0) * 12.0 + east * smoothstep(320.0, 420.0, z) * 10.0;
+    // Балки за краем карты сходят на нет: иначе русло шло бы прямой канавой через все горы.
+    let out = 1.0 - smoothstep(0.0, 700.0, beyond_map(x, z));
+    let r = (ravine(-480.0, -0.25, 30.0) * 12.0 + east * smoothstep(320.0, 420.0, z) * 10.0) * out;
     let l = k * (hills + rise - r - 4.0 + knoll(x, z) + quarry_rise(x, z)).max(-k * 2.0) + (1.0 - k) * 0.0;
-    // На юге за плато встают предгорья (см. `mountains.rs`).
-    village_flat(x, z, l) + super::mountains::lift(x, z)
+    // На юге за плато встают предгорья и Главная гряда (см. `mountains.rs`). У дальнего
+    // берега горы опускаются к морю склоном, а не обрываются в воду стеной в километр.
+    let lift = super::mountains::lift_lod(x, z, spacing);
+    // За краем карты склон к морю длиннее (2,4 км): иначе хребет в километры высотой обрывался
+    // бы в воду гладкой стеной.
+    // Спад к морю набирает силу за краем постепенно (`out`): на самом краю карты высота та же,
+    // что на карте, — без уступа.
+    let lift = if out < 1.0 { lift * (1.0 - (1.0 - smoothstep(-40.0, 900.0 + 1500.0 * (1.0 - out), coast(x, z))) * (1.0 - out)) } else { lift };
+    village_flat(x, z, l) + lift
 }
 
 /// Под селом Святого Фоки земля выровнена (селяне веками срывали бугры и засыпали ямы под дворы):
@@ -265,6 +289,12 @@ fn village_flat(x: f32, z: f32, l: f32) -> f32 {
 
 /// Аналитическая высота земли.
 pub fn height_at(x: f32, z: f32) -> f32 {
+    height_lod(x, z, 0.0)
+}
+
+/// Аналитическая высота земли для сетки с шагом `spacing` (м): дальняя земля строится редкой
+/// сеткой, и мелкие скальные зубцы на ней не берём (см. `mountains::crags`).
+pub fn height_lod(x: f32, z: f32, spacing: f32) -> f32 {
     let s = coast(x, z);
     // Песочная бухта: вместо обрыва — длинный пологий спуск к пляжу и мелководье.
     let (lc, lr) = LOW_SHORE;
@@ -278,7 +308,7 @@ pub fn height_at(x: f32, z: f32) -> f32 {
         return SHORE_Y;
     }
     let d = city_distance(x, z);
-    let l = land(x, z) + crag(x, z, d);
+    let l = land(x, z, spacing) + crag(x, z, d);
     // Обрыв: от полосы гальки у воды стена скалы встаёт почти сразу; край рваный, с уступами.
     let base = WATER_Y + 0.25;
     let n = fbm(x * 0.045, z * 0.045, 71) - 0.47;
@@ -330,7 +360,7 @@ pub fn heightfield(holes: Vec<(Vec2, Vec2)>) -> HeightField {
             data.push(height_at(origin.x + ix as f32 * CELL, origin.y + iz as f32 * CELL));
         }
     }
-    let mut hf = HeightField { origin, cell: CELL, nx, nz, data, holes, round: Vec::new() };
+    let mut hf = HeightField { origin, cell: CELL, nx, nz, data, holes, round: Vec::new(), beyond: Some(height_at) };
     // Скругление изломов — там, где все четыре клетки вокруг узла мелкие (см. `fine_cell`):
     // на границе с обычными клетками вес нулевой, и меши сходятся без щелей. У города, на
     // набережной и в каменоломне земля остаётся как была: там к ней подогнаны постройки.
@@ -379,6 +409,9 @@ fn shared_field() -> &'static HeightField {
 /// высоте в узлах через 1,5 м, сходится с землёй вокруг без щелей.
 pub fn plain_y(x: f32, z: f32) -> f32 {
     let hf = shared_field();
+    if hf.outside(x, z) {
+        return height_at(x, z);
+    }
     hf.sample(&hf.data, x, z)
 }
 
@@ -389,6 +422,11 @@ pub fn plain_y(x: f32, z: f32) -> f32 {
 /// срезает его прямой линией.
 pub fn mesh_y(x: f32, z: f32) -> f32 {
     let hf = shared_field();
+    if hf.outside(x, z) {
+        // За краем карты землю рисует дальний рельеф (`far_terrain.rs`): вблизи его сетка
+        // мелкая, и он лежит на самой аналитической высоте.
+        return height_at(x, z);
+    }
     let fx = ((x - hf.origin.x) / hf.cell).clamp(0.0, (hf.nx - 1) as f32 - 0.001);
     let fz = ((z - hf.origin.y) / hf.cell).clamp(0.0, (hf.nz - 1) as f32 - 0.001);
     let (ix, iz) = (fx as usize, fz as usize);
@@ -503,6 +541,43 @@ pub fn terrain_meshes(hf: &HeightField, out: &mut HashMap<(Mat, Chunk), MeshBuil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// За краем старой карты земля продолжается без уступа, и по ней можно ходить: сетка
+    /// столкновений отдаёт там аналитическую высоту.
+    #[test]
+    fn land_continues_past_the_old_map() {
+        for i in 0..60 {
+            let z = -800.0 + i as f32 * 60.0;
+            for x in [-WORLD_HALF, WORLD_HALF] {
+                let (a, b) = (height_at(x * 0.999, z), height_at(x * 1.001, z));
+                assert!((a - b).abs() < 6.0, "уступ на краю карты x={x} z={z}: {a} / {b}");
+            }
+        }
+        let hf = heightfield(Vec::new());
+        for (x, z) in [(-3000.0, 5000.0), (2000.0, 5000.0), (7250.0, 9000.0), (1200.0, 3600.0)] {
+            assert!(hf.outside(x, z));
+            assert!((hf.height(x, z) - height_at(x, z)).abs() < 0.01);
+        }
+        // Игрок идёт по горам за краем карты: не проваливается и не висит в воздухе.
+        let level = crate::level::level_colliders();
+        let body = crate::collision::Body::STANDING;
+        for (x, z) in [(1500.0, 4800.0), (-2500.0, 5200.0), (2000.0, 5000.0)] {
+            let mut best = 0.0f32;
+            for dir in [Vec3::X, Vec3::Z, -Vec3::X, -Vec3::Z] {
+                let start = Vec3::new(x, height_at(x, z) + 0.05, z);
+                let mut f = start;
+                let mut grounded = true;
+                for _ in 0..450 {
+                    let r = level.move_body(&body, &mut f, dir * (1.4 / 30.0) + Vec3::Y * (-4.0 / 30.0), grounded);
+                    grounded = r.grounded;
+                    let g = height_at(f.x, f.z);
+                    assert!(f.y > g - 0.3 && f.y < g + 1.5, "ноги не на земле в {f}: земля {g}");
+                }
+                best = best.max(Vec2::new(f.x - start.x, f.z - start.z).length());
+            }
+            assert!(best > 15.0, "по склону у ({x}, {z}) не пройти: {best} м");
+        }
+    }
 
     /// Скругление изломов не трогает землю в городе; больше всего (метра на три) оно сдвигает
     /// кромки сорокаметровых отвесных обрывов на краю карты.

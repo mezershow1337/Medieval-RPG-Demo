@@ -209,6 +209,7 @@ fn load_vegetation(mut commands: Commands, server: Res<AssetServer>, mut images:
 // Деревья, кусты, камни
 
 /// Готовая модель: меши LOD и материалы.
+#[derive(Clone)]
 struct TreeModel {
     kind: PlantKind,
     height: f32,
@@ -220,6 +221,7 @@ struct TreeModel {
     imp_mat: Handle<FoliageMaterial>,
 }
 
+#[derive(Clone)]
 struct RockModel {
     size: f32,
     lod0: Handle<Mesh>,
@@ -502,47 +504,63 @@ fn spawn_plants(
         rocks.push(RockModel { size, lod0: p0.mesh.clone(), lod1: p1.mesh.clone(), mat: standard.add(sm) });
     }
 
+    let lib = PlantModels { models, rocks };
     let mut counts: HashMap<PlantKind, usize> = HashMap::new();
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
-        if plant.kind == PlantKind::Rock {
-            let Some(r) = rocks.get(plant.variant as usize % rocks.len().max(1)) else { continue };
-            let s = plant.height / r.size;
-            let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s, s * 0.8, s));
-            let far = (120.0 + plant.height * 150.0).min(500.0);
-            commands.spawn((Mesh3d(r.lod0.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 0.0..0.0, end_margin: 40.0..50.0, use_aabb: false }));
-            commands.spawn((Mesh3d(r.lod1.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 40.0..50.0, end_margin: far..far + 20.0, use_aabb: false }));
-            continue;
-        }
-        let Some(list) = models.get(&plant.kind).filter(|l| !l.is_empty()) else { continue };
-        let m = &list[plant.variant as usize % list.len()];
-        let s = plant.height / m.height;
-        // Высокая ель стройнее низкой: растёт вверх, а не вширь.
-        let slim = if plant.kind == PlantKind::Fir { 1.0 - 0.25 * ((plant.height - 10.0) / 14.0).clamp(0.0, 1.0) } else { 1.0 };
-        let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s * slim, s, s * slim));
-        // Дальности LOD растут с размером растения: кусты переходят на импостор раньше деревьев.
-        let k = (plant.height / 8.0).clamp(0.35, 1.5);
-        let (d0, d1, d2) = (40.0 * k, 120.0 * k, 900.0 * k.min(1.0));
-        let near = VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false };
-        let mid = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
-        let far = VisibilityRange { start_margin: d1..d1 + 15.0, end_margin: d2..d2 + 30.0, use_aabb: false };
-        commands.spawn((Mesh3d(m.lod0.0.clone()), MeshMaterial3d(m.bark.clone()), t, near.clone()));
-        commands.spawn((Mesh3d(m.lod0.1.clone()), MeshMaterial3d(m.leaf.clone()), t, near));
-        commands.spawn((Mesh3d(m.lod1.0.clone()), MeshMaterial3d(m.bark.clone()), t, mid.clone()));
-        let mut leaf = commands.spawn((Mesh3d(m.lod1.1.clone()), MeshMaterial3d(m.leaf.clone()), t, mid));
-        if m.kind == PlantKind::Shrub {
-            leaf.insert(NotShadowCaster);
-        }
-        if m.kind == PlantKind::Shrub {
-            // Кусты часто видны сверху (с холма, со стены), а импостер — плоский крест и сверху
-            // превращается в тёмную кляксу. Вдали у куста остаётся облегчённая листва (~450 треугольников).
-            commands.spawn((Mesh3d(m.lod1.1.clone()), MeshMaterial3d(m.leaf.clone()), t, far, NotShadowCaster));
-        } else {
-            commands.spawn((Mesh3d(m.imp.clone()), MeshMaterial3d(m.imp_mat.clone()), t, far, NotShadowCaster));
-        }
+        spawn_plant(&mut commands, &lib, plant, None, &mut |_| {});
     }
+    commands.insert_resource(lib);
     info!("Растительность: {:?} за {:.2} с", counts, started.elapsed().as_secs_f32());
     commands.remove_resource::<PendingPlants>();
+}
+
+/// Модели растений, готовые к расстановке (их же берёт лес вокруг игрока в горах).
+#[derive(Resource)]
+pub struct PlantModels {
+    models: HashMap<PlantKind, Vec<TreeModel>>,
+    rocks: Vec<RockModel>,
+}
+
+/// Ставит одно растение (сущности — по LOD). `far_end` — докуда рисовать импостер (по
+/// умолчанию — по росту растения); `out` получает каждую созданную сущность.
+pub fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, out: &mut dyn FnMut(Entity)) {
+    if plant.kind == PlantKind::Rock {
+        let Some(r) = lib.rocks.get(plant.variant as usize % lib.rocks.len().max(1)) else { return };
+        let s = plant.height / r.size;
+        let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s, s * 0.8, s));
+        let far = (120.0 + plant.height * 150.0).min(500.0);
+        out(commands.spawn((Mesh3d(r.lod0.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 0.0..0.0, end_margin: 40.0..50.0, use_aabb: false })).id());
+        out(commands.spawn((Mesh3d(r.lod1.clone()), MeshMaterial3d(r.mat.clone()), t, VisibilityRange { start_margin: 40.0..50.0, end_margin: far..far + 20.0, use_aabb: false })).id());
+        return;
+    }
+    let Some(list) = lib.models.get(&plant.kind).filter(|l| !l.is_empty()) else { return };
+    let m = &list[plant.variant as usize % list.len()];
+    let s = plant.height / m.height;
+    // Высокая ель стройнее низкой: растёт вверх, а не вширь.
+    let slim = if plant.kind == PlantKind::Fir { 1.0 - 0.25 * ((plant.height - 10.0) / 14.0).clamp(0.0, 1.0) } else { 1.0 };
+    let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s * slim, s, s * slim));
+    // Дальности LOD растут с размером растения: кусты переходят на импостор раньше деревьев.
+    let k = (plant.height / 8.0).clamp(0.35, 1.5);
+    let (d0, d1, d2) = (40.0 * k, 120.0 * k, far_end.unwrap_or(900.0 * k.min(1.0)));
+    let near = VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false };
+    let mid = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
+    let far = VisibilityRange { start_margin: d1..d1 + 15.0, end_margin: d2..d2 + 30.0, use_aabb: false };
+    out(commands.spawn((Mesh3d(m.lod0.0.clone()), MeshMaterial3d(m.bark.clone()), t, near.clone())).id());
+    out(commands.spawn((Mesh3d(m.lod0.1.clone()), MeshMaterial3d(m.leaf.clone()), t, near)).id());
+    out(commands.spawn((Mesh3d(m.lod1.0.clone()), MeshMaterial3d(m.bark.clone()), t, mid.clone())).id());
+    let mut leaf = commands.spawn((Mesh3d(m.lod1.1.clone()), MeshMaterial3d(m.leaf.clone()), t, mid));
+    if m.kind == PlantKind::Shrub {
+        leaf.insert(NotShadowCaster);
+    }
+    out(leaf.id());
+    if m.kind == PlantKind::Shrub {
+        // Кусты часто видны сверху (с холма, со стены), а импостер — плоский крест и сверху
+        // превращается в тёмную кляксу. Вдали у куста остаётся облегчённая листва (~450 треугольников).
+        out(commands.spawn((Mesh3d(m.lod1.1.clone()), MeshMaterial3d(m.leaf.clone()), t, far, NotShadowCaster)).id());
+    } else {
+        out(commands.spawn((Mesh3d(m.imp.clone()), MeshMaterial3d(m.imp_mat.clone()), t, far, NotShadowCaster)).id());
+    }
 }
 
 /// Сила и направление ветра в материалах листвы — только когда погода заметно изменилась
@@ -745,6 +763,12 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
             let (sx, sz) = (crate::level::ground_y(x + 1.0, z) - y, crate::level::ground_y(x, z + 1.0) - y);
             let slope = sx.abs().max(sz.abs());
             // На откосе трава редеет постепенно: отдельные пучки держатся и на осыпи.
+            // В горах выше границы леса луг редеет, а к снегу сходит на нет.
+            let line = crate::level::mountains::treeline(Vec2::new(x, z));
+            let alpine = ((y - line - 150.0) / 400.0).clamp(0.0, 1.0);
+            if hash2(gx, gz, 13) < alpine {
+                continue;
+            }
             if slope > 0.8 + 0.75 * hash2(gx, gz, 11) * hash2(gx, gz, 12) || !grass_allowed(x, z, y, colliders) {
                 continue;
             }

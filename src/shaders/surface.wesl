@@ -19,7 +19,8 @@ import bevy_pbr::{
 @else
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing, apply_fog},
+    mesh_view_bindings::fog,
 };
 
 /// Уровень моря (`terrain::WATER_Y`): город стоит на обрыве высоко над водой.
@@ -40,6 +41,12 @@ struct Surface {
     variants: vec4<f32>,
     // 1/м для каждого из четырёх вариантов.
     variant_inv: vec4<f32>,
+    // Дальняя земля (far_terrain.rs): x — 0 обычная поверхность, 1 — вблизи (фото), 2 — вдали
+    // (без фото); y — радиус купола неба; z — откуда поджимается глубина; w — длина пробега
+    // света в воздухе у моря в концах дымки уровня: чем больше, тем прозрачнее даль.
+    far: vec4<f32>,
+    // Прямоугольник старой карты: xmin, xmax, zmin, zmax.
+    far_rect: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
@@ -95,6 +102,7 @@ fn layer_depth(layer: i32) -> f32 {
         case 11 { return 0.02; }          // плиты
         case 19 { return 0.035; }         // солома
         case 9 { return 0.07; }           // скала
+        case 40 { return 0.06; }          // сланец гор
         case 18 { return 0.04; }          // галька
         case 6, 8 { return 0.03; }        // земля
         case 7 { return 0.02; }          // трава
@@ -692,6 +700,153 @@ fn perturb(n: vec3<f32>, grad: vec3<f32>, strength: f32) -> vec3<f32> {
     return normalize(n - g * strength * 0.02);
 }
 
+// ---------- дальняя земля (far_terrain.rs) ----------
+
+// Доля скалы, найденная в `far_plain` (для подсветки теней скалы, как у рельефа с фото).
+var<private> far_rock_k: f32;
+
+// Шум без ряби вдали: там, где его рисунок мельче точки экрана, — его среднее.
+fn fbm_aa(p: vec2<f32>) -> f32 {
+    let w = length(fwidth(p));
+    // Вдали шум мельче пиксела — сразу его среднее, без самого шума (дальней земли на экране
+    // много, и это заметно по кадру).
+    if w >= 1.2 {
+        return 0.47;
+    }
+    return mix(fbm(p), 0.47, smoothstep(0.35, 1.2, w));
+}
+
+// Дальняя земля внутри старой карты ближе купола (её рисует карта).
+fn far_hidden(w: vec3<f32>, d: f32, margin: f32) -> bool {
+    let r = surface.far_rect;
+    return w.x > r.x + margin && w.x < r.y - margin && w.z > r.z + margin && w.z < r.w - margin && d < surface.far.y - margin;
+}
+
+// Рельеф вдали по средним цветам слоёв: трава, сухая почва, осыпь, скала — те же маски и
+// числа, что у рельефа с фото (вид 19), только без самих фото.
+fn far_plain(wp: vec3<f32>, n: vec3<f32>, base_a: vec3<f32>, base_b: vec3<f32>, mean: vec3<f32>) -> Photo {
+    var o: Photo;
+    let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+    let grass = retint(mean, mean, base_a, surface.photo_mean.w);
+    let g_col = grass * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.02, 0.9), smoothstep(0.4, 0.85, fbm_aa(wp.xz * 0.02))) * vec3<f32>(0.42, 0.42, 0.68);
+    // Средний цвет слоя сухой почвы (L_SOIL в surface_layers.rs).
+    let soil_c = mix(vec3<f32>(0.2668, 0.1841, 0.0693) * vec3<f32>(0.5, 0.54, 0.46), g_col, 0.5);
+    let dry = smoothstep(0.5, 0.78, fbm_aa(wp.xz * 0.045) + 0.12);
+    var a = mix(g_col, soil_c, dry);
+    let bare = smoothstep(0.24, 0.33, slope + (fbm_aa(wp.xz * 0.3) - 0.47) * 0.1);
+    let stony = vec3<f32>(0.17, 0.155, 0.132) * mix(0.85, 1.12, fbm_aa(wp.xz * 0.37 + vec2<f32>(wp.y, 2.7)));
+    a = mix(a, stony, bare);
+    let rk = smoothstep(0.31, 0.5, slope + (fbm_aa(wp.xz * 0.08) - 0.47) * 0.3);
+    let strata = fbm_aa(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.9));
+    let rock_flat = 0.5 * (surface.photo_mean_b.rgb + base_b);
+    let rock_c = rock_flat * vec3<f32>(0.47, 0.455, 0.42) * mix(0.72, 1.12, strata) * 0.85;
+    a = mix(a, rock_c, rk);
+    far_rock_k = rk;
+    o.albedo = a;
+    o.n = n;
+    o.rough = 0.95;
+    return o;
+}
+
+// Горы: выше границы леса трава ниже и рыжее (альпийский луг), ещё выше — щебень; скала на
+// высоте серее; на пологом выше снеговой линии — снег пятнами, выше — сплошной; ниже границы
+// леса вдали (где деревьев уже не рисуют) — тёмный полог бора, вблизи под деревьями — хвоя.
+// `forest` — густота леса из меша (та же, по которой растут деревья вокруг игрока).
+fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32, snow_s: Photo, rock_s: Photo) {
+    let d = length(view.world_position.xyz - wp);
+    let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+    let p = wp.xz;
+    let y = wp.y;
+    let fold = fbm_aa(p / 700.0);
+    let line = 1650.0 + (fold - 0.47) * 520.0;
+    let veg = 1.0 - smoothstep(0.31, 0.5, slope);
+    let alp = smoothstep(line - 150.0, line + 250.0, y + (fbm_aa(p * 0.01) - 0.47) * 220.0);
+    let high = smoothstep(line + 450.0, line + 1100.0, y + (fbm_aa(p * 0.006 + vec2<f32>(3.1, 0.4)) - 0.47) * 400.0);
+    var a = (*ph).albedo;
+    a = mix(a, a * vec3<f32>(1.3, 1.12, 0.78), alp * veg);
+    // Вблизи на альпийском лугу пучков травы мало (vegetation.rs редеет их выше границы
+    // леса): земля — сам дёрн, светлее тёмной подложки под пучками, кочками, с камнями.
+    let near_k = (1.0 - smoothstep(35.0, 75.0, d)) * alp * veg;
+    let tussock = mix(0.8, 1.16, fbm_aa(p * 1.7 + vec2<f32>(2.2, 0.3))) * mix(0.9, 1.08, fbm_aa(p * 0.35));
+    a = mix(a, a * vec3<f32>(1.75, 1.85, 1.6) * tussock, near_k * 0.85);
+    // Камни в дёрне — вблизи; вдали они мельче пиксела и рябили бы белыми точками.
+    let stones = smoothstep(0.63, 0.7, fbm_aa(p * 0.7 + vec2<f32>(y * 0.02, 3.3))) * alp * veg * (1.0 - smoothstep(60.0, 160.0, d));
+    let stone_c = retint(rock_s.albedo, vec3<f32>(0.078, 0.073, 0.062), vec3<f32>(0.12, 0.117, 0.11), 1.0);
+    a = mix(a, stone_c, stones * 0.8);
+    (*ph).n = normalize(mix((*ph).n, rock_s.n, stones * 0.7));
+    let scree = vec3<f32>(0.15, 0.145, 0.135) * mix(0.75, 1.2, fbm_aa(p * 0.17 + vec2<f32>(y * 0.05, 1.7)));
+    a = mix(a, scree, high * veg * 0.85);
+    // Скала гор — серый известняк и сланец, без рыжины предгорий.
+    // Выше границы леса известняк предгорий сменяется серым сланцем (фото Rock030, слой
+    // alprock), перекрашенным под тон скалы рельефа.
+    let rockish = 1.0 - veg;
+    let up_k = rockish * smoothstep(line - 300.0, line + 700.0, y);
+    let lum = dot(a, vec3<f32>(0.3, 0.59, 0.11));
+    let slate = retint(rock_s.albedo, vec3<f32>(0.078, 0.073, 0.062), vec3<f32>(0.15, 0.148, 0.142), 1.0) * mix(0.8, 1.15, fbm_aa(vec2<f32>((wp.x + wp.z) * 0.03, wp.y * 0.4)));
+    a = mix(a, mix(vec3<f32>(lum) * vec3<f32>(0.97, 1.0, 1.04), slate, 0.7), up_k * 0.85);
+    (*ph).n = normalize(mix((*ph).n, rock_s.n, up_k * 0.6));
+    // Снег.
+    // Снеговая линия — выше границы леса и альпийских лугов (около 2,3 км, где по складкам
+    // ниже, где выше): склоны под вершинами — луг, щебень и скала, снег — на верхах.
+    let sn_line = 2250.0 + (fold - 0.47) * 700.0 + (fbm_aa(p * 0.004 + vec2<f32>(7.7, 2.2)) - 0.47) * 360.0;
+    let alt = smoothstep(sn_line, sn_line + 650.0, y);
+    let blot = fbm_aa(p * 0.03 + vec2<f32>(1.3, 5.1)) * 0.6 + fbm_aa(p * 0.13) * 0.4;
+    let hold = 1.0 - smoothstep(0.4, 0.7, slope + (blot - 0.47) * 0.3 - alt * 0.12);
+    let snow = smoothstep(0.25, 0.6, alt * hold + (blot - 0.47) * 0.5 * (1.0 - alt));
+    // Снег — ровный, с мягкими застругами; в тени чуть синее (это даёт уже свет неба).
+    // Фото снега (Snow006) с застругами; крупные волны надувов — шумом.
+    let gx = fbm_aa(p * 0.09 + vec2<f32>(0.037, 0.0)) - fbm_aa(p * 0.09 - vec2<f32>(0.037, 0.0));
+    let gz = fbm_aa(p * 0.09 + vec2<f32>(0.0, 0.037)) - fbm_aa(p * 0.09 - vec2<f32>(0.0, 0.037));
+    let sn_n = normalize(snow_s.n + vec3<f32>(gx, 0.0, gz) * 1.2);
+    let snow_c = snow_s.albedo / vec3<f32>(0.566, 0.573, 0.576) * vec3<f32>(0.7, 0.72, 0.76) * mix(0.88, 1.0, blot);
+    a = mix(a, snow_c, snow);
+    (*ph).rough = mix((*ph).rough, 0.7, snow);
+    (*ph).n = normalize(mix((*ph).n, sn_n, snow));
+    // Бор: вдали — полог крон (деревья там уже не рисуются), вблизи — хвоя под ними.
+    // Деревья дальше купола неба не видны (дальняя земля там сжата по глубине и закрывает
+    // их), поэтому полог проступает к куполу, а не позже.
+    let c0 = min(620.0, surface.far.y * 0.78);
+    let c1 = min(820.0, surface.far.y * 0.96);
+    let canopy = forest * smoothstep(c0, c1, d) * (1.0 - snow);
+    let crowns = fbm_aa(p * 0.11 + vec2<f32>(4.4, 9.9));
+    let can_c = vec3<f32>(0.026, 0.04, 0.024) * mix(0.55, 1.35, crowns);
+    a = mix(a, can_c, canopy);
+    (*ph).n = normalize(mix((*ph).n, normalize(n + vec3<f32>(crowns - 0.47, 0.0, fold - 0.47) * 0.6), canopy * 0.5));
+    let litter = forest * (1.0 - smoothstep(c0, c1, d)) * veg * (1.0 - snow);
+    a = mix(a, a * vec3<f32>(0.72, 0.66, 0.6) + vec3<f32>(0.012, 0.008, 0.004), litter * 0.55);
+    (*ph).albedo = a;
+}
+
+@if(!PREPASS_PIPELINE)
+// Воздушная перспектива дальней земли: до купола — та же дымка, что у всего уровня; дальше
+// свет гаснет в воздухе по его плотности (у моря гуще, к вершинам реже): подножия гор тонут
+// в голубоватой дымке, а снежные вершины видны чисто — как на горизонте.
+fn far_haze(c: vec4<f32>, wp: vec3<f32>, frag: vec2<f32>) -> vec4<f32> {
+    var col = c;
+@if(DISTANCE_FOG) {
+    let cam = view.world_position.xyz;
+    let v = wp - cam;
+    let d = max(length(v), 0.001);
+    let d0 = surface.far.y;
+    col = apply_fog(fog, c, cam + v * (min(d, d0) / d), cam, frag);
+    if d > d0 {
+        let hz = apply_fog(fog, vec4<f32>(0.0, 0.0, 0.0, 1.0), cam + v * (1.0e6 / d), cam, frag).rgb;
+        let h = 1500.0;
+        let y0 = max(cam.y + v.y * (d0 / d) - SEA_Y, 0.0);
+        let y1 = max(wp.y - SEA_Y, 0.0);
+        let dy = y1 - y0;
+        var dens = exp(-y0 / h);
+        if abs(dy) > 1.0 {
+            dens = h * (exp(-y0 / h) - exp(-y1 / h)) / dy;
+        }
+        // Пробег света — по концу дымки уровня (она идёт по погоде).
+        let tau = (d - d0) * dens / (max(fog.be.y, 50.0) * surface.far.w);
+        col = vec4<f32>(mix(col.rgb, hz, 1.0 - exp(-tau)), col.a);
+    }
+}
+    return col;
+}
+
 @fragment
 fn fragment(
     in: VertexOutput,
@@ -705,6 +860,14 @@ fn fragment(
     let grime_amount = surface.params2.y;
     let glow = surface.params2.z;
     let wp = in.world_position.xyz;
+@if(VERTEX_UVS_A) {
+    // Дальняя земля, ушедшая под землю старой карты (surface_vertex.wesl): её закрывает ближняя
+    // земля, и считать её незачем — а с `discard` в шейдере видеокарта сначала красит, потом
+    // проверяет глубину.
+    if surface.far.x > 0.5 && in.uv.y < -50.0 {
+        discard;
+    }
+}
     let n = normalize(pbr_input.world_normal);
     let base_a = pbr_input.material.base_color.rgb;
     let base_b = surface.color_b.rgb;
@@ -714,6 +877,11 @@ fn fragment(
     var N = pbr_input.N;
     // Добавка рассеянного света на скале обрывов (см. рельеф, вид 19).
     var rock_fill = 0.0;
+    // Густота леса дальней земли (её участки несут её в первом UV).
+    var far_forest = 0.0;
+@if(VERTEX_UVS_A) {
+    far_forest = select(0.0, in.uv.x, surface.far.x > 0.5);
+}
     var emissive = vec3<f32>(0.0);
     var water = false;
     // Объёмный рельеф: в полную силу вблизи, к 45 м сходит на нет (дальше его не разглядеть).
@@ -1026,116 +1194,152 @@ fn fragment(
         var ph: Photo;
         var mean = surface.photo_mean.rgb;
         if kind == 19 {
-            // Рельеф: трава и сухая почва на пологих местах, скала на крутых, галька у воды.
-            let slope = 1.0 - clamp(n.y, 0.0, 1.0);
-            // Номера слоёв почвы и гальки — L_SOIL и L_GRAVEL из surface_layers.rs.
-            let grass = photo_top(top, inv_top, wp, n, relief, 1.0);
-            let soil = photo_top(8, 1.0 / 3.5, wp + vec3<f32>(17.0, 0.0, 5.0), n, relief, 1.0);
-            let rock = photo_triplanar(side, side, inv_side, inv_side, wp * 0.5, n, relief);
-            let gravel = photo_top(18, 0.5, wp, n, relief, 1.0);
-            let dry = smoothstep(0.5, 0.78, fbm(wp.xz * 0.045) + fbm(wp.xz * 0.4) * 0.25);
-            // Вблизи это земля под пучками травы (тёмная, пучки растут поверх — vegetation.rs);
-            // дальше, чем растёт трава, — сам травяной ковёр, светлее и зеленее: иначе вокруг
-            // игрока было бы видно кольцо, где трава кончается.
-            let carpet = smoothstep(35.0, 75.0, length(view.world_position.xyz - wp));
-            let g_col = retint(grass.albedo, mean, base_a, tint) * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.02, 0.9), smoothstep(0.4, 0.85, fbm(wp.xz * 0.02))) * mix(vec3<f32>(0.215, 0.185, 0.36), vec3<f32>(0.42, 0.42, 0.68), carpet);
-            // Сухая почва под травой — тёмная, с прозеленью: светлая соломенная земля спорила
-            // с зелёной травой и пересвечивала кадр.
-            let soil_c = mix(soil.albedo * mix(vec3<f32>(0.4, 0.45, 0.36), vec3<f32>(0.5, 0.54, 0.46), carpet), g_col, 0.5);
-            ph.albedo = mix(g_col, soil_c, dry);
-            ph.n = normalize(mix(grass.n, soil.n, dry));
-            ph.rough = mix(grass.rough, soil.rough, dry);
-            // На крутом трава не держится: сначала голая земля с осыпью, круче — скала.
-            let bare = smoothstep(0.24, 0.33, slope + (fbm(wp.xz * 0.3) - 0.5) * 0.1 + (fbm(wp.xz * 0.9) - 0.5) * 0.05);
-            // Осыпь: голая земля вперемешку с щебнем, пятнами.
-            let scree = smoothstep(0.42, 0.62, fbm(wp.xz * 0.55 + vec2<f32>(7.3, 1.9))) * 0.75;
-            let bare_c = mix(mix(vec3<f32>(dot(soil.albedo, vec3<f32>(0.3, 0.6, 0.1))), soil.albedo, 0.45) * vec3<f32>(0.33, 0.32, 0.3), gravel.albedo * vec3<f32>(0.5, 0.5, 0.49), scree);
-            // На крутом проекция сверху растягивает рисунок земли полосами вдоль склона. Там
-            // рисунок берём со скалы (она снята с трёх сторон и не тянется): выходит плотный
-            // каменистый грунт, как на осыпающемся берегу.
-            let tilt_k = smoothstep(0.2, 0.42, slope);
-            let stony = clamp(rock.albedo / max(surface.photo_mean_b.rgb, vec3<f32>(0.02)), vec3<f32>(0.45), vec3<f32>(1.9)) * vec3<f32>(0.17, 0.155, 0.132) * mix(0.85, 1.12, fbm(wp.xz * 0.37 + vec2<f32>(wp.y, 2.7)));
-            // Щебень на каменистом грунте: мелкие камни разного тона с тёмными щелями между ними
-            // (вблизи; дальше 45 м они мельче пиксела и только рябят).
-            let peb_far = 1.0 - smoothstep(18.0, 45.0, length(view.world_position.xyz - wp));
-            let peb = voronoi(vec2<f32>(wp.x + wp.y * 0.7, wp.z + wp.y * 0.6) * 3.3);
-            let peb_gap = 1.0 - smoothstep(0.02, 0.14, peb.y - peb.x);
-            let pebbles = mix(1.0, mix(0.78, 1.22, peb.z) * (1.0 - 0.45 * peb_gap), peb_far * smoothstep(0.3, 0.6, fbm(wp.xz * 0.8 + vec2<f32>(wp.y, 5.5))));
-            let bare_cc = mix(bare_c, stony * pebbles, tilt_k);
-            ph.albedo = mix(ph.albedo, bare_cc, bare);
-            ph.n = normalize(mix(ph.n, mix(mix(soil.n, gravel.n, scree), normalize(mix(n, rock.n, 0.6)), tilt_k), bare));
-            ph.rough = mix(ph.rough, mix(soil.rough, gravel.rough, scree), bare);
-            let rk = smoothstep(0.31, 0.5, slope + (fbm(wp.xz * 0.08) - 0.5) * 0.3 + (fbm(wp.xz * 0.6) - 0.5) * 0.12);
-            // Скала обрывов: серый обветренный известняк пластами (светлый на солнце выгорал в белое
-            // пятно), сверху по уступам — тёмные потёки.
-            let strata = fbm(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.9));
-            let drip = smoothstep(0.45, 0.8, fbm(vec2<f32>((wp.x - wp.z) * 0.7, wp.y * 0.12)));
-            // Чёрные щели скана на солнце выглядят кляксами — контраст картинки убавлен.
-            let rock_flat = 0.5 * (surface.photo_mean_b.rgb + base_b);
-            // Самые чёрные щели скана подняты к среднему тону: на солнце они лежали кляксами.
-            let rock_a = mix(rock.albedo, max(rock.albedo, surface.photo_mean_b.rgb * 0.6), 0.5);
-            let rock_c = mix(rock_flat, retint(rock_a, surface.photo_mean_b.rgb, base_b, 0.5), mix(0.6, 0.9, pom_k)) * vec3<f32>(0.47, 0.455, 0.42) * mix(0.72, 1.12, strata) * (1.0 - 0.3 * drip);
-            // Скала ломается на блоки по пластам и трещинам: у каждого блока свой наклон грани
-            // и тон, между блоками — тёмные щели. Без этого обрыв читался гладкой «подушкой».
-            // Вблизи рельеф скалы в полную силу (резкие грани и трещинки), вдали мягче — там он рябит.
-            var crag_n = normalize(mix(n, rock.n, mix(0.4, 0.7, pom_k)));
-            var crag = 1.0;
-            if rk > 0.01 {
-                // Пласты лежат почти горизонтально и длинные; трещины идут не сплошной сеткой, а
-                // местами (сплошная сетка читалась каменной кладкой).
-                let warp = fbm(wp.xz * 0.21 + vec2<f32>(wp.y * 0.3, 4.1)) - 0.5;
-                let ly = wp.y * 0.5 + fbm(wp.xz * 0.06) * 2.2 + warp * 0.9;
-                let wx = smoothstep(0.3, 0.7, n.x * n.x / max(n.x * n.x + n.z * n.z, 1e-4));
-                let va = voronoi(vec2<f32>(wp.z * 0.17 + ly * 0.2 + warp, ly));
-                let vb = voronoi(vec2<f32>(wp.x * 0.17 - ly * 0.2 + warp, ly + 3.7));
-                let far = 1.0 - smoothstep(250.0, 500.0, length(view.world_position.xyz - wp));
-                let open = smoothstep(0.38, 0.62, fbm(vec2<f32>(wp.x + wp.z, wp.y * 2.0) * 0.23 + vec2<f32>(9.2, 3.3)));
-                let gap = mix(1.0 - smoothstep(0.02, 0.13, vb.y - vb.x), 1.0 - smoothstep(0.02, 0.13, va.y - va.x), wx) * far * mix(0.25, 1.0, open);
-                let id = mix(vb.z, va.z, step(0.5, wx));
-                crag = mix(0.82, 1.12, id) * (1.0 - 0.5 * gap);
-                let tilt = vec3<f32>(fract(id * 17.3) - 0.5, (fract(id * 5.1) - 0.5) * 0.5, fract(id * 29.7) - 0.5);
-                crag_n = normalize(crag_n + tilt * 0.7 * far * (1.0 - gap));
-                // Уступы пластов: низ каждого пласта выступает полочкой и ловит свет, верх уходит под
-                // карниз следующего и лежит в тени — на отвесной стене это главный рисунок (без него
-                // обрыв через бухту был ровной светлой лентой). Сила у каждого пласта своя.
-                let lp = ly * 1.3 + fbm(vec2<f32>(wp.x - wp.z, wp.y) * 0.13) * 0.8;
-                let lf = fract(lp);
-                let ledge_k = far * (1.0 - smoothstep(0.2, 0.5, fwidth(lp))) * mix(0.3, 1.0, smoothstep(0.35, 0.65, fbm(vec2<f32>((wp.x + wp.z) * 0.07, floor(lp) * 1.7))));
-                let under = smoothstep(0.5, 0.97, lf) * ledge_k;
-                crag = crag * (1.0 - 0.42 * under);
-                crag_n = normalize(crag_n + vec3<f32>(0.0, (0.42 - lf) * 0.9 * ledge_k, 0.0));
+            if surface.far.x < 1.5 {
+                // Рельеф: трава и сухая почва на пологих местах, скала на крутых, галька у воды.
+                let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+                // Номера слоёв почвы и гальки — L_SOIL и L_GRAVEL из surface_layers.rs.
+                let grass = photo_top(top, inv_top, wp, n, relief, 1.0);
+                let soil = photo_top(8, 1.0 / 3.5, wp + vec3<f32>(17.0, 0.0, 5.0), n, relief, 1.0);
+                let rock = photo_triplanar(side, side, inv_side, inv_side, wp * 0.5, n, relief);
+                let gravel = photo_top(18, 0.5, wp, n, relief, 1.0);
+                let dry = smoothstep(0.5, 0.78, fbm(wp.xz * 0.045) + fbm(wp.xz * 0.4) * 0.25);
+                // Вблизи это земля под пучками травы (тёмная, пучки растут поверх — vegetation.rs);
+                // дальше, чем растёт трава, — сам травяной ковёр, светлее и зеленее: иначе вокруг
+                // игрока было бы видно кольцо, где трава кончается.
+                let carpet = smoothstep(35.0, 75.0, length(view.world_position.xyz - wp));
+                let g_col = retint(grass.albedo, mean, base_a, tint) * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.02, 0.9), smoothstep(0.4, 0.85, fbm(wp.xz * 0.02))) * mix(vec3<f32>(0.215, 0.185, 0.36), vec3<f32>(0.42, 0.42, 0.68), carpet);
+                // Сухая почва под травой — тёмная, с прозеленью: светлая соломенная земля спорила
+                // с зелёной травой и пересвечивала кадр.
+                let soil_c = mix(soil.albedo * mix(vec3<f32>(0.4, 0.45, 0.36), vec3<f32>(0.5, 0.54, 0.46), carpet), g_col, 0.5);
+                ph.albedo = mix(g_col, soil_c, dry);
+                ph.n = normalize(mix(grass.n, soil.n, dry));
+                ph.rough = mix(grass.rough, soil.rough, dry);
+                // На крутом трава не держится: сначала голая земля с осыпью, круче — скала.
+                let bare = smoothstep(0.24, 0.33, slope + (fbm(wp.xz * 0.3) - 0.5) * 0.1 + (fbm(wp.xz * 0.9) - 0.5) * 0.05);
+                // Осыпь: голая земля вперемешку с щебнем, пятнами.
+                let scree = smoothstep(0.42, 0.62, fbm(wp.xz * 0.55 + vec2<f32>(7.3, 1.9))) * 0.75;
+                let bare_c = mix(mix(vec3<f32>(dot(soil.albedo, vec3<f32>(0.3, 0.6, 0.1))), soil.albedo, 0.45) * vec3<f32>(0.33, 0.32, 0.3), gravel.albedo * vec3<f32>(0.5, 0.5, 0.49), scree);
+                // На крутом проекция сверху растягивает рисунок земли полосами вдоль склона. Там
+                // рисунок берём со скалы (она снята с трёх сторон и не тянется): выходит плотный
+                // каменистый грунт, как на осыпающемся берегу.
+                let tilt_k = smoothstep(0.2, 0.42, slope);
+                let stony = clamp(rock.albedo / max(surface.photo_mean_b.rgb, vec3<f32>(0.02)), vec3<f32>(0.45), vec3<f32>(1.9)) * vec3<f32>(0.17, 0.155, 0.132) * mix(0.85, 1.12, fbm(wp.xz * 0.37 + vec2<f32>(wp.y, 2.7)));
+                // Щебень на каменистом грунте: мелкие камни разного тона с тёмными щелями между ними
+                // (вблизи; дальше 45 м они мельче пиксела и только рябят).
+                let peb_far = 1.0 - smoothstep(18.0, 45.0, length(view.world_position.xyz - wp));
+                let peb = voronoi(vec2<f32>(wp.x + wp.y * 0.7, wp.z + wp.y * 0.6) * 3.3);
+                let peb_gap = 1.0 - smoothstep(0.02, 0.14, peb.y - peb.x);
+                let pebbles = mix(1.0, mix(0.78, 1.22, peb.z) * (1.0 - 0.45 * peb_gap), peb_far * smoothstep(0.3, 0.6, fbm(wp.xz * 0.8 + vec2<f32>(wp.y, 5.5))));
+                let bare_cc = mix(bare_c, stony * pebbles, tilt_k);
+                ph.albedo = mix(ph.albedo, bare_cc, bare);
+                ph.n = normalize(mix(ph.n, mix(mix(soil.n, gravel.n, scree), normalize(mix(n, rock.n, 0.6)), tilt_k), bare));
+                ph.rough = mix(ph.rough, mix(soil.rough, gravel.rough, scree), bare);
+                let rk = smoothstep(0.31, 0.5, slope + (fbm(wp.xz * 0.08) - 0.5) * 0.3 + (fbm(wp.xz * 0.6) - 0.5) * 0.12);
+                // Скала обрывов: серый обветренный известняк пластами (светлый на солнце выгорал в белое
+                // пятно), сверху по уступам — тёмные потёки.
+                let strata = fbm(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.9));
+                let drip = smoothstep(0.45, 0.8, fbm(vec2<f32>((wp.x - wp.z) * 0.7, wp.y * 0.12)));
+                // Чёрные щели скана на солнце выглядят кляксами — контраст картинки убавлен.
+                let rock_flat = 0.5 * (surface.photo_mean_b.rgb + base_b);
+                // Самые чёрные щели скана подняты к среднему тону: на солнце они лежали кляксами.
+                let rock_a = mix(rock.albedo, max(rock.albedo, surface.photo_mean_b.rgb * 0.6), 0.5);
+                let rock_c = mix(rock_flat, retint(rock_a, surface.photo_mean_b.rgb, base_b, 0.5), mix(0.6, 0.9, pom_k)) * vec3<f32>(0.47, 0.455, 0.42) * mix(0.72, 1.12, strata) * (1.0 - 0.3 * drip);
+                // Скала ломается на блоки по пластам и трещинам: у каждого блока свой наклон грани
+                // и тон, между блоками — тёмные щели. Без этого обрыв читался гладкой «подушкой».
+                // Вблизи рельеф скалы в полную силу (резкие грани и трещинки), вдали мягче — там он рябит.
+                var crag_n = normalize(mix(n, rock.n, mix(0.4, 0.7, pom_k)));
+                var crag = 1.0;
+                if rk > 0.01 {
+                    // Пласты лежат почти горизонтально и длинные; трещины идут не сплошной сеткой, а
+                    // местами (сплошная сетка читалась каменной кладкой).
+                    let warp = fbm(wp.xz * 0.21 + vec2<f32>(wp.y * 0.3, 4.1)) - 0.5;
+                    let ly = wp.y * 0.5 + fbm(wp.xz * 0.06) * 2.2 + warp * 0.9;
+                    let wx = smoothstep(0.3, 0.7, n.x * n.x / max(n.x * n.x + n.z * n.z, 1e-4));
+                    let va = voronoi(vec2<f32>(wp.z * 0.17 + ly * 0.2 + warp, ly));
+                    let vb = voronoi(vec2<f32>(wp.x * 0.17 - ly * 0.2 + warp, ly + 3.7));
+                    let far = 1.0 - smoothstep(250.0, 500.0, length(view.world_position.xyz - wp));
+                    let open = smoothstep(0.38, 0.62, fbm(vec2<f32>(wp.x + wp.z, wp.y * 2.0) * 0.23 + vec2<f32>(9.2, 3.3)));
+                    let gap = mix(1.0 - smoothstep(0.02, 0.13, vb.y - vb.x), 1.0 - smoothstep(0.02, 0.13, va.y - va.x), wx) * far * mix(0.25, 1.0, open);
+                    let id = mix(vb.z, va.z, step(0.5, wx));
+                    crag = mix(0.82, 1.12, id) * (1.0 - 0.5 * gap);
+                    let tilt = vec3<f32>(fract(id * 17.3) - 0.5, (fract(id * 5.1) - 0.5) * 0.5, fract(id * 29.7) - 0.5);
+                    crag_n = normalize(crag_n + tilt * 0.7 * far * (1.0 - gap));
+                    // Уступы пластов: низ каждого пласта выступает полочкой и ловит свет, верх уходит под
+                    // карниз следующего и лежит в тени — на отвесной стене это главный рисунок (без него
+                    // обрыв через бухту был ровной светлой лентой). Сила у каждого пласта своя.
+                    let lp = ly * 1.3 + fbm(vec2<f32>(wp.x - wp.z, wp.y) * 0.13) * 0.8;
+                    let lf = fract(lp);
+                    let ledge_k = far * (1.0 - smoothstep(0.2, 0.5, fwidth(lp))) * mix(0.3, 1.0, smoothstep(0.35, 0.65, fbm(vec2<f32>((wp.x + wp.z) * 0.07, floor(lp) * 1.7))));
+                    let under = smoothstep(0.5, 0.97, lf) * ledge_k;
+                    crag = crag * (1.0 - 0.42 * under);
+                    crag_n = normalize(crag_n + vec3<f32>(0.0, (0.42 - lf) * 0.9 * ledge_k, 0.0));
+                }
+                // Живой камень: серо-оливковый лишайник пятнами и тёмный мох на гранях, глядящих вверх.
+                let lichen = smoothstep(0.52, 0.74, fbm(vec2<f32>(wp.x + wp.y * 0.6, wp.z - wp.y * 0.5) * 0.9)) * smoothstep(0.3, 0.62, fbm(wp.xz * 3.1 + vec2<f32>(wp.y * 2.0, 1.3)));
+                // Мох — по наклону самой скалы (не по полочкам пластов: с ними он лез на всю стену) и
+                // мягкими пятнами; цвет тёмно-оливковый: почти чёрный мох в тени читался синими кляксами.
+                let moss = smoothstep(0.66, 0.86, normalize(mix(n, rock.n, 0.5)).y) * smoothstep(0.35, 0.75, fbm(wp.xz * 1.3 + vec2<f32>(3.1, wp.y)));
+                var rock_cc = rock_c * crag;
+                rock_cc = mix(rock_cc, (rock_cc * 0.55 + vec3<f32>(0.035, 0.04, 0.022)) * vec3<f32>(0.9, 1.0, 0.72), lichen * 0.6);
+                rock_cc = mix(rock_cc, vec3<f32>(0.06, 0.075, 0.03) * (0.6 + rock_a.g / max(surface.photo_mean_b.g, 0.02) * 0.5), moss * 0.6);
+                ph.albedo = mix(ph.albedo, rock_cc, rk);
+                // Светлая скала сама подсвечивает свои тени отражённым светом: без добавки тени елей
+                // лежали на обрыве иссиня-чёрными кляксами (на референсе тень на камне серая).
+                rock_fill = rk;
+                // Свет вскользь: грани рельефа, отвернувшиеся от солнца, гасли целиком и на светлой
+                // стене лежали сине-чёрными кляксами (а на теневой стене загорались белыми). Грань
+                // рельефа получает не меньше половины и не больше двух долей света самой стены.
+                let wall_l = max(dot(n, pom_sun), 0.0);
+                let crag_l = dot(crag_n, pom_sun);
+                crag_n = normalize(crag_n + pom_sun * (max(wall_l * 0.5 - crag_l, 0.0) - max(crag_l - wall_l * 1.9 - 0.2 * smoothstep(0.0, 0.2, wall_l), 0.0)));
+                ph.n = normalize(mix(ph.n, crag_n, rk));
+                ph.rough = mix(ph.rough, rock.rough, rk);
+                let shore = 1.0 - smoothstep(SEA_Y + 0.4, SEA_Y + 1.8, wp.y + (fbm(wp.xz * 0.3) - 0.5) * 0.8);
+                // Галька лежит только на пологом берегу: у подножия обрыва в воду уходит сама скала
+                // (галька снята сверху и на крутом тянулась вдоль склона серой рябой полосой).
+                let beach = shore * (1.0 - smoothstep(0.3, 0.5, slope));
+                ph.albedo = mix(ph.albedo, gravel.albedo, beach);
+                ph.n = normalize(mix(ph.n, gravel.n, beach));
+                ph.rough = mix(ph.rough, gravel.rough * 0.7, beach);
+                // У самой воды берег мокрый: тёмная полоса с прозеленью (уровень воды — SEA_Y).
+                let wet_edge = 1.0 - smoothstep(SEA_Y + 0.1, SEA_Y + 0.8, wp.y + (fbm(wp.xz * 0.7) - 0.5) * 0.5);
+                ph.albedo = ph.albedo * mix(vec3<f32>(1.0), vec3<f32>(0.5, 0.54, 0.46), wet_edge);
+                ph.rough = mix(ph.rough, 0.4, wet_edge * 0.7);
+            } else {
+                // Дальняя земля вдали: тот же рисунок, что у рельефа с фото, но по средним
+                // цветам слоёв — фото на таком расстоянии всё равно сливается в один тон.
+                ph = far_plain(wp, n, base_a, base_b, mean);
+                rock_fill = far_rock_k;
             }
-            // Живой камень: серо-оливковый лишайник пятнами и тёмный мох на гранях, глядящих вверх.
-            let lichen = smoothstep(0.52, 0.74, fbm(vec2<f32>(wp.x + wp.y * 0.6, wp.z - wp.y * 0.5) * 0.9)) * smoothstep(0.3, 0.62, fbm(wp.xz * 3.1 + vec2<f32>(wp.y * 2.0, 1.3)));
-            // Мох — по наклону самой скалы (не по полочкам пластов: с ними он лез на всю стену) и
-            // мягкими пятнами; цвет тёмно-оливковый: почти чёрный мох в тени читался синими кляксами.
-            let moss = smoothstep(0.66, 0.86, normalize(mix(n, rock.n, 0.5)).y) * smoothstep(0.35, 0.75, fbm(wp.xz * 1.3 + vec2<f32>(3.1, wp.y)));
-            var rock_cc = rock_c * crag;
-            rock_cc = mix(rock_cc, (rock_cc * 0.55 + vec3<f32>(0.035, 0.04, 0.022)) * vec3<f32>(0.9, 1.0, 0.72), lichen * 0.6);
-            rock_cc = mix(rock_cc, vec3<f32>(0.06, 0.075, 0.03) * (0.6 + rock_a.g / max(surface.photo_mean_b.g, 0.02) * 0.5), moss * 0.6);
-            ph.albedo = mix(ph.albedo, rock_cc, rk);
-            // Светлая скала сама подсвечивает свои тени отражённым светом: без добавки тени елей
-            // лежали на обрыве иссиня-чёрными кляксами (на референсе тень на камне серая).
-            rock_fill = rk;
-            // Свет вскользь: грани рельефа, отвернувшиеся от солнца, гасли целиком и на светлой
-            // стене лежали сине-чёрными кляксами (а на теневой стене загорались белыми). Грань
-            // рельефа получает не меньше половины и не больше двух долей света самой стены.
-            let wall_l = max(dot(n, pom_sun), 0.0);
-            let crag_l = dot(crag_n, pom_sun);
-            crag_n = normalize(crag_n + pom_sun * (max(wall_l * 0.5 - crag_l, 0.0) - max(crag_l - wall_l * 1.9 - 0.2 * smoothstep(0.0, 0.2, wall_l), 0.0)));
-            ph.n = normalize(mix(ph.n, crag_n, rk));
-            ph.rough = mix(ph.rough, rock.rough, rk);
-            let shore = 1.0 - smoothstep(SEA_Y + 0.4, SEA_Y + 1.8, wp.y + (fbm(wp.xz * 0.3) - 0.5) * 0.8);
-            // Галька лежит только на пологом берегу: у подножия обрыва в воду уходит сама скала
-            // (галька снята сверху и на крутом тянулась вдоль склона серой рябой полосой).
-            let beach = shore * (1.0 - smoothstep(0.3, 0.5, slope));
-            ph.albedo = mix(ph.albedo, gravel.albedo, beach);
-            ph.n = normalize(mix(ph.n, gravel.n, beach));
-            ph.rough = mix(ph.rough, gravel.rough * 0.7, beach);
-            // У самой воды берег мокрый: тёмная полоса с прозеленью (уровень воды — SEA_Y).
-            let wet_edge = 1.0 - smoothstep(SEA_Y + 0.1, SEA_Y + 0.8, wp.y + (fbm(wp.xz * 0.7) - 0.5) * 0.5);
-            ph.albedo = ph.albedo * mix(vec3<f32>(1.0), vec3<f32>(0.5, 0.54, 0.46), wet_edge);
-            ph.rough = mix(ph.rough, 0.4, wet_edge * 0.7);
+            if surface.far.x > 0.5 {
+                // Горы: альпийские луга выше леса, серая скала, снег, бор вдали. Вблизи —
+                // фото снега и сланца (слои snow, alprock в surface_layers.rs), вдали — их средний цвет.
+                var snow_s: Photo;
+                var rock_s: Photo;
+                if surface.far.x < 1.5 {
+                    snow_s = photo_top(39, 1.0 / 3.0, wp, n, relief, 1.0);
+                    rock_s = photo_triplanar(40, 40, 1.0 / 5.0, 1.0 / 5.0, wp * 0.5, n, relief);
+                } else {
+                    snow_s.albedo = vec3<f32>(0.566, 0.573, 0.576);
+                    snow_s.n = n;
+                    snow_s.rough = 0.7;
+                    rock_s.albedo = vec3<f32>(0.078, 0.073, 0.062);
+                    rock_s.n = n;
+                    rock_s.rough = 0.9;
+                }
+                far_alpine(&ph, wp, n, far_forest, snow_s, rock_s);
+                // Дальнее море (дальше сетки воды, 2,5 км от камеры): дно дальней земли там
+                // поднято под самую воду (far_terrain.rs), и рисуем его гладью — тёмной, с
+                // отражением неба и бликом солнца.
+                if wp.y < SEA_Y - 1.0 {
+                    let dd = length(view.world_position.xz - wp.xz);
+                    let sea_k = smoothstep(2200.0, 2450.0, dd);
+                    let ripple = vec3<f32>(fbm_aa(wp.xz * 0.004) - 0.47, 0.0, fbm_aa(wp.xz * 0.004 + vec2<f32>(5.3, 1.7)) - 0.47) * 0.06;
+                    ph.albedo = mix(ph.albedo, vec3<f32>(0.012, 0.03, 0.04), sea_k);
+                    ph.n = normalize(mix(ph.n, normalize(vec3<f32>(0.0, 1.0, 0.0) + ripple), sea_k));
+                    ph.rough = mix(ph.rough, 0.12, sea_k);
+                }
+            }
             color = ph.albedo;
         } else {
             if kind == 15 {
@@ -1313,7 +1517,14 @@ fn fragment(
 } @else {
     pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill);
     out.color = apply_pbr_lighting(pbr_input);
+    if surface.far.x > 0.5 {
+        out.color = far_haze(out.color, wp, in.position.xy);
+    }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }
+    // Дальняя земля под землёй старой карты (ближе купола) не нужна.
+    if surface.far.x > 0.5 && far_hidden(wp, length(view.world_position.xyz - wp), 3.0) {
+        discard;
+    }
     return out;
 }

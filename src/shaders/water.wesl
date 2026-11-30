@@ -46,6 +46,8 @@ struct Water {
     // x — высота волн (ветер), y — уровень моря, z — 1: трассировка отражений по экрану,
     // w — запас.
     waves: vec4<f32>,
+    // x — 1, когда есть дальняя земля, y — радиус купола неба (см. far_squash).
+    far: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100)
@@ -111,7 +113,11 @@ const STEEP: f32 = 0.62;
 
 fn map_at(xz: vec2<f32>) -> vec4<f32> {
     let uv = (xz + vec2<f32>(MAP_HALF)) / (2.0 * MAP_HALF);
-    return textureSampleLevel(water_map, water_map_sampler, uv, 0.0);
+    let m = textureSampleLevel(water_map, water_map_sampler, uv, 0.0);
+    // За краем карты глубин — открытое море (глубоко, полные волны, берег далеко): иначе
+    // край карты растягивался бы на всё дальнее море мелководьем, сквозь которое видно дно.
+    let out = max(abs(xz) - vec2<f32>(MAP_HALF), vec2<f32>(0.0));
+    return mix(m, vec4<f32>(1.0, 1.0, 0.0, 1.0), smoothstep(0.0, 80.0, max(out.x, out.y)));
 }
 
 struct Gerstner {
@@ -153,6 +159,23 @@ fn gerstner(p: vec2<f32>, t: f32, amp: f32, fade_dist: f32) -> Gerstner {
     return g;
 }
 
+// Дальше купола неба дальняя земля сжимается по глубине в полосу перед куполом
+// (surface_vertex.wesl, far_clip) — вода сжимается так же, иначе дно закрывало бы море.
+fn far_squash(w: vec3<f32>) -> vec4<f32> {
+    let cam = view.world_position.xyz;
+    let v = w - cam;
+    let d = length(v);
+    let s0 = water.far.y * 0.975;
+    if water.far.x < 0.5 || d <= s0 {
+        return position_world_to_clip(w);
+    }
+    let band = water.far.y * 0.995 - s0;
+    let x = (d - s0) / s0;
+    let xm = max((52800.0 - s0) / s0, 1.0);
+    let d2 = s0 + band * log(1.0 + x) / log(1.0 + xm);
+    return position_world_to_clip(cam + v * (d2 / d));
+}
+
 @vertex
 fn vertex(vertex_in: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -164,7 +187,7 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     let g = gerstner(world.xz, globals.time, water.waves.x * m.g, dist);
     let wp = world + g.offset;
     out.world_position = vec4<f32>(wp, 1.0);
-    out.position = position_world_to_clip(wp);
+    out.position = far_squash(wp);
     out.world_normal = g.normal;
 @if(VERTEX_UVS_A)
     out.uv = vec2<f32>(g.crest, m.g);
@@ -382,6 +405,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             have_depth = true;
         }
     }
+    // За краем карты — открытое море: дно дальней земли там поднято под самую воду
+    // (far_terrain.rs, чтобы вдали, за сеткой воды, оно рисовалось гладью), а толщу берём
+    // как в глубоком море.
+    let open_o = max(abs(wp.xz) - vec2<f32>(MAP_HALF), vec2<f32>(0.0));
+    let open_k = smoothstep(0.0, 80.0, max(open_o.x, open_o.y));
+    ray_len = mix(ray_len, max(ray_len, 80.0), open_k);
     let thick = ray_len * max(v.y, 0.05);
 
     // Прибой: полосы пены бегут к берегу и рвутся на кружево.
@@ -489,6 +518,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             } else {
                 len = max(water_z - sz, 0.0);
             }
+            len = mix(len, max(len, 80.0), open_k);
         }
         var bottom = scene_color(uv);
         // Дно сквозь толщу размыто тем сильнее, чем толще вода: резкие края теней и швы

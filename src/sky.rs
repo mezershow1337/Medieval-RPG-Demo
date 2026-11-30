@@ -84,6 +84,9 @@ pub struct WaterUniform {
     pub params: Vec4,
     /// x — высота волн (ветер), y — уровень моря, z — отражения трассировкой по кадру, w — запас.
     pub waves: Vec4,
+    /// x — 1, когда есть дальняя земля (far_terrain.rs), y — радиус купола неба: дальше купола
+    /// вода сжимается по глубине так же, как дальняя земля, иначе та закрывала бы море.
+    pub far: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
@@ -138,6 +141,7 @@ pub fn water_material(m: &Mood, map: Option<Handle<Image>>, full: bool) -> Water
                 shallow: Vec4::new(0.035, 0.085, 0.08, 1.0),
                 params: Vec4::new(if m.day { 2.0 } else { 3.0 }, 1.0, 1.0, if full { 0.0 } else { 1.0 }),
                 waves: Vec4::new(1.0, crate::level::WATER_Y, 1.0, 0.0),
+                far: Vec4::ZERO,
             },
             map,
             clouds: None,
