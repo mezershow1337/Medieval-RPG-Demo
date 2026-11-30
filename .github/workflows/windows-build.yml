@@ -62,6 +62,7 @@ jobs:
           Copy-Item launcher/target/release/MedievalRPGLauncher.exe MedievalRPGLauncher.exe
           Copy-Item -Recurse assets "$dir/assets"
           Copy-Item "dist/README-Как-играть.txt" "$dir/"
+          Copy-Item "dist/*.bat" "$dir/"
           Compress-Archive -Path $dir -DestinationPath MedievalRPG-windows.zip -CompressionLevel Optimal
           "{0:N1} МБ" -f ((Get-Item MedievalRPG-windows.zip).Length / 1MB)
 
