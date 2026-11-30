@@ -143,7 +143,7 @@ fn layer_depth(layer: i32) -> f32 {
         case 6, 8 { return 0.03; }        // земля
         case 7 { return 0.02; }          // трава
         case 4 { return 0.018; }          // доски
-        case 39 { return 0.012; }         // створки ворот: щели и шляпки гвоздей
+        case 41 { return 0.012; }         // створки ворот: щели и шляпки гвоздей
         case 5 { return 0.012; }          // брус
         case 2 { return 0.008; }          // штукатурка
         default { return 0.0; }
@@ -248,7 +248,7 @@ fn photo_plane(layer: i32, uv0: vec2<f32>, t: vec3<f32>, b: vec3<f32>, n: vec3<f
 // копия поверх них даёт косые «призрачные» швы и камни другого размера, поэтому для них
 // вторую выборку не подмешиваем. Номера — из surface_layers.rs.
 fn layer_has_grid(layer: i32) -> bool {
-    return layer == 0 || layer == 1 || layer == 4 || layer == 5 || layer == 10 || layer == 11 || layer == 13 || layer == 14 || layer == 39;
+    return layer == 0 || layer == 1 || layer == 4 || layer == 5 || layer == 10 || layer == 11 || layer == 13 || layer == 14 || layer == 41;
 }
 
 // Сверху — две выборки: обычная и повёрнутая на ~37° крупнее, смешанные по мягкому шуму,
