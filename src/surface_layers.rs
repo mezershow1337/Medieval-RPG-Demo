@@ -88,6 +88,10 @@ pub const LAYERS: &[Layer] = &[
     Layer { name: "wood_b", source: "weathered_planks", meters: 4.00, mean: [0.4729, 0.3092, 0.1390] },
     // 38 — доски, вариант 3: старые, с сучками (фотоскан Poly Haven)
     Layer { name: "wood_c", source: "old_planks_02", meters: 4.00, mean: [0.4729, 0.3091, 0.1390] },
+    // 39 — снег: слежавшийся, с мелкими застругами (горы выше снеговой линии)
+    Layer { name: "snow", source: "Snow006", meters: 3.00, mean: [0.5659, 0.5725, 0.5763] },
+    // 40 — серый сланец и известняк высокогорья: скалы Главной гряды
+    Layer { name: "alprock", source: "Rock030", meters: 5.00, mean: [0.0784, 0.0733, 0.0616] },
 ];
 
 pub const L_ASHLAR: u32 = 0;
@@ -129,3 +133,5 @@ pub const L_LIMEWASH_B: u32 = 35;
 pub const L_LIMEWASH_C: u32 = 36;
 pub const L_WOOD_B: u32 = 37;
 pub const L_WOOD_C: u32 = 38;
+pub const L_SNOW: u32 = 39;
+pub const L_ALPROCK: u32 = 40;

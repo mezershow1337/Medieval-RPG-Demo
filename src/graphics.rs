@@ -397,6 +397,8 @@ pub struct GraphicsPlugin;
 impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/surface.wesl");
+        embedded_asset!(app, "shaders/surface_vertex.wesl");
+        embedded_asset!(app, "shaders/surface_prepass_vertex.wesl");
         embedded_asset!(app, "shaders/glass.wesl");
         embedded_asset!(app, "shaders/flame.wesl");
         embedded_asset!(app, "shaders/sky.wesl");
@@ -474,6 +476,14 @@ pub struct SurfaceExt {
     /// 1/метров на тайл для каждого из четырёх вариантов.
     #[uniform(100)]
     pub variant_inv: Vec4,
+    /// Дальняя земля (`far_terrain.rs`): x — 0 обычная поверхность, 1 — вблизи (с фото),
+    /// 2 — вдали (без фото); y — радиус купола неба; z — откуда поджимать глубину; w — докуда
+    /// тянется земля.
+    #[uniform(100)]
+    pub far: Vec4,
+    /// Прямоугольник старой карты (xmin, xmax, zmin, zmax): там ближе купола землю рисует карта.
+    #[uniform(100)]
+    pub far_rect: Vec4,
     /// Цвет фото (массив слоёв, sRGB).
     #[texture(101, dimension = "2d_array")]
     #[sampler(102)]
@@ -495,6 +505,12 @@ pub struct SurfaceExt {
 }
 
 impl MaterialExtension for SurfaceExt {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://medieval_rpg/shaders/surface_vertex.wesl".into()
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://medieval_rpg/shaders/surface_prepass_vertex.wesl".into()
+    }
     fn fragment_shader() -> ShaderRef {
         "embedded://medieval_rpg/shaders/surface.wesl".into()
     }
@@ -620,6 +636,8 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
             photo_mean_b: if mat == Mat::Water { Vec4::new(if mood().day { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0) } else { mean(side).extend(relief) },
             variants: Vec4::new(vt[0] as f32, vt[1] as f32, vs[0] as f32, vs[1] as f32),
             variant_inv: Vec4::new(inv(vt[0]), inv(vt[1]), inv(vs[0]), inv(vs[1])),
+            far: Vec4::ZERO,
+            far_rect: Vec4::ZERO,
             albedo: tex.map(|t| t.0.clone()),
             nrm: tex.map(|t| t.1.clone()),
             road_atlas: roads.map(|r| r.0.clone()),
@@ -1165,6 +1183,13 @@ pub fn distance_fog(m: &Mood, draw_distance: f32) -> DistanceFog {
 /// стены в сотне метров — в полную силу, без молока), дальше дымка линейно густеет до края.
 /// В дождь чистая полоса короче, в туман дымка стоит от самой камеры и до края видимости.
 fn fog_falloff(m: &Mood, draw_distance: f32) -> FogFalloff {
+    if crate::far_terrain::far_active() {
+        // За краем прорисовки — дальняя земля с настоящими горами (far_terrain.rs): прятать
+        // край в молоко больше не нужно. Дымка — по погоде: в ясный день у купола неба
+        // (900 м) она едва заметна, дальше её ведёт воздушная перспектива дальней земли.
+        let end = m.visibility * 1.3;
+        return FogFalloff::Linear { start: end * 0.12 * (0.6 + 0.4 * m.dayness), end };
+    }
     let end = m.visibility.min(draw_distance);
     let clear = ((m.visibility / draw_distance - 1.0) / 0.5).clamp(0.0, 1.0) * (m.visibility / 2200.0).min(1.0);
     FogFalloff::Linear { start: end * 0.32 * clear * (0.6 + 0.4 * m.dayness), end }

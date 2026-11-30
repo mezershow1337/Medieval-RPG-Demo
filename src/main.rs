@@ -22,6 +22,8 @@ mod civil_server;
 mod civilians;
 mod cloud_map;
 mod gpu;
+mod far_terrain;
+mod highland_flora;
 mod mountain_map;
 mod cloud_noise;
 mod client;

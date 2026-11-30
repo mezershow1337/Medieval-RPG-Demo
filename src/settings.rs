@@ -51,6 +51,9 @@ pub struct Settings {
     pub ambient: f32,
     /// Показывать FPS и пинг в углу экрана.
     pub show_fps: bool,
+    /// Дальние горы и земля до горизонта — настоящий рельеф (far_terrain.rs); выключено —
+    /// прежняя картинка гор на небе (дешевле для слабых видеокарт).
+    pub far_land: bool,
     /// Мини-карта в правом верхнем углу (N — показать/спрятать).
     pub minimap: bool,
     /// Масштаб мини-карты: номер в [`MINIMAP_RADII`].
@@ -119,6 +122,7 @@ impl Default for Settings {
             sfx: 0.9,
             ambient: 0.8,
             show_fps: false,
+            far_land: true,
             minimap: true,
             minimap_zoom: 1,
             show_controls: false,
@@ -222,7 +226,7 @@ impl Settings {
         format!(
             "# Настройки Medieval RPG. Можно править руками; неизвестные строки пропускаются.\n\
              draw_distance = {}\nshadows = {}\nwater = {}\neffects = {}\ntextures = {}\nrender_scale = {}\n\
-             vsync = {}\nwindow_mode = {}\nfov = {}\nsensitivity = {}\nvolume = {}\nmusic = {}\nsfx = {}\nambient = {}\nshow_fps = {}\nminimap = {}\nminimap_zoom = {}\nshow_controls = {}\nlast_address = {}\nnickname = {}\nlook = {}\nkit = {}\n\
+             vsync = {}\nwindow_mode = {}\nfov = {}\nsensitivity = {}\nvolume = {}\nmusic = {}\nsfx = {}\nambient = {}\nshow_fps = {}\nfar_land = {}\nminimap = {}\nminimap_zoom = {}\nshow_controls = {}\nlast_address = {}\nnickname = {}\nlook = {}\nkit = {}\n\
              # Способ рисования: auto, vulkan, dx12 или gl (OpenGL — для старых видеокарт).\ngpu = {}\n",
             self.draw_distance,
             self.shadows,
@@ -239,6 +243,7 @@ impl Settings {
             self.sfx,
             self.ambient,
             b(self.show_fps),
+            b(self.far_land),
             b(self.minimap),
             self.minimap_zoom,
             b(self.show_controls),
@@ -282,6 +287,7 @@ impl Settings {
                 "sfx" => s.sfx = f(s.sfx),
                 "ambient" => s.ambient = f(s.ambient),
                 "show_fps" => s.show_fps = b(s.show_fps),
+                "far_land" => s.far_land = b(s.far_land),
                 "minimap" => s.minimap = b(s.minimap),
                 "show_controls" => s.show_controls = b(s.show_controls),
                 "minimap_zoom" => s.minimap_zoom = u(s.minimap_zoom).min(MINIMAP_RADII.len() as u8 - 1),

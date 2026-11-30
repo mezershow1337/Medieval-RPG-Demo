@@ -43,6 +43,9 @@ pub struct HeightField {
     /// больше нуля, высота усредняется по соседним точкам в [`ROUND_STEP`] долях клетки: ребро
     /// между клетками превращается в плавный перегиб, и по нему же ходят персонажи.
     pub round: Vec<f32>,
+    /// Земля за краем сетки (аналитическая высота): дальние горы, до которых можно дойти.
+    /// `None` — за краем высота края сетки.
+    pub beyond: Option<fn(f32, f32) -> f32>,
 }
 
 /// Шаг усреднения при скруглении изломов земли, в долях клетки (он же шаг мелкой сетки меша).
@@ -74,7 +77,18 @@ impl HeightField {
         if self.round.is_empty() { 0.0 } else { self.sample(&self.round, x, z) }
     }
 
+    /// Лежит ли точка за краем сетки (там высоту даёт [`HeightField::beyond`]).
+    pub fn outside(&self, x: f32, z: f32) -> bool {
+        let (fx, fz) = ((x - self.origin.x) / self.cell, (z - self.origin.y) / self.cell);
+        fx < 0.0 || fz < 0.0 || fx > (self.nx - 1) as f32 || fz > (self.nz - 1) as f32
+    }
+
     pub fn height(&self, x: f32, z: f32) -> f32 {
+        if let Some(f) = self.beyond
+            && self.outside(x, z)
+        {
+            return f(x, z);
+        }
         if self.in_hole(x, z) {
             return f32::NEG_INFINITY;
         }
@@ -700,7 +714,7 @@ mod tests {
             let x = (i % nx) as f32 * 2.0 - 40.0;
             (8.0 - x.abs() * 0.25).max(0.0)
         }).collect();
-        let hf = HeightField { origin: Vec2::splat(-40.0), cell: 2.0, nx, nz: nx, data, holes: vec![], round: vec![] };
+        let hf = HeightField { origin: Vec2::splat(-40.0), cell: 2.0, nx, nz: nx, data, holes: vec![], round: vec![], beyond: None };
         let level = LevelColliders::new(vec![], Some(hf));
         let mut feet = Vec3::new(-35.0, 0.0, 0.0);
         let mut grounded = true;
