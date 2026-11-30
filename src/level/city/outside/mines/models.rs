@@ -874,7 +874,8 @@ pub(super) fn dugout(b: &mut Builder, h: Rect, hy: f32) {
     let inside = move |p: Vec3| p.x > h.x0 && p.x < h.x1 && p.z > h.z0 && p.z < h.z1;
     let mat = move |p: Vec3| if inside(p) || (p.x > h.x1 && p.y < ground_y(p.x, p.z) - 0.08) { Mat::Earth } else { Mat::Terrain };
     ground_patch(b, area, 0.5, 0.75, height, mat, |_| false, inside);
-    b.solid([h.x0, hy - 1.0, h.z0], [h.x1, hy, h.z1], Mat::Earth);
+    // Пол — невидимой твердью: видимую землю даёт сетка выше, верх коробки лёг бы на неё же.
+    b.invisible.push(Aabb::new(Vec3::new(h.x0, hy - 1.0, h.z0), Vec3::new(h.x1, hy, h.z1)));
     b.placed(c, move |t| {
         let l = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
         let r = 0.13;

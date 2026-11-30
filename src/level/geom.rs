@@ -67,6 +67,17 @@ impl MeshBuilder {
         self.idx.chunks_exact(3).map(|t| [0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize])))
     }
 
+    /// Треугольники с нормалями вершин, UV и вариантом текстуры (для поиска мерцающих граней).
+    #[cfg(test)]
+    pub fn triangles_full(&self) -> impl Iterator<Item = ([Vec3; 3], [Vec3; 3], [Vec2; 3], u8)> + '_ {
+        self.idx.chunks_exact(3).map(|t| {
+            let p = [0, 1, 2].map(|k| Vec3::from_array(self.pos[t[k] as usize]));
+            let n = [0, 1, 2].map(|k| Vec3::from_array(self.nrm[t[k] as usize]));
+            let uv = [0, 1, 2].map(|k| Vec2::from_array(self.uv[t[k] as usize]));
+            (p, n, uv, self.variant_at(t[0]))
+        })
+    }
+
     /// Четырёхугольник. Порядок вершин переворачивается так, чтобы лицевая сторона смотрела по `facing`.
     pub fn quad_uv(&mut self, v: [Vec3; 4], uv: [Vec2; 4], facing: Vec3) {
         let mut n = (v[1] - v[0]).cross(v[2] - v[0]);
@@ -185,10 +196,13 @@ impl MeshBuilder {
 
     /// Нервюра или обрамление вдоль ломаной.
     pub fn beam_path(&mut self, pts: &[Vec3], half_w: f32, half_h: f32, up_hint: Vec3) {
-        for w in pts.windows(2) {
-            // Чуть удлиняем сегменты, чтобы не было щелей на изгибах.
+        for (i, w) in pts.windows(2).enumerate() {
+            // Чуть удлиняем сегменты, чтобы не было щелей на изгибах. На прямом участке концы
+            // соседних сегментов заходят друг в друга в одной плоскости — каждый второй на
+            // полмиллиметра тоньше, чтобы грани нахлёста не мерцали.
             let d = (w[1] - w[0]).normalize_or_zero() * half_h.min(half_w) * 0.5;
-            self.beam(w[0] - d, w[1] + d, half_w, half_h, up_hint);
+            let thin = if i % 2 == 1 { 0.0005f32.min(half_w.min(half_h) * 0.1) } else { 0.0 };
+            self.beam(w[0] - d, w[1] + d, half_w - thin, half_h - thin, up_hint);
         }
     }
 

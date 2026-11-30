@@ -410,10 +410,8 @@ pub fn highlands(b: &mut Builder, roads: &[Vec<Vec2>]) {
     forest(b, roads);
 }
 
-/// Тропа: натоптанная лента по рельефу.
-pub fn trail(b: &mut Builder, pts: &[Vec2]) {
-    super::mines::path_ribbon(b, pts, 1.6);
-}
+/// Ширина горной тропы, м (её рисует земля по карте дорог, см. `level::roads`).
+pub const TRAIL_W: f32 = 1.6;
 
 // ---------------- кош ----------------
 

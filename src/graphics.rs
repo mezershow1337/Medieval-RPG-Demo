@@ -433,6 +433,10 @@ impl Plugin for GraphicsPlugin {
             warn!("Фотоматериалы не загружены — остаются процедурные поверхности");
         }
         let _ = SURFACE_TEXTURES.set(tex);
+        // Дороги рисует земля по карте дорог (запекается за доли секунды).
+        let roads = crate::level::roads::road_images();
+        let (atlas, index) = (images.add(roads.atlas), images.add(roads.index));
+        let _ = ROAD_TEXTURES.set((atlas, index, roads.params));
     }
 }
 
@@ -477,6 +481,17 @@ pub struct SurfaceExt {
     /// Нормаль (RG) и шероховатость (B).
     #[texture(103, dimension = "2d_array")]
     pub nrm: Option<Handle<Image>>,
+    /// Карта дорог (см. `level::roads`): атлас плиток и где какая плитка лежит.
+    #[texture(104)]
+    #[sampler(105)]
+    pub road_atlas: Option<Handle<Image>>,
+    #[texture(106, sample_type = "u_int")]
+    pub road_index: Option<Handle<Image>>,
+    /// Параметры карты дорог (`level::roads::RoadImages::params`).
+    #[uniform(100)]
+    pub road_a: Vec4,
+    #[uniform(100)]
+    pub road_b: Vec4,
 }
 
 impl MaterialExtension for SurfaceExt {
@@ -580,6 +595,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
     };
     let photo = photo_layers(mat);
     let tex = surface_textures();
+    let roads = ROAD_TEXTURES.get();
     // Слой, файла которого не нашлось, выключает фото только у своих материалов. Рельеф
     // вдобавок берёт почву и гальку по номерам прямо в шейдере.
     let extra_ok = mat != Mat::Terrain || (photo_layer_ok(crate::surface_layers::L_SOIL) && photo_layer_ok(crate::surface_layers::L_GRAVEL));
@@ -606,6 +622,10 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
             variant_inv: Vec4::new(inv(vt[0]), inv(vt[1]), inv(vs[0]), inv(vs[1])),
             albedo: tex.map(|t| t.0.clone()),
             nrm: tex.map(|t| t.1.clone()),
+            road_atlas: roads.map(|r| r.0.clone()),
+            road_index: roads.map(|r| r.1.clone()),
+            road_a: roads.map_or(Vec4::new(1.0e6, 1.0e6, 1.0, 1.0), |r| r.2[0]),
+            road_b: roads.map_or(Vec4::ONE, |r| r.2[1]),
         },
     }
 }
@@ -631,40 +651,64 @@ fn wet_capacity(mat: Mat) -> f32 {
 /// а с дрожанием кадра TAA это видно как мерцание. Возвращает сдвиг грани по нормали в метрах.
 pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
-        Mat::Rug | Mat::Banner => 12,
-        Mat::Felt | Mat::Canvas | Mat::Cloth => 11,
-        Mat::Water | Mat::Coals => 10,
-        Mat::Mosaic | Mat::Signinum => 9,
-        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 8,
-        Mat::Ochre => 7,
-        Mat::Paving | Mat::Floor | Mat::Cobble => 7,
-        Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 6,
-        Mat::Wood | Mat::Timber => 5,
-        Mat::Marble => 4,
-        Mat::OpusMixtum | Mat::Brick | Mat::Tile | Mat::Roof => 3,
-        Mat::Limestone | Mat::Stone | Mat::DarkStone => 2,
-        Mat::Rubble => 1,
+        // Полотно навесов и мешков — поверх крашеной ткани (они лежали в одной плоскости).
+        Mat::Canvas => 17,
+        Mat::Rug | Mat::Banner => 16,
+        // Войлок на ткани, ткань на остальном.
+        Mat::Felt => 15,
+        Mat::Cloth => 14,
+        Mat::Water | Mat::Coals => 13,
+        Mat::Mosaic | Mat::Signinum => 12,
+        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 11,
+        Mat::Ochre | Mat::Paving | Mat::Floor | Mat::Cobble => 10,
+        Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 9,
+        // Брус поверх доски.
+        Mat::Timber => 8,
+        Mat::Wood => 7,
+        // Черепица — над кладкой фронтонов (кромка кровли ложилась на фронтон).
+        Mat::Tile | Mat::Roof | Mat::Marble => 6,
+        Mat::OpusMixtum | Mat::Brick => 5,
+        Mat::Limestone | Mat::Stone | Mat::DarkStone => 4,
+        // Бут под соломой; солома выше нуля: подстилка на полу и кожаные вещи на ней иначе совпадали.
+        Mat::Rubble => 3,
+        Mat::Thatch => 2,
+        // Сажа на земле.
+        Mat::Soot => 1,
         _ => 0,
     };
-    // Полтора миллиметра на ступень: незаметно глазу, но глубины уже не совпадают.
-    rank as f32 * 0.0015
+    rank as f32 * RANK_STEP
 }
 
+/// Сдвиг по нормали за ступень ранга материала, м: незаметно глазу, но глубины уже не совпадают.
+/// Больше, чем дают все варианты одного материала ([`VARIANT_STEP`] × 8 = 1,04 мм), с запасом.
+pub const RANK_STEP: f32 = 0.0012;
+
 /// Сдвигает вершины меша по их нормалям на `dist` метров.
+/// Варианты текстуры одного материала (соседние дома с разной кладкой, черепицей) тоже
+/// разводятся — на [`VARIANT_STEP`] за номер варианта, меньше шага между материалами: там,
+/// где стены двух домов совпали, одна всегда поверх другой, а не рябью попеременно.
 pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
     use bevy::mesh::VertexAttributeValues as V;
-    if dist == 0.0 {
+    let variants: Option<Vec<f32>> = match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+        Some(V::Float32x2(v)) => Some(v.iter().map(|uv| uv[0]).collect()),
+        _ => None,
+    };
+    if dist == 0.0 && variants.is_none() {
         return;
     }
     let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned() else { return };
     if let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-        for (p, n) in pos.iter_mut().zip(&normals) {
+        for (k, (p, n)) in pos.iter_mut().zip(&normals).enumerate() {
+            let d = dist + variants.as_ref().map_or(0.0, |v| v[k] * VARIANT_STEP);
             for i in 0..3 {
-                p[i] += n[i] * dist;
+                p[i] += n[i] * d;
             }
         }
     }
 }
+
+/// Сдвиг грани по нормали за номер варианта текстуры, м (вариантов до 9: 1,04 мм < [`RANK_STEP`]).
+pub const VARIANT_STEP: f32 = 0.00013;
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
 /// `None` — остаётся чисто процедурным (мозаика, листва, вода, угли, знамёна, лепестки).
@@ -738,6 +782,8 @@ pub fn variant_layers(base: u32) -> [u32; 2] {
 }
 
 static SURFACE_TEXTURES: std::sync::OnceLock<Option<(Handle<Image>, Handle<Image>)>> = std::sync::OnceLock::new();
+/// Карта дорог для шейдера земли: атлас, карта плиток, параметры (см. `level::roads`).
+static ROAD_TEXTURES: std::sync::OnceLock<(Handle<Image>, Handle<Image>, [Vec4; 2])> = std::sync::OnceLock::new();
 /// Каких слоёв не нашлось (или они битые): их место в массиве пустое.
 static MISSING_LAYERS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
@@ -1154,6 +1200,11 @@ mod tests {
     fn terrain_layers_match_shader() {
         assert_eq!(L_SOIL, 8);
         assert_eq!(L_GRAVEL, 18);
+        // Дороги в шейдере земли — слой утоптанной земли.
+        assert_eq!(crate::surface_layers::L_EARTH, 6);
+        assert_eq!(crate::level::roads::TILE + 2, crate::level::roads::SLOT);
+        // Вариант не догоняет полуступень ранга материала (с запасом на допуск детектора мерцания).
+        assert!((crate::level::VARIANTS - 1) as f32 * super::VARIANT_STEP < super::RANK_STEP - 0.0001);
     }
 
     /// Слой без файла (или другого размера) не должен выключать фото у остальных.

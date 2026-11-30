@@ -334,16 +334,21 @@ pub fn mines(b: &mut Builder) {
 
 /// Плоский круг, лежащий по рельефу (каждая вершина — на земле).
 fn ground_disc(b: &mut Builder, mat: Mat, c: Vec3, r: f32, lift: f32) {
-    let n = 20;
-    let rings = ((r / 1.2).ceil() as usize).max(3);
+    // По самому мешу рельефа и мелко (кольца ~0,6 м): крупные кольца по гладкой высоте на
+    // буграх уходили под землю, и сквозь пятно проступала трава.
+    let n = 28;
+    let rings = ((r / 0.6).ceil() as usize).max(3);
     let m = b.mesh(mat);
     // Край рваный: радиус гуляет по углу (шум по окружности, без шва).
     let seed = (c.x * 13.0 + c.z * 7.0) as i32 as u32;
+    // Пятна одного материала ложатся друг на друга (кучки у ям): меньшее — чуть выше, и у каждого
+    // свой миллиметровый сдвиг, иначе на нахлёсте они мерцали.
+    let lift = lift + 0.004 / r.max(0.3) + (seed % 8) as f32 * 0.0015;
     let at = |rr: f32, a: f32| {
         let wob = 0.82 + 0.36 * terrain::fbm(a.cos() * 1.6 + 5.0, a.sin() * 1.6 + 5.0, seed);
         let rr = rr * wob;
         let (x, z) = (c.x + a.cos() * rr, c.z + a.sin() * rr);
-        Vec3::new(x, ground_y(x, z) + lift, z)
+        Vec3::new(x, terrain::mesh_y(x, z) + lift, z)
     };
     for ring in 0..rings {
         let (r0, r1) = (r * ring as f32 / rings as f32, r * (ring + 1) as f32 / rings as f32);
@@ -615,37 +620,9 @@ fn mine(b: &mut Builder) {
     knoll_dressing(b, &mut rng);
 }
 
-/// Натоптанная тропа по рельефу (лента шириной `w`): края рваные (каждый — свой шум),
-/// к концам тропа сходит на нет, без тупых прямоугольных торцов.
-pub(crate) fn path_ribbon(b: &mut Builder, pts: &[Vec2], w: f32) {
-    let mut samples: Vec<(Vec2, Vec2)> = Vec::new();
-    for seg in pts.windows(2) {
-        let (a, c) = (seg[0], seg[1]);
-        let n = (a.distance(c) / 0.5).ceil().max(1.0) as usize;
-        let dir = (c - a).normalize_or_zero();
-        let side = Vec2::new(-dir.y, dir.x);
-        for k in 0..n {
-            samples.push((a + (c - a) * (k as f32 / n as f32), side));
-        }
-    }
-    if let (Some(&last), Some(&(_, side))) = (pts.last(), samples.last()) {
-        samples.push((last, side));
-    }
-    let total = samples.len().max(2) - 1;
-    let m = b.mesh(Mat::Earth);
-    let at = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.05, p.y);
-    let half = |k: usize, p: Vec2, seed: u32| {
-        let t = k as f32 / total as f32;
-        let taper = terrain::smoothstep(0.0, 0.12, t) * terrain::smoothstep(0.0, 0.12, 1.0 - t);
-        let n = terrain::fbm(p.x * 0.55, p.y * 0.55, seed);
-        w * 0.5 * (0.55 + 0.9 * n) * (0.25 + 0.75 * taper)
-    };
-    for (k, pair) in samples.windows(2).enumerate() {
-        let ((p0, s0), (p1, s1)) = (pair[0], pair[1]);
-        let (l0, l1) = (half(k, p0, 301), half(k + 1, p1, 301));
-        let (r0, r1) = (half(k, p0, 307), half(k + 1, p1, 307));
-        m.quad([at(p0 - s0 * l0), at(p1 - s1 * l1), at(p1 + s1 * r1), at(p0 + s0 * r0)], Vec3::Y);
-    }
+/// Натоптанные тропинки рудника: (ось, ширина) — для карты дорог (`level::roads`).
+pub fn footpaths() -> Vec<(Vec<Vec2>, f32)> {
+    vec![(shaft_trail().to_vec(), 1.3), (roast_trail().to_vec(), 1.2)]
 }
 
 /// Горка не голая: выходы породы и осыпи по склонам, тропа к шурфу, крепёжный лес у устья,
@@ -699,9 +676,8 @@ fn knoll_dressing(b: &mut Builder, rng: &mut Rng) {
         }
         ground_disc(b, Mat::Earth, g(mx + side * 11.5, fz - 1.5), 2.2, 0.03);
     }
-    // Тропа к шурфу (по ней носят бадьи) и тропа от площадки к обжигу.
-    path_ribbon(b, &trail, 1.3);
-    path_ribbon(b, &roast_trail(), 1.2);
+    // Тропа к шурфу (по ней носят бадьи) и тропа от площадки к обжигу — их рисует земля
+    // по карте дорог (`footpaths`).
     // Крепёжный лес у устья: штабель окорённых стоек на подкладках.
     let ts = g(mx - 6.2, fz - 3.6);
     b.at(ts.x, ts.z);

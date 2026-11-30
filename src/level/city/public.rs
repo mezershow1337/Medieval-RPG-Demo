@@ -578,12 +578,17 @@ pub fn episcopium(b: &mut Builder) {
         let z = c.z0 + 1.0 + k as f32 * (c.d() - 2.0) / 3.0;
         let bed = Rect::new(c.x0 + 1.0, z - 0.5, c.x1 - 1.0, z + 0.5);
         b.mesh(Mat::Earth).cuboid(bed.min3(0.0), bed.max3(0.2));
-        let mats = [Mat::HerbSilver, Mat::HerbGreen, Mat::PetalYellow, Mat::PetalPurple];
-        let n = (bed.w() / 0.6) as usize;
+        // На каждой грядке два вида (модели трав из Blender, как в диких зарослях): шалфей и
+        // полынь, мята и мальва, зверобой и тысячелистник, чабрец и подорожник — то, чем лечат
+        // в ксеноне. Кусты в два ряда вразбежку, виды чередуются отрезками.
+        let kinds = [("salvia", "artemisia"), ("mentha", "malva"), ("hypericum", "achillea"), ("thymus", "plantago")][k];
+        let step = if k == 3 { 0.32 } else { 0.45 };
+        let n = ((bed.w() - 0.3) / step) as usize;
         for i in 0..n {
-            let p = Vec3::new(bed.x0 + 0.3 + i as f32 * 0.6, 0.2, bed.cz());
-            b.mesh(Mat::HerbGreen).lathe(p, &[(0.0, 0.0), (0.2, 0.1), (0.14, 0.3), (0.0, 0.35)], 6);
-            b.mesh(mats[k]).lathe(p + Vec3::Y * 0.32, &[(0.0, 0.0), (0.06, 0.03), (0.0, 0.07)], 5);
+            let row = if i % 2 == 0 { -0.2 } else { 0.2 };
+            let p = Vec3::new(bed.x0 + 0.25 + i as f32 * step, 0.18, bed.cz() + row);
+            let herb = if (i / 4) % 2 == 0 { kinds.0 } else { kinds.1 };
+            super::outside::herb_plant(b, p, herb, 0.85, &mut rng);
         }
     }
     kit::cistern_mouth(b, Vec3::new(peri.court.cx(), 0.0, c.z1 + 1.0));
@@ -884,10 +889,16 @@ pub fn thermae(b: &mut Builder) {
         kit::wall_z(b, z0 + 0.8, z1 - 0.8, x, 0.7, h, &[Op::Door { s: (z0 + z1) / 2.0, w: 1.3, h: 2.4 }], mat);
     }
     // Своды над каждым залом и черепичные кровли.
-    for w in xs.windows(2) {
+    for (k, w) in xs.windows(2).enumerate() {
         let room = Rect::new(w[0] + 0.35, z0 + 0.8, w[1] - 0.35, z1 - 0.8);
         b.mesh(Mat::Plaster).barrel_vault(Vec2::new(room.x0, room.z0), Vec2::new(room.x1, room.z1), 3.4, true, 0.0);
-        kit::gable_roof(b, Rect::new(w[0], z0, w[1], z1), h + 0.1, 4.5, true, 0.4, mat);
+        // Свес — только по краям ряда: между залами кровли сходятся встык, а не внахлёст
+        // (внахлёст черепица двух скатов в одной плоскости рябила).
+        let ends = (if k == 0 { 0.4 } else { 0.0 }, if k + 2 == xs.len() { 0.4 } else { 0.0 });
+        // Торцевые полосы карнизов соседних залов заходят друг за друга на 4 см — у каждого
+        // второго зала свес на 0,6 мм длиннее, чтобы они не лежали в одной плоскости.
+        let over = 0.4 + (k % 2) as f32 * 0.0006;
+        kit::gable_roof_ends(b, Rect::new(w[0], z0, w[1], z1), h + 0.1, 4.5, true, over, ends, mat);
     }
     // Аподитерий: скамьи вдоль стен, ниши для одежды.
     let apo = Rect::new(xs[0] + 0.8, z0 + 0.8, xs[1] - 0.35, z1 - 0.8);

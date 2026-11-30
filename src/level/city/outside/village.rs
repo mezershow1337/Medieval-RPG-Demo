@@ -251,8 +251,7 @@ fn square_and_well(b: &mut Builder, rng: &mut Rng) {
             let (x0, z0) = (s.x0 + i as f32 * 2.0, s.z0 + j as f32 * 2.0);
             let (x1, z1) = (x0 + 2.0, z0 + 2.0);
             b.at(x0, z0);
-            let lift = |x: f32, z: f32| Vec3::new(x, ground_y(x, z) + 0.06, z);
-            b.mesh(Mat::Earth).quad([lift(x0, z0), lift(x1, z0), lift(x1, z1), lift(x0, z1)], Vec3::Y);
+            kit::ground_quad(b.mesh(Mat::Earth), x0, z0, x1, z1, 0.04);
         }
     }
     // Колодец: каменный венец, двускатный навесик на столбах, ворот с ведром.
@@ -594,13 +593,7 @@ fn fields(b: &mut Builder, rng: &mut Rng) {
         b.at((x + x1) / 2.0, (z0 + z1) / 2.0);
         if k % 2 == 0 {
             // Пашня — тёмная разрыхлённая земля, борозды поперёк полосы.
-            let lift = |px: f32, pz: f32| Vec3::new(px, ground_y(px, pz) + 0.05, pz);
-            let mut z = z0;
-            while z < z1 {
-                let zz = (z + 4.0).min(z1);
-                b.mesh(Mat::Earth).quad([lift(x + 0.4, z), lift(x1 - 0.4, z), lift(x1 - 0.4, zz), lift(x + 0.4, zz)], Vec3::Y);
-                z = zz;
-            }
+            kit::ground_quad(b.mesh(Mat::Earth), x + 0.4, z0, x1 - 0.4, z1, 0.04);
             let mut xx = x + 0.9;
             while xx < x1 - 0.6 {
                 ridge(b, g(xx, z0 + 0.4), g(xx, z1 - 0.4), 0.16, 0.12);
@@ -608,13 +601,7 @@ fn fields(b: &mut Builder, rng: &mut Rng) {
             }
         } else {
             // Стерня — светлая солома поверх земли.
-            let lift = |px: f32, pz: f32| Vec3::new(px, ground_y(px, pz) + 0.05, pz);
-            let mut z = z0;
-            while z < z1 {
-                let zz = (z + 4.0).min(z1);
-                b.mesh(Mat::Thatch).quad([lift(x + 0.4, z), lift(x1 - 0.4, z), lift(x1 - 0.4, zz), lift(x + 0.4, zz)], Vec3::Y);
-                z = zz;
-            }
+            kit::ground_quad(b.mesh(Mat::Thatch), x + 0.4, z0, x1 - 0.4, z1, 0.04);
             // Копны: снопы, составленные шатром.
             let mut z = z0 + 3.0;
             while z < z1 - 2.0 {

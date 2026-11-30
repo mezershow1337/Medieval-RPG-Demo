@@ -75,9 +75,8 @@ pub fn fishing_hut(b: &mut Builder) {
     b.mesh(Mat::Limestone).lathe(a - Vec3::Y * 0.05, &[(0.0, 0.0), (0.32, 0.02), (0.36, 0.2), (0.28, 0.38), (0.0, 0.4)], 9);
     b.mesh(Mat::Canvas).lathe(a + Vec3::new(0.9, 0.0, 0.3), &[(0.12, 0.0), (0.35, 0.0), (0.38, 0.06), (0.35, 0.12), (0.12, 0.12)], 14);
     kit::hidden(b, a - Vec3::new(0.4, 0.05, 0.4), a + Vec3::new(1.3, 0.4, 0.7));
-    // Тропа от дороги у главных ворот: по плато на запад и вниз, к низкому берегу.
-    path(b, &trail());
-    path(b, &[Vec2::new(HUT.x0 - 0.5, JETTY_Z), Vec2::new(js, JETTY_Z)]);
+    // Тропа от дороги у главных ворот (по плато на запад и вниз, к низкому берегу) и от
+    // лачуги к мосткам — их рисует земля по карте дорог (`paths`).
 }
 
 /// Тропа от главных ворот к лачуге.
@@ -384,30 +383,9 @@ fn oars_on_ground(b: &mut Builder, p: Vec3, dir: Vec3) {
     }
 }
 
-/// Утоптанная тропа (без коллизии), лежит по рельефу; ýже дороги.
-fn path(b: &mut Builder, pts: &[Vec2]) {
-    let w = 1.6;
-    let lift = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.08, p.y);
-    for seg in pts.windows(2) {
-        let (a, c) = (seg[0], seg[1]);
-        let len = a.distance(c);
-        let n = (len / 3.0).ceil().max(1.0) as usize;
-        let dir = (c - a) / len;
-        let side = Vec2::new(-dir.y, dir.x) * (w / 2.0);
-        for k in 0..n {
-            let p0 = a + (c - a) * (k as f32 / n as f32);
-            let p1 = a + (c - a) * ((k + 1) as f32 / n as f32);
-            // Края тропы гуляют, чтобы она не выглядела линейкой.
-            let wob = |p: Vec2| 1.0 + 0.25 * ((p.x * 0.31).sin() + (p.y * 0.27).cos()) * 0.5;
-            let (s0, s1) = (side * wob(p0), side * wob(p1));
-            b.at(p0.x, p0.y);
-            b.mesh(Mat::Earth).quad([lift(p0 - s0), lift(p1 - s1), lift(p1 + s1), lift(p0 + s0)], Vec3::Y);
-        }
-    }
-    for p in &pts[1..pts.len() - 1] {
-        b.at(p.x, p.y);
-        b.mesh(Mat::Earth).disc(lift(*p) - Vec3::Y * 0.01, w / 2.0, 10, true);
-    }
+/// Тропы рыбака (ось и ширина) для карты дорог: от ворот к лачуге и от лачуги к мосткам.
+pub fn paths() -> Vec<(Vec<Vec2>, f32)> {
+    vec![(trail(), 1.6), (vec![Vec2::new(HUT.x0 - 0.5, JETTY_Z), Vec2::new(jetty_start(), JETTY_Z)], 1.4)]
 }
 
 #[cfg(test)]

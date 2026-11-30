@@ -295,7 +295,15 @@ pub fn quoins(b: &mut Builder, x: f32, z: f32, h: f32, t: f32) {
 /// Двускатная черепичная крыша над прямоугольником (по наружным граням стен) со свесом.
 /// Фронтоны (треугольники) — из `gable_mat`. Снизу — дощатый настил.
 pub fn gable_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool, over: f32, gable_mat: Mat) {
-    let ro = Rect::new(r.x0 - over, r.z0 - over, r.x1 + over, r.z1 + over);
+    gable_roof_ends(b, r, eave, rise, ridge_x, over, (over, over), gable_mat);
+}
+
+/// Как [`gable_roof`], но свес у фронтонов задан для каждого конца отдельно: у кровель,
+/// идущих рядом встык (залы терм), между ними свеса нет — иначе два ската лежали бы в одной
+/// плоскости внахлёст и рябили.
+#[allow(clippy::too_many_arguments)]
+pub fn gable_roof_ends(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool, over: f32, ends: (f32, f32), gable_mat: Mat) {
+    let ro = if ridge_x { Rect::new(r.x0 - ends.0, r.z0 - over, r.x1 + ends.1, r.z1 + over) } else { Rect::new(r.x0 - over, r.z0 - ends.0, r.x1 + over, r.z1 + ends.1) };
     let drop = rise / ((if ridge_x { r.d() } else { r.w() }) / 2.0) * over;
     let e = eave - drop;
     let top = eave + rise;
@@ -1310,4 +1318,20 @@ pub fn bloomery(b: &mut Builder, name: &'static str, p: Vec3, out: Vec3) {
     b.mesh(Mat::Coals).lathe(p + side * 1.5 + out * 1.3, &[(0.5, 0.0), (0.0, 0.3)], 8);
     b.lamp(p + Vec3::Y * 2.0, Color::srgb(1.0, 0.5, 0.2), 8_000.0, 6.0);
     b.forges.push(crate::level::ForgeSpec { name, kind: crate::smithing_net::StationKind::Bloomery, fire: p + Vec3::Y * 1.6, anvil: p + out * 1.9, trough: p + out * 1.9, grind: p + out * 1.9 });
+}
+
+/// Плоское покрытие на земле (утоптанная площадь, пашня, стерня): лежит по самому мешу рельефа
+/// (`level::mesh_y`) на высоте `lift` и нарезано клетками не больше 0,75 м. Плитка в 2–4 м,
+/// поставленная углами на землю, на буграх уходила под рельеф — земля проступала клиньями.
+pub fn ground_quad(m: &mut MeshBuilder, x0: f32, z0: f32, x1: f32, z1: f32, lift: f32) {
+    let (nx, nz) = (((x1 - x0) / 0.75).ceil().max(1.0) as usize, ((z1 - z0) / 0.75).ceil().max(1.0) as usize);
+    let at = |i: usize, j: usize| {
+        let (x, z) = (x0 + (x1 - x0) * i as f32 / nx as f32, z0 + (z1 - z0) * j as f32 / nz as f32);
+        Vec3::new(x, crate::level::mesh_y(x, z) + lift, z)
+    };
+    for j in 0..nz {
+        for i in 0..nx {
+            m.quad([at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)], Vec3::Y);
+        }
+    }
 }

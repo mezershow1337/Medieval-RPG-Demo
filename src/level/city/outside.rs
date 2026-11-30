@@ -27,16 +27,8 @@ fn g(x: f32, z: f32) -> Vec3 {
 }
 
 pub fn outside(b: &mut Builder) {
+    // Дороги и тропы рисует сама земля по карте дорог (`level::roads`), здесь их не строим.
     let roads = roads();
-    // Горные тропы — узкие, натоптанные; остальные дороги — грунтовки.
-    let trails: Vec<Vec<Vec2>> = highlands::trails().iter().cloned().chain(highlands::trail_links()).collect();
-    for r in &roads {
-        if trails.contains(r) {
-            highlands::trail(b, r);
-        } else {
-            road(b, r);
-        }
-    }
     milestone(b);
     necropolis(b, &roads);
     kleros(b);
@@ -112,26 +104,21 @@ fn road_distance(roads: &[Vec<Vec2>], p: Vec2) -> f32 {
     roads.iter().flat_map(|r| r.windows(2).map(move |w| seg_distance(p, w[0], w[1]))).fold(f32::MAX, f32::min)
 }
 
-/// Грунтовая дорога, лежащая по рельефу (без коллизии — по ней идут по земле).
-fn road(b: &mut Builder, pts: &[Vec2]) {
-    let lift = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.1, p.y);
-    for w in pts.windows(2) {
-        let (a, c) = (w[0], w[1]);
-        let len = a.distance(c);
-        let n = (len / 4.0).ceil() as usize;
-        let dir = (c - a) / len;
-        let side = Vec2::new(-dir.y, dir.x) * (ROAD_W / 2.0);
-        for k in 0..n {
-            let p0 = a + (c - a) * (k as f32 / n as f32);
-            let p1 = a + (c - a) * ((k + 1) as f32 / n as f32);
-            b.at(p0.x, p0.y);
-            b.mesh(Mat::Earth).quad([lift(p0 - side), lift(p1 - side), lift(p1 + side), lift(p0 + side)], Vec3::Y);
-        }
-    }
-    for p in &pts[1..pts.len() - 1] {
-        b.at(p.x, p.y);
-        b.mesh(Mat::Earth).disc(lift(*p) - Vec3::Y * 0.01, ROAD_W / 2.0, 12, true);
-    }
+/// Все дороги и тропы для карты дорог (`level::roads`): тележные грунтовки, горные тропы
+/// и тропинки рудника.
+pub fn road_specs() -> Vec<crate::level::roads::RoadSpec> {
+    use crate::level::roads::{RoadKind, RoadSpec};
+    let trails: Vec<Vec<Vec2>> = highlands::trails().iter().cloned().chain(highlands::trail_links()).collect();
+    let mut out: Vec<RoadSpec> = roads()
+        .into_iter()
+        .map(|pts| {
+            let trail = trails.contains(&pts);
+            RoadSpec { pts, half: if trail { highlands::TRAIL_W / 2.0 } else { ROAD_W / 2.0 }, kind: if trail { RoadKind::Trail } else { RoadKind::Cart } }
+        })
+        .collect();
+    out.extend(mines::footpaths().into_iter().map(|(pts, w)| RoadSpec { pts, half: w / 2.0, kind: RoadKind::Footpath }));
+    out.extend(fishing::paths().into_iter().map(|(pts, w)| RoadSpec { pts, half: w / 2.0, kind: RoadKind::Trail }));
+    out
 }
 
 /// Мильный столб у главных ворот (римский обычай: «от Херсона — миля первая»).
@@ -213,13 +200,14 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
     b.roof(Mat::Thatch, |m| {
         if ridge_x {
             for z in [ro.z0, ro.z1] {
-                m.ridge_pipe(Vec3::new(ro.x0, e - 0.13, z), Vec3::new(ro.x1, e - 0.13, z), 0.14, 6);
+                // Валик на сантиметр короче пласта: его торец лежал в плоскости среза снопов.
+                m.ridge_pipe(Vec3::new(ro.x0 + 0.01, e - 0.13, z), Vec3::new(ro.x1 - 0.01, e - 0.13, z), 0.14, 6);
                 m.beam(Vec3::new(ro.x0, e - 0.19, z), Vec3::new(ro.x1, e - 0.19, z), 0.14, 0.06, Vec3::Y);
             }
             m.ridge_pipe(Vec3::new(ro.x0 - 0.04, top - 0.1, r.cz()), Vec3::new(ro.x1 + 0.04, top - 0.1, r.cz()), 0.26, 7);
         } else {
             for x in [ro.x0, ro.x1] {
-                m.ridge_pipe(Vec3::new(x, e - 0.13, ro.z0), Vec3::new(x, e - 0.13, ro.z1), 0.14, 6);
+                m.ridge_pipe(Vec3::new(x, e - 0.13, ro.z0 + 0.01), Vec3::new(x, e - 0.13, ro.z1 - 0.01), 0.14, 6);
                 m.beam(Vec3::new(x, e - 0.19, ro.z0), Vec3::new(x, e - 0.19, ro.z1), 0.14, 0.06, Vec3::Y);
             }
             m.ridge_pipe(Vec3::new(r.cx(), top - 0.1, ro.z0 - 0.04), Vec3::new(r.cx(), top - 0.1, ro.z1 + 0.04), 0.26, 7);
@@ -245,6 +233,9 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
             }
         }
     }
+    // Фронтон доходит до нижней кромки пласта (низа кровли), а не до её верха: без свеса торец
+    // пласта стоит в той же плоскости, и выше он перекрывал фронтон — мерцало.
+    let (eave, top) = (eave - th, top - th);
     let m = b.mesh(gable);
     if ridge_x {
         for (x, s) in [(r.x0, -1.0f32), (r.x1, 1.0)] {
@@ -565,7 +556,7 @@ fn goth_village(b: &mut Builder) {
     m.cuboid(cr + Vec3::new(-0.08, 2.1, -0.6), cr + Vec3::new(0.08, 2.3, 0.6));
     kit::hidden(b, cr + Vec3::new(-0.12, -0.3, -0.12), cr + Vec3::new(0.12, 3.0, 0.12));
     // Загон.
-    let pen = Rect::new(c.x + 26.0, c.z - 8.0, c.x + 40.0, c.z + 6.0);
+    let pen = goth_pen();
     b.at(pen.cx(), pen.cz());
     low_wall(b, Vec2::new(pen.x0, pen.z0), Vec2::new(pen.x1, pen.z0));
     low_wall(b, Vec2::new(pen.x1, pen.z0), Vec2::new(pen.x1, pen.z1));
@@ -575,6 +566,13 @@ fn goth_village(b: &mut Builder) {
     let hay = g(pen.x1 - 3.0, pen.z1 - 3.0);
     b.roof(Mat::Thatch, |m| m.lathe(hay - Vec3::Y * 0.2, &[(1.3, 0.0), (1.4, 0.8), (1.0, 1.8), (0.0, 2.4)], 10));
     kit::hidden(b, hay - Vec3::new(1.0, 0.2, 1.0), hay + Vec3::new(1.0, 2.0, 1.0));
+}
+
+/// Загон готов — к югу от въезда: прежде он стоял прямо на дороге в селение, и дорога
+/// проходила сквозь его ограду.
+pub(crate) fn goth_pen() -> Rect {
+    let c = GOTH_VILLAGE;
+    Rect::new(c.x + 26.0, c.z - 24.0, c.x + 40.0, c.z - 10.0)
 }
 
 fn goth_house(b: &mut Builder, p: Vec2, front: kit::Side, k: usize, rng: &mut Rng) {
@@ -879,7 +877,8 @@ fn brigand_camps(b: &mut Builder) {
 
 // ---------------- травы ----------------
 
-/// Заросли лекарственных трав (см. [`places::herb_patches`]): у каждого вида — свой облик.
+/// Заросли лекарственных трав (см. [`places::herb_patches`]): травы — модели из Blender
+/// (tools/vegetation/blender_herbs.py, [`PlantKind::Herb`]); можжевельник и дуб — деревья.
 fn herbs(b: &mut Builder) {
     for (i, h) in places::herb_patches().iter().enumerate() {
         let mut rng = Rng::new(9000 + i as u32 * 31);
@@ -888,13 +887,102 @@ fn herbs(b: &mut Builder) {
             "quercus" => 4,
             "juniperus" => 7,
             "rosa" => 6,
-            _ => (h.radius * h.radius * 1.2) as usize + 6,
+            // Низкие чабрец и подорожник растут ковром, их много: поодиночке в траве их не видно.
+            "thymus" | "plantago" => (h.radius * h.radius * 5.0) as usize + 20,
+            // Лёгкие стебли (тысячелистник, мак, вайда, девясил, мальва...) — по 0,3–2 тыс. треугольников.
+            "achillea" | "papaver" | "isatis" | "hyoscyamus" | "inula" | "symphytum" | "malva" => (h.radius * h.radius * 2.2) as usize + 10,
+            // Полынь — самый тяжёлый куст (~6 тыс. треугольников), а заросли у неё самые большие.
+            "artemisia" => (h.radius * h.radius * 0.9) as usize + 6,
+            // Густые кусты (шалфей, зверобой, мята, марена) — по 3–9 тыс. треугольников.
+            _ => (h.radius * h.radius * 1.2) as usize + 8,
         };
+        if matches!(h.herb, "quercus" | "juniperus") {
+            for _ in 0..n {
+                let a = rng.range(0.0, TAU);
+                let d = h.radius * rng.f().sqrt();
+                let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.02;
+                if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
+                    continue;
+                }
+                herb_plant(b, p, h.herb, 1.0, &mut rng);
+            }
+            continue;
+        }
+        // Травы растут куртинами: посередине куртины гуще и выше, к краю реже и ниже, между
+        // куртинами — редкие одиночки. Ровно рассыпанные кустики не читались как заросль.
+        let clump_r = match h.herb {
+            "thymus" | "plantago" => 0.9,
+            "rosa" => 1.4,
+            _ => 1.2,
+        };
+        // Куртины теснятся в середине заросли (на 0,6 радиуса), по ~6 кустов в каждой: при
+        // куртинах по всей площади большая заросль полыни сверху выглядела редкими кочками.
+        let per = match h.herb {
+            "thymus" | "plantago" => 12,
+            "rosa" => 2,
+            _ => 6,
+        };
+        let core = (h.radius * 0.6).max(clump_r);
+        let clumps: Vec<(Vec2, f32)> = (0..(n / per).max(2))
+            .map(|_| {
+                let a = rng.range(0.0, TAU);
+                let d = core * rng.f().sqrt();
+                (Vec2::new(a.cos() * d, a.sin() * d), clump_r * rng.range(0.7, 1.3))
+            })
+            .collect();
         for _ in 0..n {
-            let a = rng.range(0.0, TAU);
-            let d = h.radius * rng.f().sqrt();
-            let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.03;
-            herb_plant(b, p, h.herb, &mut rng);
+            let (off, k) = if rng.chance(0.12) {
+                // Одиночка где угодно в заросли.
+                let a = rng.range(0.0, TAU);
+                let d = h.radius * rng.f().sqrt();
+                (Vec2::new(a.cos() * d, a.sin() * d), rng.range(0.7, 0.9))
+            } else {
+                let (c, r) = clumps[rng.int(clumps.len())];
+                let a = rng.range(0.0, TAU);
+                // Линейное расстояние даёт плотность ~1/r: середина куртины густая.
+                let t = rng.f();
+                (c + Vec2::new(a.cos(), a.sin()) * r * t, 1.15 - 0.4 * t)
+            };
+            if off.length() > h.radius {
+                continue;
+            }
+            let p = g(h.pos.x + off.x, h.pos.z + off.y) - Vec3::Y * 0.02;
+            // По наезженной дороге травы не растут (заросли местами задевают обочину).
+            if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
+                continue;
+            }
+            herb_plant(b, p, h.herb, k, &mut rng);
+        }
+    }
+}
+
+/// `k` — множитель роста (середина куртины выше края).
+pub(crate) fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, k: f32, rng: &mut Rng) {
+    match herb {
+        "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
+        "quercus" => {
+            if rng.chance(0.5) {
+                kit::oak(b, p, rng.range(6.0, 9.0), rng);
+            } else {
+                kit::shrub(b, p, 1.6);
+            }
+        }
+        _ => {
+            let Some(i) = crate::level::herb_index(herb) else { return };
+            let s = rng.range(0.8, 1.15) * k;
+            let yaw = rng.range(0.0, TAU);
+            let v = rng.int(2) as u32;
+            // Подорожник большой у дорог и на выпасе раскидывает розетку до 40 см: мелкий в траве терялся.
+            let h = crate::level::HERBS[i].1 * s * match herb {
+                "rosa" => 0.9,
+                "plantago" => 1.3,
+                _ => 1.0,
+            };
+            b.plant(PlantKind::Herb, p, h, yaw, i as u32 * 2 + v);
+            if herb == "rosa" {
+                // Колючий шиповник не пройти насквозь.
+                kit::hidden(b, p - Vec3::new(0.5, 0.0, 0.5), p + Vec3::new(0.5, h * 0.8, 0.5));
+            }
         }
     }
 }
@@ -935,98 +1023,6 @@ fn mound(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat) {
         let up = Vec3::Y.cross(dir).cross(mid - root).normalize_or(Vec3::Y);
         m.beam(root, mid, w, 0.006, up);
         m.beam(mid, tip, w * 0.6, 0.005, up);
-    }
-}
-
-/// Розетка прикорневых листьев (подорожник).
-fn rosette(b: &mut Builder, p: Vec3, r: f32, rng: &mut Rng) {
-    let m = b.mesh(Mat::HerbGreen);
-    let n = 6;
-    let a0 = rng.range(0.0, TAU);
-    for k in 0..n {
-        let a = a0 + k as f32 / n as f32 * TAU;
-        m.obox(p + Vec3::new(a.cos() * r * 0.5, 0.03, a.sin() * r * 0.5), Vec3::new(r * 0.5, 0.01, r * 0.18), a);
-    }
-}
-
-fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
-    let s = rng.range(0.75, 1.25);
-    match herb {
-        "salvia" => {
-            mound(b, p, 0.35 * s, 0.45 * s, Mat::HerbSilver);
-            stems(b, p + Vec3::Y * 0.3 * s, 5, 0.4 * s, 0.15, Mat::PetalPurple, 0.04, rng);
-        }
-        "thymus" => {
-            mound(b, p, 0.28 * s, 0.12 * s, Mat::HerbGreen);
-            b.mesh(Mat::PetalPink).lathe(p + Vec3::Y * 0.06 * s, &[(0.0, 0.0), (0.24 * s, 0.02), (0.18 * s, 0.07 * s), (0.0, 0.09 * s)], 7);
-        }
-        "hypericum" => stems(b, p, 6, 0.6 * s, 0.12, Mat::PetalYellow, 0.05, rng),
-        "hyoscyamus" => {
-            mound(b, p, 0.32 * s, 0.3 * s, Mat::HerbGreen);
-            stems(b, p, 3, 0.7 * s, 0.1, Mat::PetalYellow, 0.06, rng);
-        }
-        "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
-        "artemisia" => {
-            mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbSilver);
-            stems(b, p, 4, 0.75 * s, 0.2, Mat::HerbSilver, 0.05, rng);
-        }
-        "achillea" => {
-            rosette(b, p, 0.18 * s, rng);
-            for _ in 0..3 {
-                let a = rng.range(0.0, TAU);
-                let top = p + Vec3::new(a.cos() * 0.08, 0.55 * s, a.sin() * 0.08);
-                b.mesh(Mat::HerbGreen).beam(p, top, 0.01, 0.01, Vec3::X);
-                b.mesh(Mat::PetalWhite).lathe(top, &[(0.0, 0.0), (0.1, 0.02), (0.09, 0.04), (0.0, 0.045)], 7);
-            }
-        }
-        "plantago" => {
-            rosette(b, p, 0.22 * s, rng);
-            stems(b, p, 3, 0.3 * s, 0.05, Mat::HerbGreen, 0.02, rng);
-        }
-        "rosa" => {
-            let h = 1.3 * s;
-            kit::shrub(b, p, h);
-            for _ in 0..10 {
-                let a = rng.range(0.0, TAU);
-                let y = rng.range(0.3, 0.9) * h;
-                let r = 0.8 * s * (1.0 - (y / h - 0.45).powi(2) * 1.6).max(0.3);
-                b.mesh(Mat::PetalPink).lathe(p + Vec3::new(a.cos() * r, y, a.sin() * r), &[(0.0, 0.0), (0.05, 0.02), (0.0, 0.04)], 5);
-            }
-            kit::hidden(b, p - Vec3::new(0.5, 0.0, 0.5), p + Vec3::new(0.5, h * 0.8, 0.5));
-        }
-        "malva" => {
-            mound(b, p, 0.25 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p, 4, 0.8 * s, 0.12, Mat::PetalPurple, 0.05, rng);
-        }
-        "papaver" => stems(b, p, 3, 0.5 * s, 0.08, Mat::PetalRed, 0.06, rng),
-        "mentha" => {
-            mound(b, p, 0.3 * s, 0.35 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.2, 4, 0.25 * s, 0.15, Mat::PetalPurple, 0.03, rng);
-        }
-        "rubia" => {
-            mound(b, p, 0.5 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.15, 5, 0.15 * s, 0.35, Mat::PetalYellow, 0.02, rng);
-        }
-        "isatis" => {
-            rosette(b, p, 0.2 * s, rng);
-            stems(b, p, 4, 1.0 * s, 0.1, Mat::PetalYellow, 0.12, rng);
-        }
-        "quercus" => {
-            if rng.chance(0.5) {
-                kit::oak(b, p, rng.range(6.0, 9.0), rng);
-            } else {
-                kit::shrub(b, p, 1.6);
-            }
-        }
-        "symphytum" => {
-            mound(b, p, 0.45 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.3, 4, 0.4 * s, 0.2, Mat::PetalPurple, 0.04, rng);
-        }
-        "inula" => {
-            mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p, 3, 1.6 * s, 0.15, Mat::PetalYellow, 0.09, rng);
-        }
-        _ => mound(b, p, 0.3 * s, 0.3 * s, Mat::HerbGreen),
     }
 }
 
