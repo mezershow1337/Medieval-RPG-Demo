@@ -1212,6 +1212,7 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
         right_axis: Some(sword_tf.rotation * Vec3::Y),
         left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
         sit: 0.0,
+        foot_rest: 0.0,
     };
     let mut solved = rig::solve_pose(&input);
     // Если руки не дотягиваются до рукояти, меч придвигается к ним (только внешний вид,

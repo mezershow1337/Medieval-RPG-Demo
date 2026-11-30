@@ -8,8 +8,8 @@
 Пишет MrpgVelum_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (1024²);
 их забирает tools/textures/build_surface_textures.py (слой "velum").
 
-Тайл 0,6×0,6 м, бесшовный: медальон ⌀ ≈ 0,36 м в центре, между медальонами — розетки
-на стыках тайлов. Маска рисунка считается numpy прямо в Blender и подаётся в материал как
+Тайл 0,6×0,6 м, бесшовный: 4×4 мелких медальона (⌀ ≈ 11 см) рядами со сдвигом, между
+ними — крестики-розетки. Переплетение — саржа 2/2 (диагональный рубчик, видно издали). Маска рисунка считается numpy прямо в Blender и подаётся в материал как
 картинка; полотняное переплетение, ворс, неровность пряжи и выцветание — узлы шейдера.
 Всё своё, без чужих ассетов.
 """
@@ -22,8 +22,9 @@ NAME = "MrpgVelum"
 SIZE = int(globals().get("MRPG_SIZE") or 1024)
 PERIOD = 0.6
 SCENE = "mrpg_velum"
-THREADS = 200          # нитей на тайл (≈ 3 мм: плотная шерсть тяжёлой завесы)
-MASK = THREADS         # рисунок ткут по ниткам — контуры ступенчатые, по сетке переплетения
+THREADS = 160          # нитей на тайл (≈ 3,75 мм: плотная шерсть тяжёлой завесы)
+MASK = THREADS * 2     # рисунок ткут по ниткам — контуры ступенчатые, по полунитке
+GRID = 4               # медальонов на тайл по каждой стороне
 
 prev_scene = bpy.context.window.scene if bpy.context.window else None
 sc = bpy.data.scenes.get(SCENE) or bpy.data.scenes.new(SCENE)
@@ -43,46 +44,54 @@ def band(x, lo, hi, soft):
 
 
 def motif():
-    """Маски рисунка в координатах тайла (0..1): R — золотисто-охристый уток, G — сливочный
-    (жемчуг), B — индиго; A — тёмный контур. Всё периодично по краям тайла."""
+    """Маски рисунка в координатах тайла (0..1): R — охристый уток, G — сливочный (жемчуг),
+    B — индиго; A — тёмный контур. Всё периодично по краям тайла.
+
+    Мелкий узор, как на шёлках и шерстяных завесах VI века: ряды небольших медальонов
+    (⌀ ≈ 11 см) в жемчужной кайме, со сдвигом через ряд на полшага; внутри — четырёхлепестковый
+    цветок, в промежутках — крестик-розетка. 4×4 медальона на тайл 0,6 м."""
     n = MASK
     u = (np.arange(n) + 0.5) / n
     x, y = np.meshgrid(u, u)
     soft = 0.35 / n
     gold = np.zeros_like(x); cream = np.zeros_like(x); blue = np.zeros_like(x); line = np.zeros_like(x)
-    # Медальон в центре.
-    dx, dy = x - 0.5, y - 0.5
-    r = np.hypot(dx, dy); th = np.arctan2(dy, dx)
-    ring = band(r, 0.262, 0.300, soft)                          # золотая кайма
-    pearls_r = 0.281
-    k = 20
-    a = (th / (2 * np.pi) * k) % 1.0 - 0.5
-    pd = np.hypot(a * 2 * np.pi * pearls_r / k, r - pearls_r)
-    pearl = 1 - sstep(0.0095 - soft, 0.0095 + soft, pd)         # жемчужины на кайме
-    gold += ring * (1 - pearl)
-    cream += pearl
-    line += band(r, 0.255, 0.262, soft) + band(r, 0.300, 0.307, soft)
-    # Внутри: восьмилепестковая розетка индиго с золотой серединой и крестом-«цветком».
-    petal_r = 0.205 * (0.55 + 0.45 * np.abs(np.cos(4 * th)) ** 0.7)
-    inside = 1 - sstep(petal_r - soft, petal_r + soft, r)
-    blue += inside * sstep(0.07 - soft, 0.07 + soft, r)
-    line += band(r - petal_r, -0.006, 0.0, soft) * (r < 0.25)
-    cross = (np.minimum(np.abs(dx), np.abs(dy)) < 0.012) & (r < 0.17)
-    core = 1 - sstep(0.06 - soft, 0.06 + soft, r)
-    gold += np.clip(core + cross * (1 - inside * 0) * (r > 0.075), 0, 1) * (r < 0.17)
-    cream += band(r, 0.03, 0.045, soft)
-    # Розетки на стыках тайлов (центр в углу — у четырёх тайлов одна розетка).
-    cx = np.minimum(x, 1 - x); cy = np.minimum(y, 1 - y)
-    rc = np.hypot(cx, cy); tc = np.arctan2(cy, cx)
-    four = 0.085 * (0.45 + 0.55 * np.abs(np.cos(2 * tc)) ** 0.8)
-    flower = 1 - sstep(four - soft, four + soft, rc)
-    gold += flower * (1 - sstep(0.03 - soft, 0.03 + soft, rc))
-    blue += flower * sstep(0.03 - soft, 0.03 + soft, rc)
-    line += band(rc - four, -0.005, 0.0, soft)
-    # Мелкие золотые «сердечки» по диагоналям между медальонами.
-    for px, py in ((0.5, 0.0), (0.0, 0.5), (0.5, 1.0), (1.0, 0.5)):
-        dd = np.hypot(x - px, y - py)
-        gold += 1 - sstep(0.022 - soft, 0.022 + soft, dd)
+    k = GRID
+    step = 1.0 / k
+    R = 0.36 * step  # радиус медальона (в долях тайла)
+    for j in range(-1, k + 1):
+        for i in range(-1, k + 1):
+            cx = (i + 0.5 + 0.5 * (j % 2)) * step
+            cy = (j + 0.5) * step
+            dx, dy = x - cx, y - cy
+            r = np.hypot(dx, dy)
+            if (r < R * 1.15).sum() == 0:
+                continue
+            th = np.arctan2(dy, dx)
+            ring = band(r, 0.86 * R, R, soft)
+            pr = 0.92 * R
+            m = 16
+            a = (th / (2 * np.pi) * m) % 1.0 - 0.5
+            pd = np.hypot(a * 2 * np.pi * pr / m, r - pr)
+            pearl = 1 - sstep(0.05 * R - soft, 0.05 * R + soft, pd)
+            gold += ring * (1 - pearl)
+            cream += pearl * ring
+            line += band(r, 0.82 * R, 0.86 * R, soft) + band(r, R, R + 0.04 * R, soft)
+            # Цветок индиго с охристой серединкой.
+            pet = 0.62 * R * (0.45 + 0.55 * np.abs(np.cos(2 * th)) ** 0.8)
+            inside = 1 - sstep(pet - soft, pet + soft, r)
+            blue += inside * sstep(0.16 * R - soft, 0.16 * R + soft, r)
+            gold += 1 - sstep(0.16 * R - soft, 0.16 * R + soft, r)
+            line += band(r - pet, -0.05 * R, 0.0, soft) * (r < 0.7 * R)
+    # Крестики-розетки в треугольных промежутках между тремя соседними медальонами.
+    for j in range(-1, k + 1):
+        for i in range(-1, k + 1):
+            xa = (i + 0.5 + 0.5 * (j % 2)) * step
+            for cx, cy in ((xa + 0.5 * step, (j + 0.5 + 1 / 3) * step), (xa, (j + 0.5 + 2 / 3) * step)):
+                dx, dy = x - cx, y - cy
+                ax, ay = np.abs(dx), np.abs(dy)
+                arm = (np.minimum(ax, ay) < 0.03 * step) & (ax + ay < 0.13 * step)
+                gold += arm * 0.8
+                cream += np.hypot(dx, dy) < 0.035 * step
     m = np.stack([np.clip(gold, 0, 1), np.clip(cream, 0, 1), np.clip(blue, 0, 1), np.clip(line, 0, 1)], -1)
     im = bpy.data.images.new("velum_motif", n, n, alpha=True, float_buffer=True)
     im.colorspace_settings.name = 'Non-Color'
@@ -159,11 +168,12 @@ def material(mask):
         return math_('ABSOLUTE', s)
     weft = threads(sep.outputs[1], 0.0)                        # уток — по горизонтали, лицевой
     warp = threads(sep.outputs[0], 0.25)
-    # Полотняное переплетение: шахматный порядок, где сверху уток, где основа.
-    chk = Nn.new("ShaderNodeTexChecker"); chk.inputs["Scale"].default_value = THREADS
-    chk.inputs["Color1"].default_value = (1, 1, 1, 1); chk.inputs["Color2"].default_value = (0, 0, 0, 1)
-    L.new(uv, chk.inputs["Vector"])
-    over = map_range(chk.outputs["Fac"], 0.0, 1.0, 0.25, 0.75)
+    # Саржа 2/2: уток идёт поверх двух нитей основы и под двумя, со сдвигом на нить в каждом
+    # ряду — по ткани бегут диагональные рубчики.
+    col_i = math_('FLOOR', math_('MULTIPLY', sep.outputs[0], THREADS))
+    row_i = math_('FLOOR', math_('MULTIPLY', sep.outputs[1], THREADS))
+    diag = math_('FLOORED_MODULO', math_('ADD', col_i, row_i), 4.0)
+    over = map_range(math_('LESS_THAN', diag, 1.5), 0.0, 1.0, 0.15, 0.85)
     height = math_('ADD', math_('MULTIPLY', weft, over), math_('MULTIPLY', warp, math_('SUBTRACT', 1.0, over)))
     fuzz = noise(THREADS * 2.2, 2, 0.5)
     height = math_('ADD', math_('MULTIPLY', height, 0.8), math_('MULTIPLY', fuzz, 0.35))
@@ -178,13 +188,14 @@ def material(mask):
     dye = noise(3.0, 5, 0.6)
     c = mix(map_range(dye, 0.3, 0.75, 0.0, 1.0), (0.17, 0.022, 0.018), (0.23, 0.036, 0.024))
     c = mix(map_range(noise(22.0, 3), 0.55, 0.8, 0.0, 0.35), c, (0.12, 0.016, 0.015))
-    c = mix(blue, c, (0.030, 0.045, 0.110))
+    # Рисунок приглушён: индиго выцветшее, «золото» — охристая шерсть, жемчуг — некрашеная.
+    c = mix(math_('MULTIPLY', blue, 0.9), c, (0.040, 0.040, 0.070))
     fadeg = map_range(noise(9.0, 3), 0.3, 0.7, 0.0, 1.0)
-    c = mix(gold, c, mix(fadeg, (0.40, 0.25, 0.065), (0.50, 0.33, 0.10)))
-    c = mix(cream, c, (0.55, 0.47, 0.32))
-    c = mix(math_('MULTIPLY', line, 0.9), c, (0.06, 0.025, 0.02))
+    c = mix(math_('MULTIPLY', gold, 0.85), c, mix(fadeg, (0.27, 0.15, 0.045), (0.33, 0.2, 0.06)))
+    c = mix(math_('MULTIPLY', cream, 0.85), c, (0.36, 0.29, 0.19))
+    c = mix(math_('MULTIPLY', line, 0.7), c, (0.07, 0.025, 0.02))
     # Между нитками тень, на макушках нитей — светлее (ворс ловит свет).
-    shade = map_range(height, 0.1, 1.0, 0.55, 1.05)
+    shade = map_range(height, 0.1, 1.0, 0.42, 1.05)
     cm = Nn.new("ShaderNodeMix"); cm.data_type = 'RGBA'; cm.blend_type = 'MULTIPLY'
     cm.inputs["Factor"].default_value = 1.0
     L.new(c, cm.inputs[6])
@@ -196,7 +207,7 @@ def material(mask):
     # Шерсть матовая; золотистый уток (крашеный шёлк) чуть глаже.
     rough = math_('SUBTRACT', 0.92, math_('MULTIPLY', gold, 0.18))
     L.new(rough, bsdf.inputs["Roughness"])
-    bump = Nn.new("ShaderNodeBump"); bump.inputs["Strength"].default_value = 0.8
+    bump = Nn.new("ShaderNodeBump"); bump.inputs["Strength"].default_value = 1.0
     bump.inputs["Distance"].default_value = 0.0006
     L.new(math_('ADD', height, math_('MULTIPLY', math_('ADD', gold, cream), 0.25)), bump.inputs["Height"])
     L.new(bump.outputs[0], bsdf.inputs["Normal"])

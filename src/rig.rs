@@ -500,6 +500,10 @@ impl CharacterModels {
             if !targets.is_empty() {
                 let shape = outfit.map(|o| o.shape).unwrap_or_default();
                 e.insert(MeshMorphWeights::Value { weights: targets.iter().map(|t| shape.weight(t)).collect() });
+                // Ткань сидя (хламида комита): вес цели ставит поза, см. drive_sit_morph.
+                if let Some(i) = targets.iter().position(|t| t == "sit") {
+                    e.insert(SitMorph(i));
+                }
             }
             if let Some(joints) = skin {
                 // Рамка для отсечения — одна на все позы, в системе корня скелета (суставы —
@@ -762,6 +766,32 @@ fn attach_rigs(
     }
 }
 
+/// Номер цели «sit» у детали: как ткань лежит, когда человек сидит в кресле.
+#[derive(Component)]
+pub struct SitMorph(pub usize);
+
+/// Насколько человек сидит в кресле (0..1) — по тому, насколько таз позади стоп.
+pub fn sit_share(pose: &RigPose) -> f32 {
+    let t = ((pose.pelvis.z - REST[0].z - 0.15) / 0.3).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Вес цели «sit» по позе скелета, которому принадлежит деталь.
+fn drive_sit_morph(poses: Query<&RigPose>, mut parts: Query<(&SitMorph, &ChildOf, &mut MeshMorphWeights)>) {
+    for (sit, parent, mut w) in &mut parts {
+        let Ok(pose) = poses.get(parent.parent()) else { continue };
+        let k = sit_share(pose);
+        if let MeshMorphWeights::Value { weights } = w.bypass_change_detection() {
+            if let Some(v) = weights.get_mut(sit.0) {
+                if (*v - k).abs() > 1e-3 {
+                    *v = k;
+                    w.set_changed();
+                }
+            }
+        }
+    }
+}
+
 fn apply_poses(rigs: Query<(&Rig, &RigPose, Option<&RigBulk>), Changed<RigPose>>, mut joints: Query<&mut Transform>) {
     for (rig, pose, bulk) in &rigs {
         let bulk = bulk.map_or(0.0, |b| b.0);
@@ -847,6 +877,8 @@ pub struct PoseInput {
     pub left_axis: Option<Vec3>,
     /// Сидит в кресле: таз на столько метров позади стоп (над сиденьем), стопы вместе впереди.
     pub sit: f32,
+    /// Сидя стопы стоят на подножии такой высоты, м (0 — на полу).
+    pub foot_rest: f32,
 }
 
 /// Результат: поза и куда кулаки дотянулись на самом деле.
@@ -1087,7 +1119,8 @@ pub fn solve_pose(inp: &PoseInput) -> Solved {
         // При приседе одна нога выставлена вперёд, другая отставлена.
         let crouch_offset = if inp.sit > 0.0 { -0.03 } else { crouch * if side == 0 { -0.18 } else { 0.2 } };
         let z = step.z * walk + stand_z * idle + crouch_offset;
-        let ankle = Vec3::new((0.11 + 0.01 * idle) * sign, ANKLE_HEIGHT + step.lift * walk, z);
+        let rest_y = if inp.sit > 0.0 { inp.foot_rest } else { 0.0 };
+        let ankle = Vec3::new((0.11 + 0.01 * idle) * sign, ANKLE_HEIGHT + rest_y + step.lift * walk, z);
         let pole = world[0] * Vec3::new(0.15 * sign, 0.0, -1.0);
         let (knee, ankle) = two_bone(hip, ankle, THIGH, SHIN, pole);
         let up = (knee - hip).normalize_or(Vec3::NEG_Y);
@@ -1182,7 +1215,7 @@ impl Plugin for RigPlugin {
             .add_systems(Update, finish_models.run_if(resource_exists::<ModelsHandle>))
             .add_systems(PostUpdate, (apply_look_tints, keep_view_arm_drawn.before(crate::settings::SettingsSet)))
             .add_systems(Update, attach_rigs.run_if(resource_exists::<CharacterModels>).before(PoseSet))
-            .add_systems(Update, apply_poses.after(PoseSet).in_set(ApplyPoseSet));
+            .add_systems(Update, (apply_poses, drive_sit_morph).after(PoseSet).in_set(ApplyPoseSet));
     }
 }
 

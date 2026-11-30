@@ -371,7 +371,7 @@ fn floor_grid(b: &mut Builder, mat: Mat, r: Rect, y: f32, cell: f32, keep: impl 
 fn throne_footprint(p: Vec3) -> (Rect, Rect) {
     let (hw, hd) = (0.36, 0.3);
     let fz = p.z + hd + 0.25;
-    (Rect::new(p.x - hw, p.z - hd - 0.06, p.x + hw, p.z + hd + 0.04), Rect::new(p.x - 0.32, fz - 0.17, p.x + 0.32, fz + 0.17))
+    (Rect::new(p.x - hw, p.z - hd - 0.06, p.x + hw, p.z + hd + 0.04), Rect::new(p.x - 0.34, fz - 0.19, p.x + 0.34, fz + 0.19))
 }
 
 /// Глубина складки 0..1 вдоль полотна длиной `len` в точке `s` (м): ровно `n` складок, на
@@ -392,7 +392,7 @@ fn apse_curtain(b: &mut Builder, ac: Vec3) {
     let n_folds = (len / 0.3).round();
     let cols = (n_folds * 8.0) as usize;
     let rows = 14usize;
-    let depth = |y: f32| 0.055 + 0.035 * (1.0 - (y - y0) / (y1 - y0));
+    let depth = |y: f32| 0.07 + 0.045 * (1.0 - (y - y0) / (y1 - y0));
     let at = |s: f32, y: f32| -> Vec3 {
         let th = PI + s / rc;
         let r = rc - depth(y) * fold(s, len, n_folds);
@@ -431,8 +431,8 @@ fn apse_curtain(b: &mut Builder, ac: Vec3) {
     let center = Vec2::new(ac.x, ac.z);
     m.occlude_from(0, |p| {
         let r = (Vec2::new(p.x, p.z) - center).length();
-        let crest = ((rc - r) / 0.07).clamp(0.0, 1.0);
-        0.35 * (1.0 - crest) + 0.25 * (1.0 - ((p.y - y0) / 0.4).clamp(0.0, 1.0))
+        let crest = ((rc - r) / 0.09).clamp(0.0, 1.0);
+        0.55 * (1.0 - crest).powf(1.5) + 0.25 * (1.0 - ((p.y - y0) / 0.4).clamp(0.0, 1.0))
     });
     b.mesh(Mat::Velum).append(m);
 
@@ -471,62 +471,106 @@ fn apse_curtain(b: &mut Builder, ac: Vec3) {
     );
 }
 
-/// Ткань, свисающая отвесно складками от `a` до `b` (по горизонтали) на высоте от `y0` до `y1`,
-/// складки выступают в сторону `out`.
-fn draped_strip(m: &mut Mb, a: Vec3, b: Vec3, out: Vec3, y0: f32, y1: f32) {
-    let len = (b - a).length();
-    let n = (len / 0.13).round().max(1.0);
-    let cols = (n * 6.0) as usize;
-    let dir = (b - a) / len;
-    let at = |s: f32, y: f32| {
-        let k = 0.012 + 0.012 * ((y1 - y) / (y1 - y0)).clamp(0.0, 1.0);
-        a + dir * s + out * (k * (0.5 - 0.5 * (s / len * n * TAU).cos())) + Vec3::Y * (y - a.y)
+/// Сторона покрова стола: полотно от угла `c0` до угла `c1` (верхний край на высоте `y1`,
+/// подол — `y0`), складки и раструб наружу (`out`) растут к полу, у углов полотно заходит за
+/// угол на ширину раструба (стыкуется с соседним). Строит часть полотна от `ylo` до `yhi`,
+/// отодвинутую на `lift` наружу (тесьма поверх ткани), и пишет тень ложбин.
+#[allow(clippy::too_many_arguments)]
+fn cover_side(m: &mut Mb, c0: Vec3, c1: Vec3, out: Vec3, y0: f32, y1: f32, ylo: f32, yhi: f32, lift: f32, seed: f32) {
+    let len = (c1 - c0).length();
+    let dir = (c1 - c0) / len;
+    let n = (len / 0.21).round().max(2.0);
+    let t_of = |y: f32| ((y1 - y) / (y1 - y0)).clamp(0.0, 1.0);
+    let flare = |t: f32| 0.035 * t.powf(1.6);
+    // Глубина складки 0..1 (у углов складок нет — там полотно огибает угол).
+    let fold_at = |s: f32| {
+        let ph = s / len * n * TAU + 0.55 * (s * 6.1 + seed).sin();
+        let env = ((s / 0.08).clamp(0.0, 1.0) * ((len - s) / 0.08).clamp(0.0, 1.0)).sqrt();
+        (0.5 - 0.5 * ph.cos()) * env * (0.8 + 0.25 * (s * 3.7 + seed * 1.3).sin())
     };
-    let mut prev: Option<(u32, u32)> = None;
-    for i in 0..=cols {
-        let s = len * i as f32 / cols as f32;
-        let e = 0.003;
-        let ds = at((s + e).min(len), y0) - at((s - e).max(0.0), y0);
-        let mut nn = ds.cross(Vec3::Y).normalize_or_zero();
-        if nn.dot(out) < 0.0 {
-            nn = -nn;
+    // Колонки: до угла (u = 1 → 0), вдоль стороны, за углом (u = 0 → 1).
+    let main = (n * 8.0) as usize;
+    let mut cols: Vec<(i8, f32)> = vec![(-1, 1.0), (-1, 0.5)];
+    cols.extend((0..=main).map(|i| (0, len * i as f32 / main as f32)));
+    cols.extend([(1, 0.5), (1, 1.0)]);
+    let rows = if yhi - ylo > 0.2 { 12 } else { 2 };
+    let at = |c: (i8, f32), y: f32| -> (Vec3, f32, f32) {
+        let t = t_of(y);
+        let fl = flare(t);
+        let amp = 0.006 + 0.05 * t.powf(1.4);
+        let (base, s, f) = match c.0 {
+            -1 => (c0 - dir * (c.1 * fl), -c.1 * fl, 0.0),
+            1 => (c1 + dir * (c.1 * fl), len + c.1 * fl, 0.0),
+            _ => (c0 + dir * c.1, c.1, fold_at(c.1)),
+        };
+        // Подол чуть приподнят в ложбинах: ткань там уходит внутрь и короче до пола.
+        let yy = if y <= y0 + 1e-4 { y0 + 0.006 + 0.012 * (1.0 - f) } else { y };
+        // Тень ложбины: чем глубже складка (к полу), тем темнее; у углов ложбин нет.
+        let shade = if c.0 == 0 { 0.5 * (1.0 - f) * t.powf(0.7) } else { 0.0 };
+        (base + out * (fl + amp * f + lift) + Vec3::Y * (yy - c0.y), s, shade)
+    };
+    let ys: Vec<f32> = (0..=rows).map(|j| ylo + (yhi - ylo) * j as f32 / rows as f32).collect();
+    let grid: Vec<Vec<(Vec3, f32, f32)>> = cols.iter().map(|&c| ys.iter().map(|&y| at(c, y)).collect()).collect();
+    let mut idx = vec![vec![0u32; ys.len()]; cols.len()];
+    for i in 0..cols.len() {
+        for j in 0..ys.len() {
+            let (p, s, shade) = grid[i][j];
+            let a = grid[i.saturating_sub(1)][j].0;
+            let c = grid[(i + 1).min(cols.len() - 1)][j].0;
+            let lo = grid[i][j.saturating_sub(1)].0;
+            let hi = grid[i][(j + 1).min(ys.len() - 1)].0;
+            let mut nn = (c - a).cross(hi - lo).normalize_or_zero();
+            if nn.dot(out) < 0.0 {
+                nn = -nn;
+            }
+            if nn == Vec3::ZERO {
+                nn = out;
+            }
+            let v = m.vert(p, nn, Vec2::new(s, y1 - ys[j]));
+            let floor = 0.3 * (1.0 - ((ys[j] - y0) / 0.22).clamp(0.0, 1.0));
+            m.occlude_from(v, |_| shade + floor);
+            idx[i][j] = v;
         }
-        let lo = m.vert(at(s, y0), nn, Vec2::new(s, y1 - y0));
-        let hi = m.vert(at(s, y1), nn, Vec2::new(s, 0.0));
-        if let Some((plo, phi)) = prev {
-            // Порядок обхода — лицом наружу (`out`).
-            let (pa, pb) = (at(s, y0) - at(s - len / cols as f32, y0), Vec3::Y);
-            if pa.cross(pb).dot(out) > 0.0 {
-                m.index_tri(plo, lo, hi);
-                m.index_tri(plo, hi, phi);
+    }
+    for i in 0..cols.len() - 1 {
+        for j in 0..ys.len() - 1 {
+            let (a, c, a1, c1) = (idx[i][j], idx[i + 1][j], idx[i][j + 1], idx[i + 1][j + 1]);
+            // Лицом наружу: сверяем с нормалью треугольника.
+            let pa = grid[i][j].0;
+            let nt = (grid[i + 1][j].0 - pa).cross(grid[i][j + 1].0 - pa);
+            if nt.dot(out) >= 0.0 {
+                m.index_tri(a, c, a1);
+                m.index_tri(c, c1, a1);
             } else {
-                m.index_tri(plo, hi, lo);
-                m.index_tri(plo, phi, hi);
+                m.index_tri(a, a1, c);
+                m.index_tri(c, a1, c1);
             }
         }
-        prev = Some((lo, hi));
     }
 }
 
-/// Покров стола: верх и четыре свисающих до пола полотнища со складками, золотая кайма.
+/// Покров стола: верх и четыре свисающих до пола полотнища — складки к полу глубже и шире,
+/// у углов ткань ложится раструбом; по краю верха и над подолом — тканая золотая тесьма.
 fn draped_cover(b: &mut Builder, r: Rect, y: f32, top: f32) {
     let o = 0.03;
     let m = b.mesh(Mat::Velum);
     m.cuboid(Vec3::new(r.x0 - o, top - 0.02, r.z0 - o), Vec3::new(r.x1 + o, top, r.z1 + o));
-    let (y0, y1) = (y + 0.004, top - 0.02);
+    let (y0, y1) = (y, top - 0.02);
     let c = [Vec3::new(r.x0 - o, y1, r.z1 + o), Vec3::new(r.x1 + o, y1, r.z1 + o), Vec3::new(r.x1 + o, y1, r.z0 - o), Vec3::new(r.x0 - o, y1, r.z0 - o)];
     let outs = [Vec3::Z, Vec3::X, Vec3::NEG_Z, Vec3::NEG_X];
     let mut skirt = Mb::default();
+    let mut braid = Mb::default();
     for k in 0..4 {
-        draped_strip(&mut skirt, c[k], c[(k + 1) % 4], outs[k], y0, y1);
+        let (a, z) = (c[k], c[(k + 1) % 4]);
+        let seed = k as f32 * 1.7;
+        cover_side(&mut skirt, a, z, outs[k], y0, y1, y0, y1, 0.0, seed);
+        // Тесьма поверх ткани: сукно в игре сдвинуто по нормали на 18 мм, золото — на 12
+        // (graphics::depth_rank), поэтому отступ 12 мм — это 6 мм над тканью.
+        cover_side(&mut braid, a, z, outs[k], y0, y1, y1 - 0.05, y1 - 0.02, 0.012, seed);
+        cover_side(&mut braid, a, z, outs[k], y0, y1, y0 + 0.07, y0 + 0.11, 0.012, seed);
     }
     b.mesh(Mat::Velum).append(skirt);
-    let g = b.mesh(Mat::Gold);
-    let (e, lo, hi) = (o + 0.012, top - 0.06, top - 0.025);
-    g.cuboid(Vec3::new(r.x0 - e, lo, r.z1 + o), Vec3::new(r.x1 + e, hi, r.z1 + e));
-    g.cuboid(Vec3::new(r.x0 - e, lo, r.z0 - e), Vec3::new(r.x1 + e, hi, r.z0 - o));
-    g.cuboid(Vec3::new(r.x0 - e, lo, r.z0 - o), Vec3::new(r.x0 - o, hi, r.z1 + o));
-    g.cuboid(Vec3::new(r.x1 + o, lo, r.z0 - o), Vec3::new(r.x1 + e, hi, r.z1 + o));
+    b.mesh(Mat::Gold).append(braid);
 }
 
 /// Бронзовый канделябр (λυχνία) высотой `h`: три львиные лапы, ваза-втулка, ствол с
@@ -616,10 +660,128 @@ fn throne(b: &mut Builder, p: Vec3) {
     b.mesh(Mat::Rug).cuboid(Vec3::new(p.x - hw + 0.03, p.y + seat_y, p.z - hd + 0.04), Vec3::new(p.x + hw - 0.03, p.y + seat_y + 0.08, p.z + hd));
     b.mesh(Mat::Rug).cuboid(Vec3::new(p.x - 0.26, p.y + seat_y + 0.08, back_z + 0.02), Vec3::new(p.x + 0.26, p.y + seat_y + 0.5, back_z + 0.05));
     // Подножие (на нём стоят ноги сидящего).
-    let fz = p.z + hd + 0.25;
-    b.mesh(wood).cuboid(Vec3::new(p.x - 0.32, p.y, fz - 0.17), Vec3::new(p.x + 0.32, p.y + 0.12, fz + 0.17));
-    b.mesh(Mat::Gold).cuboid(Vec3::new(p.x - 0.33, p.y + 0.09, fz + 0.17), Vec3::new(p.x + 0.33, p.y + 0.115, fz + 0.18));
+    suppedaneum(b, Vec3::new(p.x, p.y, p.z + hd + 0.25));
     kit::hidden(b, Vec3::new(p.x - hw, p.y, back_z - 0.06), Vec3::new(p.x + hw, p.y + seat_y + 1.2, p.z + hd + 0.04));
+}
+
+/// Подножие кресла (суппеданий, как на диптихах консулов): рама на бронзовых ножках-
+/// «луковках», филёнки, позолоченная кромка и гвоздики по переду, сверху — подушка из той же
+/// тканой шерсти с кистями по углам. Верх подушки — `life_client::FOOT_REST` над полом.
+fn suppedaneum(b: &mut Builder, c: Vec3) {
+    let (hx, hz) = (0.34, 0.19);
+    let wood = Mat::Wood;
+    for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let q = c + Vec3::new(sx * (hx - 0.045), 0.0, sz * (hz - 0.045));
+        b.mesh(Mat::Bronze).lathe(q, &[(0.0, 0.0), (0.026, 0.0), (0.034, 0.01), (0.03, 0.026), (0.022, 0.033), (0.03, 0.037), (0.0, 0.037)], 12);
+    }
+    let m = b.mesh(wood);
+    // Нижняя обвязка, угловые стойки (выступают), филёнки между ними (утоплены).
+    m.cuboid(c + Vec3::new(-hx + 0.01, 0.035, -hz + 0.01), c + Vec3::new(hx - 0.01, 0.05, hz - 0.01));
+    m.cuboid(c + Vec3::new(-hx + 0.03, 0.05, -hz + 0.03), c + Vec3::new(hx - 0.03, 0.1, hz - 0.03));
+    for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let q = c + Vec3::new(sx * (hx - 0.035), 0.0, sz * (hz - 0.035));
+        m.cuboid(q + Vec3::new(-0.025, 0.035, -0.025), q + Vec3::new(0.025, 0.105, 0.025));
+    }
+    // Верхняя доска с профилем: шире рамы.
+    m.cuboid(c + Vec3::new(-hx, 0.1, -hz), c + Vec3::new(hx, 0.12, hz));
+    // Позолоченная кромка по низу доски спереди и с боков, гвоздики по передней филёнке.
+    let g = b.mesh(Mat::Gold);
+    g.cuboid(c + Vec3::new(-hx - 0.003, 0.101, hz - 0.004), c + Vec3::new(hx + 0.003, 0.108, hz + 0.003));
+    for sx in [-1.0f32, 1.0] {
+        g.cuboid(c + Vec3::new(sx * hx - 0.003, 0.101, -hz), c + Vec3::new(sx * hx + 0.003, 0.108, hz));
+    }
+    for k in 0..7 {
+        let x = -0.21 + 0.07 * k as f32;
+        g.obox(c + Vec3::new(x, 0.075, hz - 0.027), Vec3::new(0.007, 0.007, 0.004), 0.0);
+    }
+    for sx in [-1.0f32, 1.0] {
+        for k in 0..3 {
+            let z = -0.08 + 0.08 * k as f32;
+            g.obox(c + Vec3::new(sx * (hx - 0.027), 0.075, z), Vec3::new(0.004, 0.007, 0.007), 0.0);
+        }
+    }
+    // Подушка: края 1,2 см, к середине пухлее (верх — FOOT_REST над полом).
+    let top = crate::life_client::FOOT_REST;
+    let (ax, az) = (hx - 0.02, hz - 0.02);
+    let y_at = |u: f32, v: f32| 0.12 + 0.012 + (top - 0.134) * (1.0 - u.powi(4)) * (1.0 - v.powi(4));
+    let pos = |u: f32, v: f32| c + Vec3::new(ax * u, y_at(u, v), az * v);
+    let mut pm = Mb::default();
+    let nseg = 16usize;
+    let mut idx = vec![vec![0u32; nseg + 1]; nseg + 1];
+    for i in 0..=nseg {
+        for j in 0..=nseg {
+            let (u, v) = (-1.0 + 2.0 * i as f32 / nseg as f32, -1.0 + 2.0 * j as f32 / nseg as f32);
+            let e = 0.01;
+            let du = pos((u + e).min(1.0), v) - pos((u - e).max(-1.0), v);
+            let dv = pos(u, (v + e).min(1.0)) - pos(u, (v - e).max(-1.0));
+            let mut n = dv.cross(du).normalize_or(Vec3::Y);
+            if n.y < 0.0 {
+                n = -n;
+            }
+            idx[i][j] = pm.vert(pos(u, v), n, Vec2::new(ax * u, az * v));
+        }
+    }
+    // Обход граней — лицом вверх (сверяем с нормалью треугольника).
+    let (p00, p10, p01) = (pos(-1.0, -1.0), pos(-1.0 + 2.0 / nseg as f32, -1.0), pos(-1.0, -1.0 + 2.0 / nseg as f32));
+    let up = (p01 - p00).cross(p10 - p00).y > 0.0;
+    for i in 0..nseg {
+        for j in 0..nseg {
+            let (a, bb, cc, d) = (idx[i][j], idx[i + 1][j], idx[i + 1][j + 1], idx[i][j + 1]);
+            if up {
+                pm.index_tri(a, d, bb);
+                pm.index_tri(bb, d, cc);
+            } else {
+                pm.index_tri(a, bb, d);
+                pm.index_tri(bb, cc, d);
+            }
+        }
+    }
+    // Бока подушки: от кромки верха вниз до доски, чуть навыпуск.
+    let rim: Vec<(f32, f32)> = (0..nseg).map(|i| (-1.0 + 2.0 * i as f32 / nseg as f32, -1.0))
+        .chain((0..nseg).map(|j| (1.0, -1.0 + 2.0 * j as f32 / nseg as f32)))
+        .chain((0..nseg).map(|i| (1.0 - 2.0 * i as f32 / nseg as f32, 1.0)))
+        .chain((0..nseg).map(|j| (-1.0, 1.0 - 2.0 * j as f32 / nseg as f32)))
+        .collect();
+    let mut side = Vec::new();
+    let mut run = 0.0;
+    for (k, &(u, v)) in rim.iter().enumerate() {
+        let p_top = pos(u, v);
+        let side_of = |w: f32| if w.abs() > 0.999 { w.signum() } else { 0.0 };
+        let out = Vec3::new(side_of(u), 0.0, side_of(v)).normalize_or(Vec3::Z);
+        let p_mid = Vec3::new(p_top.x, c.y + 0.126, p_top.z) + out * 0.005;
+        let p_bot = Vec3::new(p_top.x, c.y + 0.1205, p_top.z) - out * 0.002;
+        if k > 0 {
+            run += (p_top - pos(rim[k - 1].0, rim[k - 1].1)).length();
+        }
+        let a = pm.vert(p_top, (out + Vec3::Y * 0.5).normalize(), Vec2::new(run, 0.0));
+        let bm = pm.vert(p_mid, out, Vec2::new(run, 0.008));
+        let cb = pm.vert(p_bot, (out - Vec3::Y * 0.3).normalize(), Vec2::new(run, 0.014));
+        side.push((a, bm, cb));
+    }
+    // Бок лицом наружу: первая грань (у заднего края, наружу −Z) решает обход.
+    let (q0, q1) = (pos(rim[0].0, rim[0].1), pos(rim[1].0, rim[1].1));
+    let outward = (Vec3::NEG_Y * 0.01).cross(q1 - q0).z < 0.0;
+    for k in 0..side.len() {
+        let (a0, b0, c0) = side[k];
+        let (a1, b1, c1) = side[(k + 1) % side.len()];
+        if outward {
+            pm.index_tri(a0, b0, a1);
+            pm.index_tri(a1, b0, b1);
+            pm.index_tri(b0, c0, b1);
+            pm.index_tri(b1, c0, c1);
+        } else {
+            pm.index_tri(a0, a1, b0);
+            pm.index_tri(a1, b1, b0);
+            pm.index_tri(b0, b1, c0);
+            pm.index_tri(b1, c1, c0);
+        }
+    }
+    b.mesh(Mat::Velum).append(pm);
+    // Кисти по углам подушки.
+    for (sx, sz) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let q = c + Vec3::new(sx * (ax + 0.004), 0.083, sz * (az + 0.004));
+        b.mesh(Mat::Gold).lathe(q, &[(0.0, 0.0), (0.011, 0.002), (0.009, 0.03), (0.004, 0.036), (0.006, 0.042), (0.0, 0.045)], 8);
+    }
 }
 
 /// Стяг (вексиллум): древко с перекладиной, квадратное полотнище с бахромой и позолоченный
@@ -665,9 +827,6 @@ fn insignia_table(b: &mut Builder, r: Rect) {
     kit::hidden(b, Vec3::new(r.x0, y, r.z0), Vec3::new(r.x1, top - 0.02, r.z1));
     // Покров из той же тканой шерсти, что и завеса: свисает до пола мягкими складками.
     draped_cover(b, r, y, top);
-    let gold = b.mesh(Mat::Gold);
-    gold.cuboid(Vec3::new(r.x0 - 0.035, top - 0.16, r.z1 + 0.025), Vec3::new(r.x1 + 0.035, top - 0.12, r.z1 + 0.04));
-    gold.cuboid(Vec3::new(r.x0 - 0.035, y + 0.05, r.z1 + 0.025), Vec3::new(r.x1 + 0.035, y + 0.09, r.z1 + 0.04));
     // Кодициллы: две створки в золотом окладе, стоят наклонно.
     let c = r.center(top);
     let m = b.mesh(Mat::Gold);

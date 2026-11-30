@@ -91,7 +91,7 @@ pub const LAYERS: &[Layer] = &[
     // 39 — пол зала комита: плиты проконнесского мрамора вперевязку со швами (blender_hall_floor.py)
     Layer { name: "hallfloor", source: "MrpgHallFloor", meters: 3.60, mean: [0.3763, 0.3756, 0.3663] },
     // 40 — завеса апсиды: шерсть, крашенная мареной, медальоны в жемчужной кайме (blender_velum.py)
-    Layer { name: "velum", source: "MrpgVelum", meters: 0.60, mean: [0.1770, 0.0475, 0.0312] },
+    Layer { name: "velum", source: "MrpgVelum", meters: 0.60, mean: [0.1587, 0.0413, 0.0258] },
 ];
 
 pub const L_ASHLAR: u32 = 0;

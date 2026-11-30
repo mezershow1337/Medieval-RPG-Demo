@@ -38,6 +38,99 @@ def load_drape():
     return d.reshape(ROWS, COLS, 3) if d.size == ROWS * COLS * 3 else None
 
 
+# Облик комита (residents::komes_outfit): цели формы, что меняют тело. Ткань сидя считалась
+# в Blender на теле с ними, и в игре они прибавляются к позиции привязки до скиннинга.
+KOMES_SHAPE = {"aged": 0.55, "heavy": 0.25, "brow": 0.25, "square": 0.3}
+
+
+def load_sit():
+    """Хламида сидя в кресле (симуляция в Blender, chlamys_cloth.setup_sit) и поза игры, в
+    которой она считалась (life_client::rule_seat): (ROWS×COLS×3, поза) или None."""
+    import json
+
+    path = os.path.join(DATA, "chlamys_sit_drape.npy")
+    pose = os.path.join(DATA, "komes_sit_pose.json")
+    if not (os.path.exists(path) and os.path.exists(pose)):
+        return None
+    d = np.load(path).astype(float)
+    if d.size != ROWS * COLS * 3:
+        return None
+    return hang_front(smooth_crumples(d.reshape(ROWS, COLS, 3))), json.load(open(pose))
+
+
+def hang_front(d, knee=0.62, keep=0.35):
+    """Перёд, свисающий с колен: в симуляции он взят на ходу и ещё качается вперёд (кромка
+    торчит из-за голеней). Ниже колен ведём его отвесно: наклон вперёд от точки на высоте
+    колен оставляем на `keep`."""
+    d = d.copy()
+    for c in range(d.shape[1]):
+        col = d[:, c]
+        r0 = int(np.argmin(np.abs(col[:, 1] - knee)))
+        if abs(col[r0, 1] - knee) > 0.06 or col[r0, 2] > -0.03:
+            continue
+        z0 = col[r0, 2]
+        below = np.arange(r0 + 1, d.shape[0])
+        fwd = np.minimum(col[below, 2] - z0, 0.0)
+        d[below, c, 2] = col[below, 2] - fwd * (1.0 - keep)
+    return d
+
+
+def smooth_crumples(d, iters=8):
+    """Разглаживает мелкие заломы симуляции (ткань без самостолкновений местами сминается
+    в зубцы, особенно у свободной кромки): сглаживаем только там, где точка далеко от
+    середины соседей, ворот (держит ткань) не трогаем."""
+    d = d.copy()
+    keep = np.zeros(d.shape[:2], bool)
+    keep[:4] = True
+    for _ in range(iters):
+        q = np.pad(d, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        avg = (q[:-2, 1:-1] + q[2:, 1:-1] + q[1:-1, :-2] + q[1:-1, 2:]) / 4.0
+        lap = avg - d
+        w = smooth(0.003, 0.012, np.linalg.norm(lap, axis=-1)) * ~keep
+        d += 0.6 * w[..., None] * lap
+    return d
+
+
+def quat_mat(q):
+    x, y, z, w = q
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+    ])
+
+
+def pose_world(rig, pose):
+    """Мировые матрицы костей для позы игры (RigPose: таз + локальные повороты), как
+    rig::apply_poses: перенос — смещение покоя (у таза — pose.pelvis), поворот — локальный."""
+    from humanrig import PARENT
+
+    off = rig.rest_offsets()
+    mats = []
+    for i, n in enumerate(BONES):
+        M = np.eye(4)
+        M[:3, :3] = quat_mat(pose["rot"][i])
+        M[:3, 3] = pose["pelvis"] if i == 0 else off[n]
+        mats.append(M if PARENT[i] is None else mats[PARENT[i]] @ M)
+    return mats
+
+
+def sit_target(rig, face, tris, W, v_bind, shape_d, pose):
+    """Морф «sit»: смещение позиций привязки, при котором скиннинг в позе сидя даёт ткань
+    из симуляции. face — лицо сидя (ROWS·COLS×3), изнанка — внутрь по нормалям лица."""
+    nf = 2 * (ROWS - 1) * (COLS - 1)
+    n = glbwrite.vertex_normals(face, tris[:nf])
+    v = np.r_[face, face - n * THICK]
+    mats = pose_world(rig, pose)
+    ib = rig.inverse_binds()
+    M = np.zeros((len(v), 4, 4))
+    for j in range(len(BONES)):
+        if W[:, j].any():
+            M += W[:, j, None, None] * (mats[j] @ ib[j])[None]
+    vb = np.einsum("nij,nj->ni", np.linalg.inv(M), np.c_[v, np.ones(len(v))])[:, :3]
+    return vb - v_bind - shape_d
+
+
 def load_ao(name, size):
     """Запечённая в Blender карта затенения (AO) в развёртке детали, (size, size) 0..1, или None."""
     path = os.path.join(DATA, name)
@@ -83,9 +176,9 @@ def half_open(y):
 
 
 def hem_y(th):
-    """Подол: до щиколоток, как у сановников Сан-Витале; спереди чуть выше. Сидя перёд
-    свисает с колен и закрывает голени."""
-    return 0.19 + 0.02 * np.cos(np.radians(th))
+    """Подол: до середины икр, как у сановников Сан-Витале; спереди чуть выше. Сидя перёд
+    ложится на колени и свисает с них, а обувь на подножии видна из-под подола."""
+    return 0.3 + 0.02 * np.cos(np.radians(th))
 
 
 def top_y(th):
@@ -511,6 +604,20 @@ def build(bld, tex, wool, srgb, morph_names):
     fmat = bld.rigid_bake((fv, ft, fuv), 256, fibula_shader, "chlamys_fibula", normal_strength=1.0)
 
     names = list(morph_names)
+    # Сидя (комит в кресле) ткань лежит по симуляции из Blender: морф «sit», его вес игра
+    # ставит по позе (rig::drive_sit_morph).
+    sit = load_sit()
+    sit_d = None
+    if sit is not None:
+        shape_d = sum(w * bld.morphs[nm][src2] for nm, w in KOMES_SHAPE.items() if nm in bld.morphs)
+        # Веса — как их увидит игра: четыре старших кости на вершину (иначе там, где их
+        # больше, скиннинг в игре разойдётся с симуляцией и ткань встанет зубцом).
+        order = np.argsort(-W, axis=1)[:, :4]
+        W4 = np.zeros_like(W)
+        np.put_along_axis(W4, order, np.take_along_axis(W, order, axis=1), axis=1)
+        W4 /= np.maximum(W4.sum(1, keepdims=True), 1e-9)
+        sit_d = sit_target(rig, sit[0].reshape(-1, 3), tris, W4, v_bind, shape_d, sit[1])
+        print(f"  хламида: морф sit до {np.linalg.norm(sit_d, axis=1).max():.2f} м")
     prims = []
     for pos, tri, uvs, Wv, srcv, m in ((v_bind, tris, uv, W, src2, mat),):
         n = glbwrite.vertex_normals(pos, tri)
@@ -522,14 +629,18 @@ def build(bld, tex, wool, srgb, morph_names):
             d = bld.morphs[nm][srcv]
             n1 = glbwrite.vertex_normals(pos + d, tri)
             targets.append({"POSITION": d, "NORMAL": n1 - n})
+        if sit_d is not None:
+            n1 = glbwrite.vertex_normals(pos + sit_d, tri)
+            targets.append({"POSITION": sit_d, "NORMAL": n1 - n})
         prims.append({"v": pos, "n": n, "uv": uvs, "tris": tri, "material": m, "joints": order, "weights": w4,
-                      "targets": targets, "target_names": names})
+                      "targets": targets, "target_names": names + (["sit"] if sit_d is not None else [])})
     # Фибула: целиком на корпусе, сдвигается вместе с тканью под ней.
     fb = bld.rest_to_bind(fv, "torso")
     near = src.reshape(-1)[np.argmin(((P.reshape(-1, 3) - pin) ** 2).sum(1))]
     prims.append({"v": fb, "n": glbwrite.vertex_normals(fb, ft), "uv": fuv, "tris": ft, "material": fmat,
                   "joints": np.tile([B["torso"], 0, 0, 0], (len(fb), 1)), "weights": np.tile([1.0, 0, 0, 0], (len(fb), 1)),
-                  "targets": [{"POSITION": np.tile(bld.morphs[nm][max(near, 0)], (len(fb), 1)), "NORMAL": np.zeros_like(fb)} for nm in names],
-                  "target_names": names})
+                  "targets": [{"POSITION": np.tile(bld.morphs[nm][max(near, 0)], (len(fb), 1)), "NORMAL": np.zeros_like(fb)} for nm in names]
+                  + ([{"POSITION": np.zeros_like(fb), "NORMAL": np.zeros_like(fb)}] if sit_d is not None else []),
+                  "target_names": names + (["sit"] if sit_d is not None else [])})
     bld.glb.mesh("chlamys", prims, skin=bld.skin)
     print(f"  хламида: {len(v)} вершин, фибула {len(fv)}")
