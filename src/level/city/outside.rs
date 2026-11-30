@@ -885,7 +885,7 @@ fn herbs(b: &mut Builder) {
             // Лёгкие стебли (тысячелистник, мак, вайда, девясил, мальва...) — по 0,3–2 тыс. треугольников.
             "achillea" | "papaver" | "isatis" | "hyoscyamus" | "inula" | "symphytum" | "malva" => (h.radius * h.radius * 2.2) as usize + 10,
             // Полынь — самый тяжёлый куст (~6 тыс. треугольников), а заросли у неё самые большие.
-            "artemisia" => (h.radius * h.radius * 0.7) as usize + 6,
+            "artemisia" => (h.radius * h.radius * 0.9) as usize + 6,
             // Густые кусты (шалфей, зверобой, мята, марена) — по 3–9 тыс. треугольников.
             _ => (h.radius * h.radius * 1.2) as usize + 8,
         };
@@ -908,15 +908,23 @@ fn herbs(b: &mut Builder) {
             "rosa" => 1.4,
             _ => 1.2,
         };
-        let clumps: Vec<(Vec2, f32)> = (0..(n / 8).max(3))
+        // Куртины теснятся в середине заросли (на 0,6 радиуса), по ~6 кустов в каждой: при
+        // куртинах по всей площади большая заросль полыни сверху выглядела редкими кочками.
+        let per = match h.herb {
+            "thymus" | "plantago" => 12,
+            "rosa" => 2,
+            _ => 6,
+        };
+        let core = (h.radius * 0.6).max(clump_r);
+        let clumps: Vec<(Vec2, f32)> = (0..(n / per).max(2))
             .map(|_| {
                 let a = rng.range(0.0, TAU);
-                let d = (h.radius - clump_r * 0.5).max(0.5) * rng.f().powf(0.7);
+                let d = core * rng.f().sqrt();
                 (Vec2::new(a.cos() * d, a.sin() * d), clump_r * rng.range(0.7, 1.3))
             })
             .collect();
         for _ in 0..n {
-            let (off, k) = if rng.chance(0.1) {
+            let (off, k) = if rng.chance(0.12) {
                 // Одиночка где угодно в заросли.
                 let a = rng.range(0.0, TAU);
                 let d = h.radius * rng.f().sqrt();

@@ -517,9 +517,9 @@ fn spawn_plants(
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
         if plant.kind == PlantKind::Herb {
-            if let Some((mesh, s)) = herbs.pick(plant.variant, plant.height) {
+            if let Some((mesh, mat, s)) = herbs.pick(plant.variant, plant.height) {
                 let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::splat(s));
-                let mut e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(herbs.mat.clone()), t, herb_range(plant.height)));
+                let mut e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), t, herb_range(plant.height)));
                 // Чабрец и подорожник у самой земли: их тень не видна, а теней в зарослях тысячи.
                 if plant.height < 0.35 {
                     e.insert(NotShadowCaster);
@@ -569,18 +569,19 @@ fn spawn_plants(
     commands.remove_resource::<PendingPlants>();
 }
 
-/// Модели трав из `herbs.glb`: по две на вид ([`HERBS`]) и общий материал.
+/// Модели трав из `herbs.glb`: по две на вид ([`HERBS`]) и материал вида (у кустов —
+/// с объёмом кроны: середина своя для каждой высоты модели).
 pub struct HerbModels {
     meshes: Vec<[Option<Handle<Mesh>>; 2]>,
-    mat: Handle<FoliageMaterial>,
+    mats: Vec<Handle<FoliageMaterial>>,
 }
 
 impl HerbModels {
     /// Сетка для номера `variant` (вид × 2 + вариант) и масштаб под высоту `height`.
-    fn pick(&self, variant: u32, height: f32) -> Option<(Handle<Mesh>, f32)> {
+    fn pick(&self, variant: u32, height: f32) -> Option<(Handle<Mesh>, Handle<FoliageMaterial>, f32)> {
         let i = variant as usize / 2;
         let mesh = self.meshes.get(i)?[variant as usize % 2].clone().or_else(|| self.meshes[i][0].clone())?;
-        Some((mesh, height / HERBS[i].1))
+        Some((mesh, self.mats.get(i)?.clone(), height / HERBS[i].1))
     }
 }
 
@@ -628,25 +629,40 @@ fn herb_models(assets: &VegetationAssets, gltfs: &Assets<Gltf>, gltf_meshes: &As
             pair
         })
         .collect();
-    let mat = foliage_material(
-        StandardMaterial {
-            // Цвет и затенение (тёмная серёдка куста, светлые кончики) уже в атласе и в цвете вершин.
-            // Чуть приглушено: травы стоят среди выгоревшей степной травы и не должны светиться.
-            base_color: Color::srgb(0.86, 0.86, 0.82),
-            base_color_texture: assets.atlases.get("herb").cloned(),
-            alpha_mode: AlphaMode::Mask(0.45),
-            double_sided: true,
-            cull_mode: None,
-            perceptual_roughness: 0.85,
-            reflectance: 0.15,
-            diffuse_transmission: 0.15,
-            ..default()
-        },
-        WindKind::Grass,
-    );
-    let mat = foliage.add(mat);
-    wind.0.push((mat.clone(), WindKind::Grass));
-    HerbModels { meshes, mat }
+    let mats = HERBS
+        .iter()
+        .map(|(name, h)| {
+            // Кусты (шалфей, полынь, чабрец, зверобой, мята, марена, шиповник) освещаются как
+            // один объём: нормали от середины куста, низ и сердцевина темнее макушки. С одними
+            // нормалями листьев куст сверху и издали лежал на земле плоской светлой «звездой».
+            let bush = matches!(*name, "salvia" | "artemisia" | "thymus" | "hypericum" | "mentha" | "rubia" | "rosa");
+            let mut mat = foliage_material(
+                StandardMaterial {
+                    // Цвет и затенение (тёмная серёдка куста, светлые кончики) уже в атласе и в цвете
+                    // вершин. Чуть приглушено: травы стоят среди выгоревшей степной травы.
+                    base_color: Color::srgb(0.86, 0.86, 0.82),
+                    base_color_texture: assets.atlases.get("herb").cloned(),
+                    alpha_mode: AlphaMode::Mask(0.45),
+                    double_sided: !bush,
+                    cull_mode: None,
+                    perceptual_roughness: 0.85,
+                    reflectance: 0.15,
+                    diffuse_transmission: 0.15,
+                    ..default()
+                },
+                WindKind::Grass,
+            );
+            if bush {
+                mat.extension.wind.x = 0.65;
+                mat.extension.wind.w = h * 0.45;
+                mat.extension.shade.x = 0.8;
+            }
+            let mat = foliage.add(mat);
+            wind.0.push((mat.clone(), WindKind::Grass));
+            mat
+        })
+        .collect();
+    HerbModels { meshes, mats }
 }
 
 /// Наряжает сущности с [`PlantSlot`] сетками растений.
@@ -655,8 +671,8 @@ fn dress_plant_slots(mut commands: Commands, plants: Option<Res<PlantMeshes>>, s
     for (e, slot) in &slots {
         commands.entity(e).insert(Dressed);
         if slot.kind == PlantKind::Herb {
-            let Some((mesh, s)) = plants.herbs.pick(slot.variant, slot.height) else { continue };
-            commands.entity(e).with_child((Mesh3d(mesh), MeshMaterial3d(plants.herbs.mat.clone()), Transform::from_scale(Vec3::splat(s)), herb_range(slot.height)));
+            let Some((mesh, mat, s)) = plants.herbs.pick(slot.variant, slot.height) else { continue };
+            commands.entity(e).with_child((Mesh3d(mesh), MeshMaterial3d(mat), Transform::from_scale(Vec3::splat(s)), herb_range(slot.height)));
             continue;
         }
         let Some(list) = plants.trees.get(&slot.kind).filter(|l| !l.is_empty()) else { continue };
@@ -860,7 +876,7 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
     // Третье число — рост дернины: в коврах чабреца и подорожника она ниже самих трав.
     let herbs: Vec<(Vec2, f32, f32)> = crate::level::herb_patches()
         .iter()
-        .map(|h| (Vec2::new(h.pos.x, h.pos.z), h.radius + 0.5, if matches!(h.herb, "thymus" | "plantago") { 0.55 } else { 1.0 }))
+        .map(|h| (Vec2::new(h.pos.x, h.pos.z), h.radius + 0.5, match h.herb { "plantago" => 0.4, "thymus" => 0.55, _ => 1.0 }))
         .filter(|(c, r, _)| c.distance(chunk_mid) < r + GRASS_CHUNK)
         .collect();
     for iz in 0..n {
@@ -1047,7 +1063,13 @@ mod tests {
                 d(a).total_cmp(&d(b))
             });
             if let Some(p) = best {
-                println!("{} {:.2},{:.2},{:.2} h={:.2} v={}", h.herb, p.pos.x, p.pos.y, p.pos.z, p.height, p.variant);
+                let n = layout.plants.iter().filter(|p| p.kind == PlantKind::Herb && Vec2::new(p.pos.x - h.pos.x, p.pos.z - h.pos.z).length() < h.radius + 0.5).count();
+                println!("{} {:.2},{:.2},{:.2} h={:.2} v={} n={n}", h.herb, p.pos.x, p.pos.y, p.pos.z, p.height, p.variant);
+                if std::env::var("MRPG_HERB_DUMP").ok().as_deref() == Some(h.herb) {
+                    for q in layout.plants.iter().filter(|p| p.kind == PlantKind::Herb && Vec2::new(p.pos.x - h.pos.x, p.pos.z - h.pos.z).length() < h.radius + 0.5) {
+                        println!("  at {:.2} {:.2} h={:.2}", q.pos.x - h.pos.x, q.pos.z - h.pos.z, q.height);
+                    }
+                }
             }
         }
     }
