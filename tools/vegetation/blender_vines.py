@@ -279,7 +279,10 @@ def fruit_mesh(name, rnd, spots, phase, lod, stalk=0.03):
     uv1 = bm.loops.layers.uv.new("Wind")
     col = bm.loops.layers.float_color.new("Color")
     normals = {}
-    for p, sway in spots:
+    for spot in spots:
+        # (точка подвеса, гибкость[, фаза]): у беседочной лозы фаза своя у каждого побега.
+        p, sway = spot[0], spot[1]
+        phase = spot[2] if len(spot) > 2 else phase
         length = rnd.uniform(0.13, 0.19)
         width = length * rnd.uniform(0.5, 0.62)
         # Плодоножка.

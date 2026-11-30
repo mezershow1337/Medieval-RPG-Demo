@@ -135,7 +135,7 @@ def make_arbor(tid, seed, side):
         along_x = abs(a.pts[-1].x - a.pts[0].x) > abs(a.pts[-1].y - a.pts[0].y)
         while t < 0.97:
             p0, d0 = bv.lerp_pts(a.pts, t)
-            for _ in range(rnd.choice([1, 2, 2, 3])):
+            for _ in range(rnd.choice([1, 1, 2, 2])):
                 if along_x:
                     # С рукава над краем — больше внутрь беседки, часть наружу (никнет за край).
                     base_az = math.pi / 2 if rnd.random() < 0.78 else -math.pi / 2
@@ -146,7 +146,7 @@ def make_arbor(tid, seed, side):
                 if sh:
                     shoots.append(sh)
                     branches.append(sh)
-            t += rnd.uniform(0.13, 0.2) / max(L, 0.3)
+            t += rnd.uniform(0.16, 0.24) / max(L, 0.3)
     return branches, shoots, xmin, xmax
 
 
@@ -160,6 +160,7 @@ def grow_shoot(rnd, start, az, length, supported, may_droop):
     sway = [0.03]
     pitch = 0.0
     drooping = False
+    arch = rnd.uniform(0.04, 0.2)
     # Не всякий побег за краем свисает: часть кончается у края (верхушка загнута вверх).
     drop = rnd.uniform(0.22, 0.8) if rnd.random() < 0.65 else 0.0
     for i in range(1, n + 1):
@@ -180,17 +181,20 @@ def grow_shoot(rnd, start, az, length, supported, may_droop):
             sway.append(min(0.65, sway[-1] + 0.08))
         else:
             # Над жердями: дугой чуть вверх, кончик поднят (растущая верхушка тянется к свету).
-            lift = 0.09 * math.sin(math.pi * min(t * 1.3, 1.0)) + (0.07 * (t - 0.8) / 0.2 if t > 0.8 else 0.0)
+            lift = arch * math.sin(math.pi * min(t * 1.3, 1.0)) + (0.07 * (t - 0.8) / 0.2 if t > 0.8 else 0.0)
             p = Vector((nxt.x, nxt.y, max(lying_z(0.008), start.z + lift)))
             sway.append(0.04 + 0.2 * t)
         pts.append(p.copy())
     if len(pts) < 5:
         return None
-    r = rnd.uniform(0.0072, 0.0095)
+    # Побег этого года тонкий (5–6 мм у основания): снизу, сквозь листья, видны лишь штрихи.
+    r = rnd.uniform(0.0046, 0.0062)
     m = len(pts) - 1
-    sh = bt.Branch(pts, [max(r * (1.0 - 0.6 * i / m), 0.0038) for i in range(m + 1)], 2)
+    sh = bt.Branch(pts, [max(r * (1.0 - 0.5 * i / m), 0.0028) for i in range(m + 1)], 2)
     sh.sway = sway
     sh.drooped = drooping
+    # Своя фаза у побега: качаются вразнобой, и тон листвы (шейдер берёт его из фазы) пёстрый.
+    sh.phase = rnd.random()
     return sh
 
 
@@ -201,13 +205,14 @@ def canopy_leaves(rnd, shoots, phase, lod, xmin, xmax):
     normals = {}
     for sh in shoots:
         L = sum((sh.pts[i + 1] - sh.pts[i]).length for i in range(len(sh.pts) - 1))
-        step = 0.06 if lod == 0 else 0.22
+        step = 0.05 if lod == 0 else 0.2
         t = 0.08 + rnd.uniform(0, 0.05)
         k = 0
         while t < 0.99:
             p, d = bv.lerp_pts(sh.pts, t)
             i = min(int(t * (len(sh.pts) - 1)), len(sh.sway) - 1)
             sway = sh.sway[i]
+            phase = sh.phase
             hanging = d.z < -0.4
             side_dir = d.cross(Z)
             side_dir = side_dir.normalized() if side_dir.length > 1e-3 else Vector((1, 0, 0))
@@ -237,7 +242,7 @@ def canopy_leaves(rnd, shoots, phase, lod, xmin, xmax):
                     side = Quaternion(up, rnd.uniform(-0.5, 0.5)) @ side
                     base = p + side_dir * sgn * 0.02 + Z * 0.014
                 bv.leaf_quad(bm, uv0, uv1, None, normals, base - up * s * 0.1, up, side, s, rnd.randrange(3), sway, phase, nrm)
-                if k % 2 == 1 and t > 0.2:
+                if (k % 2 == 1 or rnd.random() < 0.5) and t > 0.15:
                     # Пасынок: лист поменьше, вверх и в другую сторону.
                     up2 = (Quaternion(Z, rnd.uniform(1.4, 2.4) * sgn) @ up + Z * 0.5).normalized()
                     side2 = up2.cross(Z)
@@ -263,8 +268,8 @@ def bunches(rnd, shoots):
     order = [s for s in shoots if not getattr(s, "drooped", False)] + [s for s in shoots if getattr(s, "drooped", False)]
     rnd.shuffle(order)
     for sh in order:
-        for _ in range(rnd.choice([0, 1, 1, 2])):
-            t = rnd.uniform(0.12, 0.45)
+        for _ in range(rnd.choice([1, 2, 2, 3])):
+            t = rnd.uniform(0.08, 0.6)
             p, _ = bv.lerp_pts(sh.pts, t)
             if not (SAFE[0] <= abs(p.x) <= SAFE[1]) or not (0.12 <= p.y <= DEEP - 0.12):
                 continue
@@ -272,11 +277,11 @@ def bunches(rnd, shoots):
             if gap > 0.09 or p.z > 2.56:
                 continue
             i = int(t * (len(sh.pts) - 1))
-            spots.append((p.copy(), sh.sway[i]))
+            spots.append((p.copy(), sh.sway[i], sh.phase))
     out = []
-    for p, sw in spots:
-        if all((p - q).length > 0.2 for q, _ in out):
-            out.append((p, sw))
+    for s in spots:
+        if all((s[0] - q[0]).length > 0.2 for q in out):
+            out.append(s)
     return out[:9]
 
 
@@ -293,10 +298,13 @@ def make(tid, seed, side):
             s = sides if b.level < 2 else max(3, sides - 3)
             if lod == 1 and b.level >= 2:
                 s = 3
+            before = len(bm.faces)
             bt.tube(bm, uv0, uv1, b, s, 99)
-        for f in bm.faces:
-            for l in f.loops:
-                l[uv1].uv = (l[uv1].uv[0], phase)
+            bm.faces.ensure_lookup_table()
+            ph = getattr(b, "phase", phase)
+            for f in bm.faces[before:]:
+                for l in f.loops:
+                    l[uv1].uv = (l[uv1].uv[0], ph)
         meshes[f"{tid}_lod{lod}_bark"] = bt.build_mesh(f"{tid}_lod{lod}_bark", bm)
         bm, normals = canopy_leaves(random.Random(seed * 7 + lod), shoots, phase, lod, xmin, xmax)
         meshes[f"{tid}_lod{lod}_leaf"] = bv.finish(f"{tid}_lod{lod}_leaf", bm, normals)

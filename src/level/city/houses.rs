@@ -1773,7 +1773,6 @@ fn pergola(b: &mut Builder, f: &Frame, u0: f32, u1: f32, v: f32, rng: &mut Rng) 
     // Размеры беседки выше (столб 2,35, жерди через 0,45 на глубину 1,8) — те же, что в модели.
     let mut seed = Rng::new(((u0 * 53.0 + v * 29.0 + f.r.x0 * 7.0) as i32 as u32) ^ 0x71e5);
     let along = (f.p(u0 + 1.0, 0.0, v) - f.p(u0, 0.0, v)).normalize_or_zero();
-    let white = seed.chance(0.4);
     for k in 0..=n {
         let u = u0 + (u1 - u0) * k as f32 / n as f32;
         let far = seed.chance(0.5);
@@ -1791,7 +1790,8 @@ fn pergola(b: &mut Builder, f: &Frame, u0: f32, u1: f32, v: f32, rng: &mut Rng) 
         } else {
             seed.int(2) as u32
         };
-        let variant = model | if white { 4 } else { 0 } | crate::vegetation::VINE_ARBOR | (255 << 8) | (1 << 24);
+        // Во дворах — чёрный столовый виноград (белый снизу, против неба, выходил бледным пятном).
+        let variant = model | crate::vegetation::VINE_ARBOR | (255 << 8) | (1 << 24);
         b.plant(super::super::PlantKind::Vine, f.p(u, 0.0, v + dv), 1.0, yaw, variant);
     }
     let _ = rng;
