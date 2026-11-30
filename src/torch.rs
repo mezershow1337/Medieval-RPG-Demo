@@ -81,6 +81,7 @@ impl Plugin for TorchPlugin {
                     torch_sounds,
                     debug_view_torch.run_if(crate::settings::env_flag("MRPG_TORCH_DEBUG")),
                     torch_npc_shots.run_if(crate::settings::env_flag("MRPG_TORCH_NPC_SHOTS")),
+                    debug_rig_parts.run_if(crate::settings::env_flag("MRPG_RIG_DEBUG")),
                     torch_shots.run_if(crate::settings::env_flag("MRPG_TORCH_SHOTS")).before(animate_view_torch).after(crate::player::PlayerMoveSet),
                 ),
             )
@@ -277,13 +278,21 @@ pub struct TorchLight {
     phase: f32,
     rest: Vec3,
     own: bool,
+    /// Подсветка без тени рядом с главным светом: тени от факела тёплые и мягкие, а не
+    /// чёрно-синие провалы с ночным небом внутри.
+    fill: bool,
 }
 
 /// Сила света факела (люмены) и дальность, м.
-const HAND_LM: f32 = 42_000.0;
-const HAND_RANGE: f32 = 11.0;
-const WALL_LM: f32 = 48_000.0;
-const WALL_RANGE: f32 = 13.0;
+const HAND_LM: f32 = 60_000.0;
+const HAND_RANGE: f32 = 13.0;
+/// Свой факел ярче: тёплый круг на мостовой метров на 6–8 вокруг.
+const VIEW_LM: f32 = 110_000.0;
+const VIEW_RANGE: f32 = 17.0;
+const WALL_LM: f32 = 62_000.0;
+const WALL_RANGE: f32 = 14.0;
+/// Доля подсветки без тени, пока у главного света есть тень (без тени весь свет у главного).
+const FILL_SHARE: f32 = 0.3;
 
 fn attach_fire(mut commands: Commands, kit: Option<Res<FireKit>>, models: Option<Res<crate::icons::ItemModels>>, added: Query<(Entity, &TorchFire), Added<TorchFire>>) {
     let (Some(kit), Some(models)) = (kit, models) else { return };
@@ -327,12 +336,25 @@ fn attach_fire(mut commands: Commands, kit: Option<Res<FireKit>>, models: Option
                 ));
             }
             // Свет чуть выше пламени (у настенного — отодвинут от стены самим гнездом).
-            let (lm, range) = if wall { (WALL_LM, WALL_RANGE) } else { (HAND_LM, HAND_RANGE) };
+            let own = fire.kind == FireKind::View;
+            let (lm, range) = match fire.kind {
+                FireKind::Wall => (WALL_LM, WALL_RANGE),
+                FireKind::View => (VIEW_LM, VIEW_RANGE),
+                FireKind::Hand => (HAND_LM, HAND_RANGE),
+            };
             let rest = Vec3::Y * 0.14 + fire.light_off;
+            let phase = fire.seed as f32 * 0.013;
             c.spawn((
                 PointLight { color: Color::srgb(1.0, 0.56, 0.26), intensity: 0.0, range, radius: 0.08, shadow_maps_enabled: false, ..default() },
                 Transform::from_translation(rest),
-                TorchLight { base: lm, phase: fire.seed as f32 * 0.013, rest, own: fire.kind == FireKind::View },
+                TorchLight { base: lm, phase, rest, own, fill: false },
+            ));
+            // Подсветка — чуть выше и шире: заливает тень тёплым, свет вокруг ровнее.
+            let rest = rest + Vec3::Y * 0.1;
+            c.spawn((
+                PointLight { color: Color::srgb(1.0, 0.6, 0.3), intensity: 0.0, range, radius: 0.4, shadow_maps_enabled: false, ..default() },
+                Transform::from_translation(rest),
+                TorchLight { base: lm, phase, rest, own, fill: true },
             ));
         });
     }
@@ -453,10 +475,18 @@ fn flicker_torch_lights(
     let night = mood.as_ref().map_or(0.0, |m| m.0.night);
     let rain = mood.as_ref().map_or(0.0, |m| m.0.rain);
     let boost = 1.0 + 1.3 * night;
+    // У каких огней главный свет сейчас с тенью (тогда часть света — у подсветки).
+    let shadowed: Vec<Entity> = lights.iter().filter(|(p, _, l, _)| !l.fill && p.shadow_maps_enabled).map(|(_, _, _, c)| c.parent()).collect();
     for (mut light, mut tf, l, parent) in &mut lights {
         let power = fires.get(parent.parent()).map_or(1.0, |f| f.power());
         let f = flicker(t, l.phase);
-        light.intensity = l.base * boost * power * f * (1.0 - 0.25 * rain);
+        let share = match (l.fill, shadowed.contains(&parent.parent())) {
+            (false, false) => 1.0,
+            (false, true) => 1.0 - FILL_SHARE,
+            (true, false) => 0.0,
+            (true, true) => FILL_SHARE,
+        };
+        light.intensity = l.base * share * boost * power * f * (1.0 - 0.25 * rain);
         // Поднятый над головой факел светит дальше.
         if l.own {
             light.intensity *= 1.0 + 0.25 * view.high;
@@ -473,7 +503,7 @@ fn budget_torch_lights(
     settings: Res<crate::settings::Settings>,
     mut next: Local<f32>,
     cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
-    mut lights: Query<(&GlobalTransform, &mut PointLight, &mut Visibility, &TorchLight)>,
+    mut lights: Query<(&GlobalTransform, &mut PointLight, &mut Visibility, &TorchLight, &ChildOf)>,
 ) {
     let now = time.elapsed_secs();
     if now < *next {
@@ -489,7 +519,10 @@ fn budget_torch_lights(
         _ => 3,
     };
     let mut order: Vec<f32> = Vec::new();
-    for (t, light, mut vis, l) in &mut lights {
+    for (t, light, mut vis, l, _) in &mut lights {
+        if l.fill {
+            continue;
+        }
         let d = t.translation().distance(c);
         let far = settings.light_distance() + light.range * if settings.effects == 0 { 1.2 } else { 2.0 };
         let want = if d < far { Visibility::Inherited } else { Visibility::Hidden };
@@ -501,12 +534,25 @@ fn budget_torch_lights(
     }
     order.sort_by(f32::total_cmp);
     let limit = order.get(shadowed.min(order.len()).saturating_sub(1)).copied().filter(|_| shadowed > 0);
-    for (t, mut light, vis, l) in &mut lights {
+    let mut with_shadow: Vec<Entity> = Vec::new();
+    for (t, mut light, vis, l, parent) in &mut lights {
+        if l.fill {
+            continue;
+        }
         let d = if l.own { -1.0 } else { t.translation().distance(c) };
         // Тень есть, пока свет освещает что-то в кадре (до его радиуса).
         let on = *vis != Visibility::Hidden && limit.is_some_and(|lim| d <= lim) && d < light.range * 1.6;
         if light.shadow_maps_enabled != on {
             light.shadow_maps_enabled = on;
+        }
+        if on {
+            with_shadow.push(parent.parent());
+        }
+    }
+    // Подсветка горит только рядом с главным светом, у которого есть тень.
+    for (_, _, mut vis, l, parent) in &mut lights {
+        if l.fill {
+            vis.set_if_neq(if with_shadow.contains(&parent.parent()) { Visibility::Inherited } else { Visibility::Hidden });
         }
     }
 }
@@ -848,7 +894,7 @@ fn debug_view_torch(
         info!("факел-отладка: камера {e} at {} active {}", g.translation(), c.is_active);
     }
     for (l, v, iv, pl) in &lights {
-        if l.own {
+        if l.own && !l.fill {
             info!("факел-отладка: свой свет {v:?} {iv:?} {} лм", pl.intensity);
         }
     }
@@ -907,6 +953,32 @@ fn torch_shots(
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{}.png", shot[0])));
         *i += 1;
         *n = 0;
+    }
+}
+
+/// `MRPG_RIG_DEBUG=1`: раз в 2 с — детали ближайшего к камере человека (цвет, видимость).
+#[allow(clippy::type_complexity)]
+fn debug_rig_parts(
+    time: Res<Time>,
+    mut next: Local<f32>,
+    cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
+    roots: Query<(Entity, &GlobalTransform, &Children), With<crate::rig::Rig>>,
+    parts: Query<(&crate::crowd_lod::PartLod, &Visibility, &InheritedVisibility, &ViewVisibility, &MeshMaterial3d<StandardMaterial>, Has<bevy::mesh::morph::MeshMorphWeights>, &Mesh3d)>,
+    materials: Res<Assets<StandardMaterial>>,
+) {
+    if time.elapsed_secs() < *next {
+        return;
+    }
+    *next = time.elapsed_secs() + 2.0;
+    let Some(cam) = crate::graphics::active_camera(&cameras) else { return };
+    let c = cam.translation();
+    let Some((root, g, children)) = roots.iter().min_by(|a, b| a.1.translation().distance(c).total_cmp(&b.1.translation().distance(c))) else { return };
+    info!("риг-отладка: {root} в {:.1} м", g.translation().distance(c));
+    for ch in children.iter() {
+        if let Ok((lod, v, iv, vv, m, morph, mesh)) = parts.get(ch) {
+            let col = materials.get(&m.0).map(|m| m.base_color.to_srgba().to_u8_array());
+            info!("  деталь {ch} {lod:?} {v:?} inh={} view={} morph={morph} mesh={:?} цвет={col:?}", iv.get(), vv.get(), mesh.0.id());
+        }
     }
 }
 
@@ -970,12 +1042,13 @@ fn torch_npc_shots(
         }
         return;
     };
-    // Житель ушёл из вида или убрал факел — берём ближайший факел там же (часто тот же житель).
+    // Житель ушёл из вида или убрал факел — берём ближайший факел там же (часто тот же житель;
+    // в облаке кадр идёт секунды, и за перенос камеры житель успевает уйти на десятки метров).
     let (who, fire, g) = match fires.get(who) {
         Ok(x) => x,
         Err(_) => {
             let at = last[*k / views.len()];
-            let near = fires.iter().filter(|(_, f, g)| f.kind == FireKind::Hand && g.translation().distance(at) < 8.0).min_by(|a, b| a.2.translation().distance(at).total_cmp(&b.2.translation().distance(at)));
+            let near = fires.iter().filter(|(_, f, g)| f.kind == FireKind::Hand && g.translation().distance(at) < 30.0).min_by(|a, b| a.2.translation().distance(at).total_cmp(&b.2.translation().distance(at)));
             match near {
                 Some(x) => {
                     picks[*k / views.len()] = x.0;

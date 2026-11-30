@@ -125,8 +125,14 @@ pub fn outfit(role: Role, seed: u64) -> Outfit {
     };
     let look_seed = seed.wrapping_mul(2_654_435_761) ^ 0x51;
     let base = Outfit::for_actor(crate::protocol::ActorKind::Player, look_seed).with_look(Look::random(look_seed, folk));
-    // Некрашеная шерсть и лён, крашеное — у богатых и клира.
-    let wool = Color::srgb(0.55 + 0.2 * h(1), 0.48 + 0.17 * h(1), 0.38 + 0.12 * h(1));
+    // Некрашеная шерсть и лён (бурая, серая, почти чёрная, сурая) и дешёвая крашенина орехом
+    // или мареной; крашеное ярко — у богатых и клира. Светло-бежевой, как кожа, не берём: при
+    // свете факела такая туника сливалась с телом, и человек казался голым по пояс.
+    let wool = {
+        let [r, g, b] = [[0.40, 0.32, 0.24], [0.47, 0.46, 0.43], [0.26, 0.22, 0.19], [0.58, 0.56, 0.51], [0.40, 0.27, 0.19]][(h(1) * 5.0) as usize % 5];
+        let k = 0.9 + 0.2 * h(7);
+        Color::srgb(r * k, g * k, b * k)
+    };
     let dyed = [Color::srgb(0.45, 0.15, 0.12), Color::srgb(0.2, 0.28, 0.45), Color::srgb(0.32, 0.4, 0.22), Color::srgb(0.6, 0.48, 0.2)][(h(2) * 4.0) as usize % 4];
     let plain = Outfit { head: HeadGear::Bare, tunic: Tunic::Byzantine, legs: LegGear::Wrapped, feet: FootGear::Shoes, tunic_color: wool, ..base };
     match role {
@@ -150,7 +156,8 @@ pub fn outfit(role: Role, seed: u64) -> Outfit {
         Role::Physician | Role::Scholar => Outfit { beard: if h(6) < 0.7 { Beard::Full } else { Beard::Short }, tunic_color: Color::srgb(0.78, 0.74, 0.62), ..plain },
         // Знать бреется по столичной моде (как Анастасий на солидах) или носит холёную бородку.
         Role::Noble => Outfit { beard: if h(6) < 0.6 { Beard::None } else { Beard::Short }, tunic_color: dyed, feet: FootGear::Boots, legs: LegGear::Trousers, ..plain },
-        Role::Soldier => Outfit { head: HeadGear::Spangenhelm, legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.6, 0.55, 0.45), ..plain },
+        // Гарнизон в туниках, крашенных мареной: и днём, и при факеле видно, что одет.
+        Role::Soldier => Outfit { head: HeadGear::Spangenhelm, legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.46, 0.2, 0.14), ..plain },
         Role::Officer => Outfit { legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.55, 0.12, 0.1), ..plain },
         Role::Sailor => Outfit { head: HeadGear::FeltCap, legs: LegGear::Trousers, ..plain },
         Role::Farmer => Outfit { head: HeadGear::FeltCap, ..plain },

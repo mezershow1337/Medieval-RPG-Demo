@@ -878,7 +878,12 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
     let o = if v.len() == 3 { Vec3::new(v[0], v[1], v[2]) } else { crate::level::place_pos("agora").unwrap_or_default() + Vec3::new(4.0, 0.0, 4.0) };
     let seed: u64 = std::env::var("MRPG_PEOPLE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     use crate::level::Role;
-    let roles = [Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant];
+    // `MRPG_PEOPLE_SET=2` — второй ряд ролей (женщины, дети, клир, стража).
+    let roles = if std::env::var("MRPG_PEOPLE_SET").is_ok_and(|v| v == "2") {
+        [Role::Housewife, Role::Weaver, Role::Cook, Role::Child, Role::Student, Role::Monk, Role::Soldier, Role::Officer]
+    } else {
+        [Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant]
+    };
     const GAP: f32 = 0.85;
     if std::env::var("MRPG_CAM").is_err() {
         let mid = (roles.len() - 1) as f32 * 0.5;
