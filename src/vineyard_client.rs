@@ -306,16 +306,16 @@ pub const TOOLS_PATH: &str = "models/vineyard/vine_tools.glb";
 /// поверхностей (развёртка в Blender — в метрах её тайла), линейный множитель цвета (фото
 /// приводится к цвету вещи; цвет вершин модели — затенение и пятна), шероховатость, металл.
 const TOOL_MATS: &[(&str, Option<&str>, [f32; 3], f32, f32)] = &[
-    // Рукояти: светлое, залощенное руками дерево (фото — тёмный брус).
-    ("wood", Some("surface/beam"), [1.5, 1.38, 1.2], 0.72, 0.0),
+    // Рукояти: светлое, залощенное руками дерево (фото — тёмный красноватый брус).
+    ("wood", Some("surface/beam"), [1.9, 2.3, 2.2], 0.72, 0.0),
     ("iron", Some("surface/iron"), [0.42, 0.4, 0.38], 0.5, 0.85),
     ("wicker", Some("surface/wicker"), [1.2, 1.08, 0.86], 0.85, 0.0),
     ("bark", Some("vegetation/bark"), [0.82, 0.7, 0.6], 0.85, 0.0),
     // Глина с красным ангобом: фото керамики в полосах похоже на дерево — гладкий цвет, пятна — в цвете вершин.
     ("clay", None, [0.36, 0.12, 0.055], 0.62, 0.0),
     ("stone", Some("surface/rock"), [1.08, 1.02, 0.92], 0.9, 0.0),
-    // Лыко: волокнистое, соломенно-светлое (оттенок — в цвете вершин).
-    ("bast", Some("surface/beam"), [1.9, 1.75, 1.35], 0.8, 0.0),
+    // Лыко: волокнистое, соломенно-серое (фото бруса сильно высветлено; рыжину гасит оттенок).
+    ("bast", Some("surface/beam"), [2.6, 4.2, 3.6], 0.8, 0.0),
     ("wine", None, [0.06, 0.008, 0.016], 0.12, 0.0),
 ];
 
@@ -418,7 +418,19 @@ fn setup_vine_assets(
     // (материал, фото, оттенок, шероховатость, металл)
     for (key, photo, tint, rough, metal) in TOOL_MATS {
         let (albedo, normal) = match photo {
-            Some(ph) => (Some(tex(&mut images, &format!("{ph}_albedo.jpg"), true)), Some(tex(&mut images, &format!("{ph}_nrm.jpg"), false))),
+            Some(ph) => {
+                let albedo = tex(&mut images, &format!("{ph}_albedo.jpg"), true);
+                // Рукояти и лыко гладкие, залощенные: поры фото бруса вблизи выглядели губкой —
+                // контраст фото вдвое ниже, без рельефа.
+                if matches!(*key, "wood" | "bast") {
+                    if let Some(mut img) = images.get_mut(&albedo) {
+                        soften(&mut img, 0.5);
+                    }
+                    (Some(albedo), None)
+                } else {
+                    (Some(albedo), Some(tex(&mut images, &format!("{ph}_nrm.jpg"), false)))
+                }
+            }
             None => (None, None),
         };
         let mat = standard.add(StandardMaterial {
@@ -473,6 +485,25 @@ fn setup_vine_assets(
     }
     commands.insert_resource(assets);
     commands.insert_resource(VineRows(rows));
+}
+
+/// Тянет цвет каждого текселя (на всех мип-уровнях) к среднему картинки: `k` — доля контраста,
+/// что остаётся.
+fn soften(img: &mut Image, k: f32) {
+    let Some(data) = img.data.as_mut() else { return };
+    let n = (data.len() / 4).max(1) as f32;
+    let mut mean = [0.0f32; 3];
+    for p in data.chunks_exact(4) {
+        for c in 0..3 {
+            mean[c] += p[c] as f32;
+        }
+    }
+    let mean = mean.map(|m| m / n);
+    for p in data.chunks_exact_mut(4) {
+        for c in 0..3 {
+            p[c] = (mean[c] + (p[c] as f32 - mean[c]) * k).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 /// Когда `vine_tools.glb` загрузился: части инструмента по вещам и вещи на земле — корзины
@@ -540,7 +571,7 @@ fn resolve_vine_tools(
             let y = crate::level::mesh_y(x, z);
             // Ось вязанки (+Y модели) — вдоль X; середина модели — на z = −0,1.
             let rot = Quat::from_rotation_y((rng.f32() - 0.5) * 0.5) * Quat::from_rotation_z(-PI / 2.0) * Quat::from_rotation_y(rng.f32() * TAU);
-            let tf = Transform::from_translation(Vec3::new(x, y + 0.052, z) - rot * Vec3::new(0.0, 0.0, -0.1)).with_rotation(rot);
+            let tf = Transform::from_translation(Vec3::new(x, y + 0.07, z) - rot * Vec3::new(0.0, 0.0, -0.1)).with_rotation(rot);
             spawn(SeasonProp::Bundles, &bundle, tf);
         }
     }
@@ -1380,7 +1411,7 @@ fn worker_pose(s: &State, tt: f32) -> PoseInput {
         }
         Job::Load | Job::Set => {
             let k = (tt * 1.4).sin();
-            i.crouch = 0.8;
+            i.crouch = 0.65;
             i.lean = -0.32;
             i.pitch = -0.7;
             i.right_grip = Some(Vec3::new(0.14 + 0.06 * k, 0.42 + 0.06 * k.abs(), -0.5));
@@ -1388,8 +1419,9 @@ fn worker_pose(s: &State, tt: f32) -> PoseInput {
         }
         Job::Bind => {
             let k = (tt * 1.1).sin();
-            i.crouch = 0.85;
-            i.lean = -0.3;
+            // Не садим глубоко, а гнём спину: в глубоком приседе бедро прорывало рубаху.
+            i.crouch = 0.4;
+            i.lean = -0.55;
             i.pitch = -0.75;
             i.right_grip = Some(Vec3::new(0.12, 0.36 + 0.08 * k, -0.48));
             i.left_grip = Some(Vec3::new(-0.12, 0.36 - 0.08 * k, -0.48));
