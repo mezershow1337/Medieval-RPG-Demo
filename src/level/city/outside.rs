@@ -965,7 +965,12 @@ fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, k: f32, rng: &mut Rng) {
             let s = rng.range(0.8, 1.15) * k;
             let yaw = rng.range(0.0, TAU);
             let v = rng.int(2) as u32;
-            let h = crate::level::HERBS[i].1 * s * if herb == "rosa" { 0.9 } else { 1.0 };
+            // Подорожник большой у дорог и на выпасе раскидывает розетку до 40 см: мелкий в траве терялся.
+            let h = crate::level::HERBS[i].1 * s * match herb {
+                "rosa" => 0.9,
+                "plantago" => 1.3,
+                _ => 1.0,
+            };
             b.plant(PlantKind::Herb, p, h, yaw, i as u32 * 2 + v);
             if herb == "rosa" {
                 // Колючий шиповник не пройти насквозь.

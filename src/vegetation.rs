@@ -655,7 +655,11 @@ fn herb_models(assets: &VegetationAssets, gltfs: &Assets<Gltf>, gltf_meshes: &As
             if bush {
                 mat.extension.wind.x = 0.65;
                 mat.extension.wind.w = h * 0.45;
-                mat.extension.shade.x = 0.8;
+                // Объём мягкий: с полной силой основание куста уходило в почти чёрную тень и
+                // издали заросль полыни стояла тёмными пятнами. Рассеянного света внутри куста
+                // чуть больше — листья просвечивают.
+                mat.extension.shade.x = 0.45;
+                mat.extension.dir.w = 0.25;
             }
             let mat = foliage.add(mat);
             wind.0.push((mat.clone(), WindKind::Grass));
@@ -877,7 +881,7 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
     let herbs: Vec<(Vec2, f32, f32)> = crate::level::herb_patches()
         .iter()
         .map(|h| (Vec2::new(h.pos.x, h.pos.z), h.radius + 0.5, match h.herb { "plantago" => 0.4, "thymus" => 0.55, _ => 1.0 }))
-        .filter(|(c, r, _)| c.distance(chunk_mid) < r + GRASS_CHUNK)
+        .filter(|(c, r, _)| c.distance(chunk_mid) < r * 1.8 + GRASS_CHUNK)
         .collect();
     for iz in 0..n {
         for ix in 0..n {
@@ -936,6 +940,11 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
             } else {
                 (3, 0.7 + hash2(gx, gz, 6) * 0.45, (0.2 + hash2(gx, gz, 7) * 0.16) * (0.85 + 0.3 * keep), if dense { 3 } else { 2 })
             };
+            // В зарослях трав и вокруг них (до 1,8 радиуса, плавно) дернина — короткие стоячие
+            // пучки: лежачие ленты низкой дернины рядом с травами читались рассыпанными прямыми
+            // соломинками, особенно сверху.
+            let tuft = herb_d < 1.0 || hash2(gx, gz, 15) < ((1.8 - herb_d) / 0.8).clamp(0.0, 1.0);
+            let (cell, w, h, quads) = if tuft && cell == 3 { (0, 0.28 + hash2(gx, gz, 16) * 0.17, h.max(0.13) * 1.05, 3) } else { (cell, w, h, quads) };
             // Вдали пучков меньше — они крупнее, чтобы ковёр не редел.
             let (w, h) = if dense { (w, h) } else { (w * 1.7, h * 1.2) };
             let (cu, cv) = ((cell % 2) as f32 * 0.5, (cell / 2) as f32 * 0.5);
