@@ -16,7 +16,9 @@
 //! Руками: `MedievalRPG.exe --safe` (низкая графика), `--gpu=vulkan|dx12|gl|auto`,
 //! строка `gpu = gl` в settings.txt; переменная `WGPU_BACKEND` тоже работает.
 
+use bevy::camera::CameraOutputMode;
 use bevy::log::tracing_subscriber;
+use bevy::render::render_resource::BlendState;
 use bevy::prelude::*;
 use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
@@ -665,8 +667,13 @@ fn boot(
                     }
                 }
                 for (_, mut cam) in &mut boot_cam {
-                    // Дальше интерфейс ложится поверх 3D-сцены.
-                    cam.clear_color = ClearColorConfig::None;
+                    // Дальше интерфейс ложится поверх 3D-сцены. У этой камеры своя картинка (3D-камера
+                    // рисует в HDR, эта — нет), поэтому её надо каждый кадр очищать до прозрачной и
+                    // накладывать на окно с прозрачностью. Раньше здесь было `clear_color = None`:
+                    // картинка камеры не очищалась (в ней копились старые окна — настройки, «Отмена»),
+                    // и целиком, без прозрачности, закрывала 3D-сцену — чёрный экран со звуком.
+                    cam.clear_color = ClearColorConfig::Custom(Color::NONE);
+                    cam.output_mode = CameraOutputMode::Write { blend_state: Some(BlendState::ALPHA_BLENDING), clear_color: ClearColorConfig::None };
                 }
                 note(&format!("Запуск: включаем 3D-сцену ({:.0} с, {})", t - *since, pipes()));
                 *phase = BootPhase::Scene;
