@@ -48,7 +48,7 @@ pub fn status(act: Act) -> (&'static str, bool) {
     match act {
         Act::Rule => ("принимает просителей", true),
         Act::Review => ("проводит смотр гарнизона", false),
-        Act::Eat => ("за трапезой", false),
+        Act::Eat | Act::Dine => ("за трапезой", false),
         Act::Talk => ("беседует с горожанами", false),
         _ => ("вне часов приёма", false),
     }

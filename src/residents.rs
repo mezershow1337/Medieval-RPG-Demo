@@ -236,7 +236,10 @@ pub fn spawn_residents(commands: &mut Commands, residents: &[Resident]) {
                 Visibility::default(),
             ))
             .with_children(|p| {
-                p.spawn((NeedsRig(outfit(r.role, i as u64 + 17)), Transform::default(), Visibility::default()));
+                let look = outfit(r.role, i as u64 + 17);
+                // Двор комита одет по должности (court_look.rs).
+                let look = crate::court::of_home(r.pos).map_or(look, |c| crate::court_look::outfit(c, look));
+                p.spawn((NeedsRig(look), Transform::default(), Visibility::default()));
             });
     }
 }
@@ -282,8 +285,9 @@ fn talk(
     mut school: Option<ResMut<crate::school_client::SchoolUi>>,
     mut law: Option<ResMut<crate::civil_client::LawUi>>,
     mut library: Option<ResMut<crate::library_client::LibraryUi>>,
+    mut court: Option<ResMut<crate::court_ui::CourtUi>>,
 ) {
-    if loot.ui_open || !keys.just_pressed(KeyCode::KeyE) || school.as_ref().is_some_and(|s| s.open()) || law.as_ref().is_some_and(|l| l.open()) || library.as_ref().is_some_and(|l| l.open()) {
+    if loot.ui_open || !keys.just_pressed(KeyCode::KeyE) || school.as_ref().is_some_and(|s| s.open()) || law.as_ref().is_some_and(|l| l.open()) || library.as_ref().is_some_and(|l| l.open()) || court.as_ref().is_some_and(|c| c.open()) {
         return;
     }
     let Some((i, role)) = aim.0 else { return };
@@ -293,6 +297,17 @@ fn talk(
         && crate::komes::can_talk(acts.0.get(i).copied().unwrap_or(crate::daily_life::Act::Idle))
     {
         law.open_audience(i);
+        return;
+    }
+    // Двор комита (семья, хартуларий, сакелларий, трибун, препозит, стража, гости): окно
+    // разговора (court_ui.rs). Спящего и испуганного не расспросишь.
+    let act = acts.0.get(i).copied().unwrap_or(crate::daily_life::Act::Idle);
+    if let Some(court) = court.as_mut()
+        && let Some(c) = crate::court::of_resident(i)
+        && c != crate::court::Courtier::Comes
+        && !matches!(act, crate::daily_life::Act::Sleep | crate::daily_life::Act::Away | crate::daily_life::Act::Cower)
+    {
+        court.begin(c, i, crate::court::Ctx { hour: clock.hour(), day: clock.day(), met: 0, act, rain: clock.rain() > 0.2 });
         return;
     }
     // Служители городской библиотеки: окно разговора (library_client.rs).
@@ -309,16 +324,21 @@ fn talk(
         return;
     }
     *said += 1;
-    let act = acts.0.get(i).copied().unwrap_or(crate::daily_life::Act::Idle);
+    let who = name_of(i, role);
     speech.line = match busy_line(act, clock.night(), *said as usize + i) {
-        Some(l) if l.starts_with('(') => format!("{}: {l}", title(role)),
-        Some(l) => format!("{}: «{l}»", title(role)),
+        Some(l) if l.starts_with('(') => format!("{who}: {l}"),
+        Some(l) => format!("{who}: «{l}»"),
         None => {
             let l = lines(role);
-            format!("{}: «{}»", title(role), l[(i + *said as usize) % l.len()])
+            format!("{who}: «{}»", l[(i + *said as usize) % l.len()])
         }
     };
     speech.until = time.elapsed_secs() + 5.0;
+}
+
+/// Как назвать жителя: человека двора комита — по имени и должности, остальных — по роли.
+pub fn name_of(i: usize, role: Role) -> String {
+    crate::court::of_resident(i).map_or_else(|| title(role).to_string(), |c| c.label())
 }
 
 /// Что отвечает занятый человек (спящий, молящийся, испуганный…); `None` — обычная речь.
@@ -381,13 +401,14 @@ fn update_speech(
     lore: Option<Res<crate::lore_client::LoreView>>,
     school: Option<Res<crate::school_client::SchoolUi>>,
     mut library: Option<ResMut<crate::library_client::LibraryUi>>,
+    court: Option<Res<crate::court_ui::CourtUi>>,
     mut text: Single<&mut Text, With<SpeechText>>,
 ) {
     let library_line = aim.0.and_then(|(i, _)| library.as_mut().and_then(|l| l.prompt_for(i)));
     let teacher = aim.0.and_then(|(i, _)| lore.as_ref().and_then(|l| l.master_of_resident(i)).and_then(|id| l_master(lore.as_deref(), id)));
     let line = if time.elapsed_secs() < speech.until {
         speech.line.clone()
-    } else if school.is_some_and(|s| s.open()) || library.as_ref().is_some_and(|l| l.open()) {
+    } else if school.is_some_and(|s| s.open()) || library.as_ref().is_some_and(|l| l.open()) || court.is_some_and(|c| c.open()) {
         String::new()
     } else if let Some(l) = library_line {
         l
@@ -397,8 +418,8 @@ fn update_speech(
     } else if let Some((i, role)) = aim.0 {
         // Видно, чем человек занят: «Ремесленник (куёт)».
         match acts.0.get(i) {
-            Some(a) if *a != crate::daily_life::Act::Idle => format!("[E] Поговорить: {} ({})", title(role), a.name()),
-            _ => format!("[E] Поговорить: {}", title(role)),
+            Some(a) if *a != crate::daily_life::Act::Idle => format!("[E] Поговорить: {} ({})", name_of(i, role), a.name()),
+            _ => format!("[E] Поговорить: {}", name_of(i, role)),
         }
     } else {
         String::new()

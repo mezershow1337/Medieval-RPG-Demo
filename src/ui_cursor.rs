@@ -34,6 +34,7 @@ pub struct OpenWindows<'w> {
     towns: Option<Res<'w, crate::towns_client::TownUi>>,
     school: Option<Res<'w, crate::school_client::SchoolUi>>,
     library: Option<Res<'w, crate::library_client::LibraryUi>>,
+    court: Option<Res<'w, crate::court_ui::CourtUi>>,
     console: Option<Res<'w, crate::console::Console>>,
 }
 
@@ -48,6 +49,7 @@ impl OpenWindows<'_> {
             || self.towns.as_ref().is_some_and(|t| t.open())
             || self.school.as_ref().is_some_and(|s| s.open())
             || self.library.as_ref().is_some_and(|l| l.open())
+            || self.court.as_ref().is_some_and(|c| c.open())
     }
 
     pub fn menu_open(&self) -> bool {

@@ -15,6 +15,8 @@ mod castle;
 mod city;
 /// Городская библиотека: план, пюпитры с книгами, служащие (для клиента и распорядка).
 pub(crate) use city::library;
+/// Претория комита: комнаты и места двора (для распорядка и разговоров).
+pub(crate) use city::palace;
 mod geom;
 pub mod places;
 mod spawns;

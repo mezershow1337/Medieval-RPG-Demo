@@ -536,6 +536,8 @@ pub enum Act {
     Rule,
     /// Проводит смотр гарнизона на плацу.
     Review,
+    /// Сидит за трапезой: тянется к блюду, подносит чашу (стол двора комита).
+    Dine,
 }
 
 impl Act {
@@ -573,6 +575,7 @@ impl Act {
             Act::Cower => "прячется",
             Act::Rule => "принимает просителей",
             Act::Review => "проводит смотр",
+            Act::Dine => "трапезничает",
         }
     }
 }
@@ -1044,6 +1047,10 @@ impl Town {
         order.sort_by_key(|&i| hash(i as u64, 0xBED));
         for i in order {
             let r = &residents[i];
+            // Гости претории (пресвитер, протевон, просители) ночуют у себя в городе.
+            if crate::court::of_home(r.pos).is_some_and(|c| !crate::court::sleeps_here(c)) {
+                continue;
+            }
             let best = beds
                 .iter()
                 .enumerate()
@@ -1430,6 +1437,7 @@ impl Town {
                     None => (home, r.yaw, None, None, Act::Idle),
                 },
                 Target::At(p, yaw) => (p, yaw, None, None, w.act),
+                Target::Spot(p, yaw, partner) => (p, yaw, None, partner, w.act),
             };
             let start = want_t.max(t);
             if start >= DAY - 60.0 && k + 1 < wishes.len() {
@@ -1461,7 +1469,9 @@ impl Town {
             }
             let t1 = next_t.max(t + 1.0).min(DAY);
             if t1 > t {
-                let rounds = if lie.is_some() || partner.is_some() { None } else { self.rounds_for(i, act, pos, dest, day, k) };
+                // На своём месте в претории (стол, конторка, стан) — без отлучек по сторонам.
+                let fixed = matches!(w.target, Target::Spot(..));
+                let rounds = if lie.is_some() || partner.is_some() || fixed { None } else { self.rounds_for(i, act, pos, dest, day, k) };
                 // Котёл — на очаге: мешать ходят туда, а на своём месте режут и месят.
                 let act = if act == Act::Stir && rounds.as_ref().is_some_and(|r| r.errands.iter().any(|e| e.act == Act::Stir)) { Act::Work } else { act };
                 segs.push(Seg::Stay(Stay { t0: t, t1, pos, yaw, act, partner, lie, rounds }));
@@ -1667,6 +1677,8 @@ enum Target {
     Dest(Dest),
     /// Своё место (кресло в зале приёмов, конторка): точка и куда смотреть.
     At(Vec3, f32),
+    /// Место в претории: точка, взгляд и собеседник из двора (номер жителя).
+    Spot(Vec3, f32, Option<u16>),
 }
 
 /// Желание: с часа `at` быть там-то и делать то-то.
@@ -1710,7 +1722,34 @@ fn work_act(role: Role) -> Act {
 }
 
 impl Town {
+    /// Распорядок человека двора комита (`court.rs`): места в претории и зале — свои.
+    fn court_wishes(&self, c: crate::court::Courtier, day: u32) -> Vec<Wish> {
+        use crate::court::Where;
+        crate::court::day_plan(c, day, |a, b| rains_during(day, a, b))
+            .into_iter()
+            .map(|st| {
+                let target = match st.place {
+                    Where::Home => Target::Home,
+                    Where::Bed => Target::Bed,
+                    Where::Dest(d) => Target::Dest(d),
+                    Where::Seat(_) | Where::Talk(..) => {
+                        let (p, yaw) = crate::court::seat_of(st.place).expect("место в претории");
+                        let partner = match st.place {
+                            Where::Talk(_, with) => self.residents.iter().position(|r| crate::court::of_home(r.pos) == Some(with)).map(|j| j as u16),
+                            _ => None,
+                        };
+                        Target::Spot(p, yaw, partner)
+                    }
+                };
+                w(st.at, target, st.act)
+            })
+            .collect()
+    }
+
     fn wishes(&self, i: usize, day: u32) -> Vec<Wish> {
+        if let Some(c) = crate::court::of_home(self.residents[i].pos) {
+            return self.court_wishes(c, day);
+        }
         use Act::*;
         use Target::{Bed, Dest as D, Home};
         let r = &self.residents[i];
@@ -1999,7 +2038,10 @@ impl Town {
             }
             _ => v.push(w(8.0, throne, Rule)),
         }
-        v.push(w(12.0, Home, Eat));
+        // Обед и ужин — с семьёй за столом под портиком претории (palace.rs).
+        let table = crate::level::palace::seat(crate::level::palace::Seat::Table(0));
+        let table = Target::At(table.0, table.1);
+        v.push(w(12.0, table, Dine));
         // Послеобеденный отдых в покоях.
         v.push(w(13.0, Home, Away));
         if !rain(14.4, 15.4) {
@@ -2013,7 +2055,7 @@ impl Town {
             }
             _ => v.push(w(15.6, throne, Rule)),
         }
-        v.push(w(18.6, Home, Eat));
+        v.push(w(18.6, table, Dine));
         v.push(w(19.8, Home, Idle));
         v.push(w(21.6, Bed, Sleep));
         v.sort_by(|a, b| a.at.total_cmp(&b.at));
@@ -2430,8 +2472,8 @@ mod tests {
             for (i, p) in plans.people.iter().enumerate() {
                 for s in &p.segs {
                     let Seg::Stay(st) = s else { continue };
-                    // Комит на приёме сидит на троне (тело в сиденье — так и задумано).
-                    if !matches!(st.act, Act::Sleep | Act::Away | Act::Lie | Act::Rule) && !(seated(i) && st.act == Act::Write) {
+                    // Комит на приёме сидит на троне, за трапезой двор сидит на скамеечках у стола (тело в сиденье — так и задумано).
+                    if !matches!(st.act, Act::Sleep | Act::Away | Act::Lie | Act::Rule | Act::Dine) && !(seated(i) && st.act == Act::Write) {
                         add(st.pos, format!("{i} {:?} {:?}", town.residents[i].role, st.act));
                     }
                     for e in st.rounds.iter().flat_map(|r| &r.errands) {

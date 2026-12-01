@@ -25,6 +25,7 @@ pub(crate) mod cozy;
 pub(crate) mod interior;
 pub(crate) mod kit;
 pub(crate) mod library;
+pub(crate) mod palace;
 pub(crate) mod outside;
 pub(crate) mod plan;
 pub(crate) mod presets;
