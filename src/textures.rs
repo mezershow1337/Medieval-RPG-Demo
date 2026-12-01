@@ -22,6 +22,13 @@ impl Plugin for TexturesPlugin {
     }
 }
 
+/// Сколько картинок моделей ещё ждут мип-уровней (пока их нет, видеокарта рисует заглушку).
+static MIPS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn mips_pending() -> usize {
+    MIPS_PENDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Сэмплер с трилинейной и анизотропной фильтрацией.
 pub fn quality_sampler(repeat: bool) -> ImageSampler {
     let address = if repeat { ImageAddressMode::Repeat } else { ImageAddressMode::ClampToEdge };
@@ -86,6 +93,7 @@ fn mip_model_images(mut events: MessageReader<AssetEvent<Image>>, server: Res<As
         img.asset_usage = RenderAssetUsages::RENDER_WORLD;
         false
     });
+    MIPS_PENDING.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Отбрасывает верхние мип-уровни, пока большая сторона не станет не больше `cap`

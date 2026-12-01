@@ -552,7 +552,9 @@ impl CharacterModels {
 }
 
 fn load_models(mut commands: Commands, server: Res<AssetServer>) {
-    commands.insert_resource(ModelsHandle(vec![server.load(MODEL_PATH), server.load(ARMOR_PATH), server.load(SHIELDS_PATH)]));
+    let models: Vec<Handle<Gltf>> = vec![server.load(MODEL_PATH), server.load(ARMOR_PATH), server.load(SHIELDS_PATH)];
+    models.iter().for_each(crate::loading::track);
+    commands.insert_resource(ModelsHandle(models));
 }
 
 #[allow(clippy::too_many_arguments)]

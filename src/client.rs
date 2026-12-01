@@ -220,7 +220,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(RenetClient::new(connection_config()))
         .insert_resource(NetState::default())
         .insert_resource(start)
-        .add_plugins((crate::settings::SettingsPlugin, crate::menu::MenuPlugin))
+        .add_plugins((crate::settings::SettingsPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
         .add_plugins(level::LevelCollidersPlugin)
         .insert_resource(RemoteIndex::default())
         .insert_resource(PlayerNames::default())

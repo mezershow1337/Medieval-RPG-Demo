@@ -140,7 +140,10 @@ fn load_fish(mut commands: Commands, server: Res<AssetServer>) {
     if std::env::var("MRPG_FISH").is_ok_and(|v| v == "0") {
         return;
     }
-    commands.insert_resource(FishModels(server.load(FISH_MODEL_PATH), server.load("textures/fish_atlas.png")));
+    let (model, atlas) = (server.load(FISH_MODEL_PATH), server.load("textures/fish_atlas.png"));
+    crate::loading::track(&model);
+    crate::loading::track(&atlas);
+    commands.insert_resource(FishModels(model, atlas));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -113,6 +113,23 @@ static SOFTWARE: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
 /// Шейдеры (конвейеры видеокарты): готовы / ещё собираются / с ошибкой.
 static PIPES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Считать шейдеры каждый кадр и после запуска (пока идёт экран загрузки, см. `loading.rs`).
+static WATCH: AtomicBool = AtomicBool::new(false);
+
+/// Запуск окончен: 3D-сцена включена, интерфейс рисует обычная камера.
+pub fn booted() -> bool {
+    BOOTED.load(Ordering::Relaxed)
+}
+
+/// Шейдеры: готово, собирается, с ошибкой (свежие, пока включён [`watch_pipelines`] или идёт запуск).
+pub fn pipeline_counts() -> [u64; 3] {
+    PIPES.each_ref().map(|a| a.load(Ordering::Relaxed))
+}
+
+/// Экран загрузки ждёт очередь шейдеров — считать её каждый кадр.
+pub fn watch_pipelines(on: bool) {
+    WATCH.store(on, Ordering::Relaxed);
+}
 
 /// Что выбрали при запуске.
 #[derive(Clone, Debug)]
@@ -450,7 +467,7 @@ impl Plugin for GpuWatchPlugin {
 fn count_pipelines(cache: Res<bevy::render::render_resource::PipelineCache>, mut frame: Local<u32>) {
     use bevy::render::render_resource::CachedPipelineState as S;
     *frame += 1;
-    if BOOTED.load(Ordering::Relaxed) && *frame % 600 != 0 {
+    if BOOTED.load(Ordering::Relaxed) && !WATCH.load(Ordering::Relaxed) && *frame % 600 != 0 {
         return;
     }
     use bevy::render::render_resource::PipelineDescriptor as D;

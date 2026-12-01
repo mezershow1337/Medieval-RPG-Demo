@@ -23,6 +23,7 @@ mod civilians;
 mod komes;
 mod cloud_map;
 mod gpu;
+mod loading;
 mod far_terrain;
 mod highland_flora;
 mod mountain_map;
