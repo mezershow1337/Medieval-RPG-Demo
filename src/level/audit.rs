@@ -123,6 +123,9 @@ struct Ground {
 
 const GCELL: f32 = 4.0;
 
+/// Выше рельефа на столько треугольник материала Earth — уже не земля (обмазка, конопатка).
+const EARTH_LIFT: f32 = 1.5;
+
 impl Ground {
     fn new(tris: impl Iterator<Item = [Vec3; 3]>) -> Ground {
         let mut cells: HashMap<(i32, i32), Vec<[Vec3; 3]>> = HashMap::new();
@@ -373,12 +376,23 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
     let started = std::time::Instant::now();
     let mut parts: Vec<Part> = Vec::new();
     let mut ground_tris: Vec<[Vec3; 3]> = Vec::new();
+    // Земля для «земли сквозь настил» — без высоко поднятой обмазки (опорой она остаётся).
+    let mut soil_tris: Vec<[Vec3; 3]> = Vec::new();
     let mut keys: Vec<_> = layout.decor.keys().copied().collect();
     keys.sort();
     for k in keys {
         let mb = &layout.decor[&k];
         if is_ground(k.0) {
-            ground_tris.extend(mb.triangles());
+            // Землёй (Earth) мажут и не землю: обмазка под кровлей избушки, конопатка в пазах
+            // сруба. Высоко над рельефом это не земля — иначе верхние венцы под такой
+            // кровлей считались «настилом, сквозь который проступает земля».
+            for t in mb.triangles() {
+                let c = (t[0] + t[1] + t[2]) / 3.0;
+                if k.0 != Mat::Earth || c.y < super::ground_y(c.x, c.z) + EARTH_LIFT {
+                    soil_tris.push(t);
+                }
+                ground_tris.push(t);
+            }
         } else if !skip(k.0) {
             split(k.0, mb, &mut parts);
         }
@@ -393,14 +407,17 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
         if size.x > 300.0 || size.z > 300.0 {
             let (lo, hi) = (b.aabb.min, b.aabb.max);
             let y = hi.y;
-            ground_tris.push([Vec3::new(lo.x, y, lo.z), Vec3::new(hi.x, y, lo.z), Vec3::new(hi.x, y, hi.z)]);
-            ground_tris.push([Vec3::new(lo.x, y, lo.z), Vec3::new(hi.x, y, hi.z), Vec3::new(lo.x, y, hi.z)]);
+            for t in [[Vec3::new(lo.x, y, lo.z), Vec3::new(hi.x, y, lo.z), Vec3::new(hi.x, y, hi.z)], [Vec3::new(lo.x, y, lo.z), Vec3::new(hi.x, y, hi.z), Vec3::new(lo.x, y, hi.z)]] {
+                ground_tris.push(t);
+                soil_tris.push(t);
+            }
             continue;
         }
         parts.push(Part { mat: b.mat, variant: b.variant, tris: cuboid_tris(b.aabb.min, b.aabb.max), min: b.aabb.min, max: b.aabb.max });
     }
     eprintln!("аудит: {} деталей декора, {} коробок, {} треугольников земли, {} растений", decor_parts, parts.len() - decor_parts, ground_tris.len(), layout.plants.len());
     let ground = Ground::new(ground_tris.iter().copied());
+    let soil = Ground::new(soil_tris.into_iter());
     // Отладка: `MRPG_AUDIT_AT="x,y,z"` — что лежит рядом с точкой.
     if let Ok(v) = std::env::var("MRPG_AUDIT_AT") {
         for one in v.split(';') {
@@ -615,7 +632,7 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
             }
             // Только настил «на земле»: не выше полуметра над ней.
             let c = (t[0] + t[1] + t[2]) / 3.0;
-            let Some(gc) = ground.y(c.x, c.z) else { continue };
+            let Some(gc) = soil.y(c.x, c.z) else { continue };
             if c.y - gc > 0.5 || c.y - gc < -0.5 {
                 continue;
             }
@@ -625,7 +642,7 @@ pub fn audit(layout: &Layout) -> Vec<Issue> {
                 for j in 0..=(steps - i) {
                     let (u, v) = (i as f32 / steps as f32, j as f32 / steps as f32);
                     let q = t[0] + (t[1] - t[0]) * u + (t[2] - t[0]) * v;
-                    if let Some(g) = ground.y(q.x, q.z) {
+                    if let Some(g) = soil.y(q.x, q.z) {
                         let d = g - q.y;
                         if d > 0.004 {
                             hits += 1;
@@ -1209,11 +1226,9 @@ mod tests {
     /// Пороги аудита для всей карты: число мест (скоплений в 4 м) по видам. Новые висящие
     /// вещи, мерцание или проступающая земля в чужом PR валят этот тест — отчёт с координатами:
     /// `medieval_rpg audit <папка>`. Пороги — чуть выше нынешних; исправили — опустите.
-    /// «Земля сквозь» 18: после слияния виноградника и пресетов — два конца валов в Клере (4 см)
-    /// и срубы у рудника; починят — вернуть 16.
     #[test]
     fn whole_map_passes_audit() {
-        const LIMITS: [(&str, usize); 5] = [("висит", 42), ("почти касается", 36), ("щель", 12), ("земля сквозь", 18), ("мерцание", 2)];
+        const LIMITS: [(&str, usize); 5] = [("висит", 42), ("почти касается", 36), ("щель", 12), ("земля сквозь", 11), ("мерцание", 2)];
         let issues = std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
@@ -1260,3 +1275,4 @@ mod tests {
         assert!(touch(&a, &d));
     }
 }
+

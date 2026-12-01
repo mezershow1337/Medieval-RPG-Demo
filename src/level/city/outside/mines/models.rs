@@ -72,6 +72,13 @@ pub(super) fn chunk(b: &mut Builder, mat: Mat, c: Vec3, size: f32, rng: &mut Rng
 
 /// Насыпь кусков: невысокий конус-ложе и куски по нему (крупные — у подножия, мелочь — сверху).
 pub(super) fn heap(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat, rng: &mut Rng) {
+    heap_on(b, p, r, h, mat, rng, |_, _| 0.0);
+}
+
+/// Куча, лежащая по склону: `lift(x, z)` — на сколько земля в точке выше середины кучи
+/// (у кучи на ровном полу — ноль). Каждая точка ложа и каждый камень сдвинуты на столько же:
+/// выше по склону куча не уходит в землю, ниже — не висит.
+pub(super) fn heap_on(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat, rng: &mut Rng, lift: impl Fn(f32, f32) -> f32) {
     // Ложе: тот же материал, неровный конус с плавными нормалями.
     let segs = 14;
     let rings = 4;
@@ -85,7 +92,8 @@ pub(super) fn heap(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat, rng: &mut
                 let a = TAU * k as f32 / segs as f32;
                 let rr = r * f * (0.85 + 0.3 * noise3(p + Vec3::new(a.cos(), 0.0, a.sin()) * 2.0, 131));
                 let yy = h * (1.0 - f * f) * 0.9 * (0.85 + 0.3 * noise3(p * 1.7 + Vec3::new(a.cos(), f, a.sin()), 137));
-                p + Vec3::new(a.cos() * rr, yy - 0.04, a.sin() * rr)
+                let (x, z) = (p.x + a.cos() * rr, p.z + a.sin() * rr);
+                Vec3::new(x, p.y + yy - 0.04 + lift(x, z), z)
             })
             .collect::<Vec<_>>();
         grid.push(row);
@@ -105,6 +113,7 @@ pub(super) fn heap(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat, rng: &mut
         let top = h * (1.0 - f * f) * 0.9;
         let s = rng.range(0.05, 0.13) * (r / 0.7).clamp(0.8, 1.8) * if k % 6 == 0 { 1.7 } else { 1.0 } * (1.15 - f * 0.4);
         let cc = p + Vec3::new(a.cos() * f * r, top - s * 0.25, a.sin() * f * r);
+        let cc = cc + Vec3::Y * lift(cc.x, cc.z);
         chunk(b, mat, cc, s, rng);
     }
 }
@@ -739,16 +748,47 @@ pub(super) fn yard(b: &mut Builder) {
     b.invisible.push(Aabb::new(Vec3::new(r.x0, y - 1.0, hole.z0 + YARD_FADE + 0.1), Vec3::new(r.x1, y, fz)));
 }
 
+/// Полуширина устья шурфа и полуширина его клетки своей земли.
+const SHAFT_W: f32 = 0.75;
+const SHAFT_CELL: f32 = 3.0;
+const SHAFT_CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+
+/// Самый низкий угол устья по рельефу — на нём лежит нижний венец оклада.
+fn shaft_rim_low(p: Vec3) -> f32 {
+    SHAFT_CORNERS.iter().map(|&(sx, sz)| ground_y(p.x + sx * SHAFT_W, p.z + sz * SHAFT_W)).fold(f32::MAX, f32::min)
+}
+
+/// Земля у шурфа `p`. Оклад кладут на ровную площадку: на склоне горки земля выше по склону
+/// срезана до низа нижнего венца (иначе верхнее бревно по пояс в земле), дальше — откосом,
+/// к краю клетки — ровно в рельеф.
+pub(super) fn shaft_ground(p: Vec3, x: f32, z: f32) -> f32 {
+    let pad = SHAFT_W + 0.1 + 0.45;
+    let area = Rect::new(p.x - SHAFT_CELL, p.z - SHAFT_CELL, p.x + SHAFT_CELL, p.z + SHAFT_CELL);
+    let nat = ground_y(x, z);
+    let edge = (x - area.x0).min(area.x1 - x).min(z - area.z0).min(area.z1 - z);
+    if edge <= 0.0 {
+        return nat;
+    }
+    let d = (x - p.x).abs().max((z - p.z).abs());
+    let cut = shaft_rim_low(p) - 0.06 + (d - pad).max(0.0) * 0.8 + (noise3(Vec3::new(x, 0.0, z) * 0.9, 157) - 0.47) * 0.08 * smoothstep(0.0, 0.8, d - pad);
+    nat + (nat.min(cut) - nat) * smoothstep(0.0, 0.9, edge)
+}
+
 /// `p` — середина устья на земле (середина клетки рельефа).
 pub(super) fn shaft(b: &mut Builder, p: Vec3, rng: &mut Rng) {
-    let cell = 3.0;
-    let w = 0.75;
+    let cell = SHAFT_CELL;
+    let w = SHAFT_W;
     let open = move |c: Vec3| (c.x - p.x).abs() < w && (c.z - p.z).abs() < w;
-    ground_patch(b, Rect::new(p.x - cell, p.z - cell, p.x + cell, p.z + cell), 0.75, 0.75, ground_y, |_| Mat::Terrain, open, |_| false);
+    let corners = SHAFT_CORNERS;
+    let ground0 = shaft_rim_low(p);
+    let area = Rect::new(p.x - cell, p.z - cell, p.x + cell, p.z + cell);
+    let height = move |x: f32, z: f32| shaft_ground(p, x, z);
+    // Срезанное — голая земля, нетронутое — дёрн.
+    let mat = move |q: Vec3| if ground_y(q.x, q.z) - height(q.x, q.z) > 0.07 { Mat::Earth } else { Mat::Terrain };
+    ground_patch(b, area, 0.375, 0.75, height, mat, open, |_| false);
     // Колодец: стены в скале до глубины ~5 м, сверху — венцы крепи, на дне — вода.
-    let rim = |sx: f32, sz: f32| ground_y(p.x + sx * w, p.z + sz * w);
+    let rim = |sx: f32, sz: f32| height(p.x + sx * w, p.z + sz * w);
     let deep = p.y - 5.0;
-    let corners = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
     for k in 0..4 {
         let (a, c) = (corners[k], corners[(k + 1) % 4]);
         let (pa, pc) = (Vec3::new(p.x + a.0 * w, 0.0, p.z + a.1 * w), Vec3::new(p.x + c.0 * w, 0.0, p.z + c.1 * w));
@@ -768,7 +808,7 @@ pub(super) fn shaft(b: &mut Builder, p: Vec3, rng: &mut Rng) {
     }
     b.mesh(Mat::Water).quad([Vec3::new(p.x - w, deep + 0.3, p.z - w), Vec3::new(p.x + w, deep + 0.3, p.z - w), Vec3::new(p.x + w, deep + 0.3, p.z + w), Vec3::new(p.x - w, deep + 0.3, p.z + w)], Vec3::Y);
     // Венцы крепи внутри колодца (до полутора метров) — бревно к бревну.
-    let ground = (0..4).map(|k| rim(corners[k].0, corners[k].1)).fold(f32::MAX, f32::min);
+    let ground = ground0;
     let mut yy = ground - 0.12;
     let mut k = 0;
     while yy > ground - 1.6 {
@@ -808,14 +848,14 @@ pub(super) fn shaft(b: &mut Builder, p: Vec3, rng: &mut Rng) {
     let top = collar + 0.55;
     for sx in [-1.0f32, 1.0] {
         let x = p.x + sx * 1.3;
-        let foot = Vec3::new(x, ground_y(x, p.z) - 0.2, p.z);
+        let foot = Vec3::new(x, height(x, p.z) - 0.2, p.z);
         log(b, foot, Vec3::new(x, top - 0.02, p.z), 0.09, 0.08, 5600 + (sx > 0.0) as u32);
         // Развилка: два сука вверх-в стороны, вал ложится между ними.
         for sz in [-1.0f32, 1.0] {
             log(b, Vec3::new(x, top - 0.12, p.z + sz * 0.02), Vec3::new(x + sx * 0.02, top + 0.2, p.z + sz * 0.17), 0.045, 0.035, 5610 + (sz > 0.0) as u32 + (sx > 0.0) as u32 * 2);
         }
         // Подпорки-укосины.
-        log(b, Vec3::new(x + sx * 0.55, ground_y(x + sx * 0.55, p.z) - 0.05, p.z), Vec3::new(x + sx * 0.05, top - 0.45, p.z), 0.05, 0.045, 5620 + (sx > 0.0) as u32);
+        log(b, Vec3::new(x + sx * 0.55, height(x + sx * 0.55, p.z) - 0.05, p.z), Vec3::new(x + sx * 0.05, top - 0.45, p.z), 0.05, 0.045, 5620 + (sx > 0.0) as u32);
         kit::hidden(b, Vec3::new(x - 0.12, foot.y, p.z - 0.12), Vec3::new(x + 0.12, top + 0.2, p.z + 0.12));
     }
     let axle = top + 0.04;
@@ -834,7 +874,7 @@ pub(super) fn shaft(b: &mut Builder, p: Vec3, rng: &mut Rng) {
     rod(b, Mat::Felt, Vec3::new(p.x, axle - 0.13, p.z + 0.02), Vec3::new(p.x, collar - 0.1, p.z + 0.02), 0.013, 6);
     bucket(b, Vec3::new(p.x - 0.16, collar - 0.55, p.z + 0.02), 0.22, 0.38, Some(Mat::Limonite));
     // Вторая бадья и куча вынутой руды у сруба.
-    bucket(b, Vec3::new(p.x - 1.75, ground_y(p.x - 1.75, p.z + 0.9), p.z + 0.9), 0.23, 0.4, None);
+    bucket(b, Vec3::new(p.x - 1.75, height(p.x - 1.75, p.z + 0.9), p.z + 0.9), 0.23, 0.4, None);
 }
 
 /// Кольцо верёвки (виток) вокруг оси X.

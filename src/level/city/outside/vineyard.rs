@@ -309,7 +309,7 @@ fn stone_bank(b: &mut Builder, a: Vec2, c: Vec2, base_half: f32, top_half: f32, 
         let p = a + dir * s;
         let ground = terrain::mesh_y(p.x, p.y);
         // Концы вала — ниже и уже (камень осыпается).
-        let end = ((s.min(len - s)) / 0.6).clamp(0.35, 1.0);
+        let end = ((s.min(len - s)) / 0.6).clamp(0.55, 1.0);
         for (j, &(u, v)) in prof.iter().enumerate() {
             let k = bump(s, j, seed_f);
             let out = if j == 0 || j == prof.len() - 1 { 0.0 } else { 0.07 * k };
