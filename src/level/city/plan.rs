@@ -102,7 +102,9 @@ const NORTH: f32 = -154.0;
 const SOUTH: f32 = 156.0;
 
 fn zone_rects() -> Vec<Rect> {
-    let free = |i: i32, j: i32| (0..NCOL).contains(&i) && matches!(block_use(i, j), Use::Houses | Use::Garden) && !classic(i, j);
+    // Кварталы, отданные под новые здания позже (библиотека), остаются в разбивке: иначе номера
+    // зон и участков сдвигаются и перестраивается весь город. Участки на них выкидываются в `build`.
+    let free = |i: i32, j: i32| (0..NCOL).contains(&i) && matches!(block_use(i, j), Use::Houses | Use::Garden | Use::Library) && !classic(i, j);
     let span = |i0: i32, i1: i32, j0: i32, j1: i32| {
         let mut r = block(i0, j0).union(&block(i1, j1));
         if i0 == 0 {
@@ -396,6 +398,9 @@ fn build() -> Plan {
             lots.push(PLot { r, face: q.face, kind, seed, open, rich, mode: LotMode::Lived, shops, storeys, side2, lift, wealth });
         }
     }
+    // Участки на кварталах под общественные здания, добавленные позже (см. `zone_rects`).
+    let taken: Vec<Rect> = (0..NCOL).flat_map(|i| ROWS.into_iter().map(move |j| (i, j))).filter(|&(i, j)| block_use(i, j) == Use::Library).map(|(i, j)| block(i, j)).collect();
+    lots.retain(|l| !taken.iter().any(|t| l.r.x0 < t.x1 && l.r.x1 > t.x0 && l.r.z0 < t.z1 && l.r.z1 > t.z0));
     // Пепелища (их отстраивает город) и пустующие дома на продажу — ближайшие к заданным местам.
     fn pick(lots: &mut [PLot], at: (f32, f32), ok: &dyn Fn(&PLot) -> bool, mode: LotMode) {
         let p = Vec2::new(at.0, at.1);

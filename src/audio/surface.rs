@@ -41,7 +41,7 @@ impl Surface {
             Wood | Timber | Bread | Wicker | GateOak | Icon => Surface::Wood,
             Earth | Soot | Tilled => Surface::Dirt,
             Grass | Terrain | Leaves | Conifer | HerbGreen | HerbSilver | PetalYellow | PetalPurple | PetalWhite | PetalRed | PetalPink | Thatch => Surface::Grass,
-            Rug | Cloth | Felt | Canvas | Sacking | Banner | Leather | Rope | Velum => Surface::Cloth,
+            Rug | Cloth | Felt | Canvas | Sacking | Banner | Leather | Rope | Velum | Parchment => Surface::Cloth,
             Tile | Roof | Ceramic => Surface::Tile,
             Water => Surface::Water,
         })

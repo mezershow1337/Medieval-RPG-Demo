@@ -626,6 +626,8 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Limewash => (Color::srgb(0.9, 0.88, 0.82), Color::srgb(0.7, 0.66, 0.58), P_PLASTER, 1.0, 0.14, 0.3, 0.9, 0.0, 0.03, 0.7, 0.0),
         Mat::PlasterOchre => (Color::srgb(0.8, 0.68, 0.48), Color::srgb(0.62, 0.5, 0.32), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.03, 0.75, 0.0),
         Mat::PlasterRose => (Color::srgb(0.8, 0.6, 0.5), Color::srgb(0.6, 0.42, 0.34), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.03, 0.75, 0.0),
+        // Пергамент: тёплый кремовый, матовый, с лёгкой неровностью выделки.
+        Mat::Parchment => (Color::srgb(0.80, 0.72, 0.55), Color::srgb(0.66, 0.57, 0.41), P_PLAIN, 1.0, 0.18, 0.15, 0.85, 0.0, 0.0, 0.15, 0.0),
     };
     let photo = photo_layers(mat);
     let tex = surface_textures();
@@ -695,7 +697,7 @@ pub fn depth_rank(mat: Mat) -> f32 {
         Mat::Cloth => 14,
         Mat::Water | Mat::Coals => 13,
         Mat::Mosaic | Mat::Signinum => 12,
-        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker => 11,
+        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker | Mat::Parchment => 11,
         Mat::Ochre | Mat::Paving | Mat::Floor | Mat::Cobble => 10,
         Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 9,
         // Брус поверх доски.

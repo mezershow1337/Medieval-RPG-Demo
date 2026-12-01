@@ -130,6 +130,16 @@ pub fn komes_spots() -> KomesSpots {
     }
 }
 
+/// Класс дидаскалиона с рядами скамей (северный корпус). Скамьи без столкновений — ученики сидят
+/// прямо на них, — поэтому сетка жителей их не видит; остановиться и поговорить там негде.
+pub fn classroom_area() -> Option<(Vec2, Vec2)> {
+    if active() != LevelKind::Chersonesus {
+        return None;
+    }
+    let r = public::didaskaleion_rect();
+    Some((Vec2::new(r.x0, r.z0), Vec2::new(r.x1, r.z0 + 7.5)))
+}
+
 pub fn place_pos(id: &str) -> Option<Vec3> {
     place(id).map(|p| p.pos)
 }
@@ -193,6 +203,7 @@ fn city_places() -> Vec<Place> {
         p("iatreion", "Ятрейон (кабинет врача)", "ἰατρεῖον", Hospital, flat(xr.x0 + 4.35, xc.z0 + xc.d() / 4.0 + 1.3), 3.0),
         p("didaskaleion", "Дидаскалион (школа)", "διδασκαλεῖον", School, dc.center(0.0), 8.0),
         p("library", "Книгохранилище дидаскалиона", "βιβλιοθήκη", Library, flat(dr.x0 + 3.75, dc.z0 + dc.d() / 4.0 + 1.3), 3.0),
+        p("bibliotheke", "Городская библиотека", "βιβλιοθήκη", Library, city::library::plan().vestibule.center(0.0), 12.0),
         p("bookseller", "Лавка книжника", "βιβλιοπωλεῖον", Bookseller, houses::shop_point(16, -2, Side::S), 2.5),
         p("apothecary_agora", "Аптека у агоры", "μυροπωλεῖον", Apothecary, houses::shop_point(17, -2, Side::S), 2.5),
         p("apothecary_port", "Аптека у порта", "πιγμεντάριον", Apothecary, houses::shop_point(17, 1, Side::N), 2.5),

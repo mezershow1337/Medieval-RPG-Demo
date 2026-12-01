@@ -24,6 +24,8 @@ pub(crate) mod houses;
 pub(crate) mod cozy;
 pub(crate) mod interior;
 pub(crate) mod kit;
+pub(crate) mod library;
+pub(crate) mod palace;
 pub(crate) mod outside;
 pub(crate) mod plan;
 pub(crate) mod presets;
@@ -106,6 +108,8 @@ pub enum Use {
     Winery,
     Reservoir,
     WestChurch,
+    /// Городская библиотека (library.rs).
+    Library,
     /// Пустырь, огороды (кварталы у стен, не влезающие целиком).
     Garden,
 }
@@ -131,6 +135,7 @@ pub fn block_use(i: i32, j: i32) -> Use {
         (9, 2) => Winery,
         (8, 3) => Reservoir,
         (1, -1) => WestChurch,
+        library::BLOCK => Library,
         _ => {
             if block_fits(i, j) {
                 Houses
@@ -224,6 +229,11 @@ pub fn city_layout() -> Layout {
     b.variant = 0;
     port::port(&mut b);
     outside::outside(&mut b);
+    // Городская библиотека — последней: её жители встают в конец списка, и номера (а с ними
+    // распорядки) остальных горожан не меняются.
+    b.vary(66);
+    library::library(&mut b);
+    b.variant = 0;
 
     // Край мира. На севере — море у старой карты; на юг, восток и запад можно уйти далеко:
     // до самых вершин Главной гряды (`mountains::FAR_X`, `FAR_SOUTH`). Стены выше любых гор.

@@ -1193,14 +1193,16 @@ pub fn keep_top() -> Vec3 {
     keep_rect().center(KEEP_FLOOR * KEEP_LEVELS as f32)
 }
 
-fn praetorium_rect() -> Rect {
+pub(super) fn praetorium_rect() -> Rect {
     let c = CITADEL;
     Rect::new(c.x0 + 18.0, c.z0 + 1.0, c.x0 + 42.0, c.z0 + 21.0)
 }
 
 /// Двор претории.
 pub fn praetorium_point() -> Vec3 {
-    praetorium_rect().center(0.0)
+    // Не центр двора (там фонтан), а южный портик у входа.
+    let c = praetorium_rect().inset(super::palace::DEPTH);
+    Vec3::new(c.cx() + 3.0, 0.0, c.z1 - 1.3)
 }
 
 /// Цитадель (кастрон) в северо-западном углу города, на скале над морем: с севера и запада её
@@ -1248,52 +1250,9 @@ pub fn citadel(b: &mut Builder) {
     let pr = praetorium_rect();
     b.at(pr.cx(), pr.cz());
     b.loot(L::Wealthy);
-    let peri = peristyle(b, pr, 6.0, 4.8, Mat::OpusMixtum, &[(Side::S, pr.cx() + 3.0)], [2, 2, 1, 1], true);
-    b.decor([peri.court.x0, 0.0, peri.court.z0], [peri.court.x1, 0.03, peri.court.z1], Mat::Paving);
-    for (side, room) in &peri.rooms {
-        if *side == Side::N {
-            kit::table(b, Rect::new(room.cx() - 1.0, room.cz() - 0.5, room.cx() + 1.0, room.cz() + 0.5), 0.8);
-            kit::chest(b, Vec3::new(room.x0 + 0.6, 0.0, room.z0 + 0.5), true);
-            b.lamp(room.center(2.6), Color::srgb(1.0, 0.72, 0.45), 6_000.0, 7.0);
-        } else if rng.chance(0.5) {
-            kit::bed(b, Rect::new(room.x0 + 0.2, room.z0 + 0.2, room.x0 + 1.1, room.z0 + 2.1));
-        }
-    }
-    for (k, (side, room)) in peri.rooms.iter().enumerate() {
-        let c = room.center(0.0);
-        let mut rr = interior::Room::new(b, room.inset(0.05));
-        let all = [Side::N, Side::S, Side::W, Side::E];
-        match (side, k % 2) {
-            // Спальня комита: ложе с покрывалом, ларец, светильник; сам он живёт здесь.
-            (Side::N, 0) => {
-                if let Some((f, _)) = rr.take(2.0, 1.0, &[Side::W, Side::E], &mut rng) {
-                    interior::bed(b, f, &mut rng);
-                }
-                b.loot(L::Wealthy);
-                if let Some((f, _)) = rr.take(1.0, 0.6, &all, &mut rng) {
-                    interior::chest(b, f, "Ларец комита");
-                }
-                extras(b, *room, L::Wealthy, &["Шкаф с бумагами"], &[(Role::Komes, c + Vec3::Z * 1.0, c)], &mut rng);
-            }
-            (Side::N, _) => {
-                if let Some((f, _)) = rr.take(1.2, 0.7, &all, &mut rng) {
-                    interior::desk_codex(b, f);
-                }
-                extras(b, *room, L::Library, &["Ларь с донесениями"], &[(Role::Servant, c, c + Vec3::X)], &mut rng);
-            }
-            // Покои телохранителей комита: у каждого своё ложе, стойка с копьями.
-            (Side::S, _) => {
-                if let Some((f, s)) = rr.take(1.6, 0.4, &all, &mut rng) {
-                    interior::weapon_rack(b, f, s);
-                }
-                if let Some((f, _)) = rr.take(2.0, 0.9, &all, &mut rng) {
-                    interior::bed(b, f, &mut rng);
-                }
-                extras(b, *room, L::Barracks, &["Сундук"], &[(Role::Guardsman, c, c + Vec3::Z)], &mut rng);
-            }
-            _ => extras(b, *room, L::Kitchen, &["Корзина с припасами"], &[(Role::Cook, c, c + Vec3::X)], &mut rng),
-        }
-    }
+    let peri = peristyle(b, pr, super::palace::DEPTH, 4.8, Mat::OpusMixtum, &[(Side::S, pr.cx() + 3.0)], super::palace::ROOMS, true);
+    // Покои комита и его двора, кухня, казна, караульня; двор с фонтаном (palace.rs).
+    super::palace::furnish(b, &peri, &mut rng);
 
     // Казармы вдоль восточной стены: длинный корпус с комнатами на 8 солдат, двери во двор.
     let ba = Rect::new(c.x1 - 9.0, c.z0 + 2.0, c.x1, c.z1 - 2.0);
