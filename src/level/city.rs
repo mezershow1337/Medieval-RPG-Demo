@@ -211,8 +211,6 @@ pub fn city_layout() -> Layout {
     public::reservoir(&mut b);
     b.vary(34);
     public::west_church(&mut b);
-    b.vary(66);
-    library::library(&mut b);
     b.vary(38);
     public::citadel(&mut b);
     b.vary(42);
@@ -230,6 +228,11 @@ pub fn city_layout() -> Layout {
     b.variant = 0;
     port::port(&mut b);
     outside::outside(&mut b);
+    // Городская библиотека — последней: её жители встают в конец списка, и номера (а с ними
+    // распорядки) остальных горожан не меняются.
+    b.vary(66);
+    library::library(&mut b);
+    b.variant = 0;
 
     // Край мира. На севере — море у старой карты; на юг, восток и запад можно уйти далеко:
     // до самых вершин Главной гряды (`mountains::FAR_X`, `FAR_SOUTH`). Стены выше любых гор.

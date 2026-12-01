@@ -130,6 +130,16 @@ pub fn komes_spots() -> KomesSpots {
     }
 }
 
+/// Класс дидаскалиона с рядами скамей (северный корпус). Скамьи без столкновений — ученики сидят
+/// прямо на них, — поэтому сетка жителей их не видит; остановиться и поговорить там негде.
+pub fn classroom_area() -> Option<(Vec2, Vec2)> {
+    if active() != LevelKind::Chersonesus {
+        return None;
+    }
+    let r = public::didaskaleion_rect();
+    Some((Vec2::new(r.x0, r.z0), Vec2::new(r.x1, r.z0 + 7.5)))
+}
+
 pub fn place_pos(id: &str) -> Option<Vec3> {
     place(id).map(|p| p.pos)
 }

@@ -214,7 +214,7 @@ pub fn staff_spots() -> Vec<(Staff, Vec3, Vec3)> {
         (Staff::Calligrapher, Vec3::new(s.x0 + 1.9, 0.0, s.z0 + 5.6), Vec3::new(s.x0 + 1.0, 0.0, s.z0 + 5.6)),
         (Staff::Parchmenter, Vec3::new(pa.cx(), 0.0, pa.z0 + 4.2), Vec3::new(pa.cx() + 1.0, 0.0, pa.z0 + 4.2)),
         (Staff::Rhetor, Vec3::new(rows[1].x1 + 0.75, 0.0, rows[1].cz() + 0.9), Vec3::new(rows[1].cx(), 0.0, rows[1].cz() + 0.9)),
-        (Staff::Binder, Vec3::new(p.bindery.cx() - 0.4, 0.0, p.bindery.z0 + 1.6), Vec3::new(p.bindery.cx() - 0.4, 0.0, p.bindery.z0)),
+        (Staff::Binder, Vec3::new(p.bindery.cx() - 0.4, 0.0, p.bindery.z1 - 1.6), Vec3::new(p.bindery.cx() - 0.4, 0.0, p.bindery.z1)),
     ]
 }
 
@@ -287,8 +287,8 @@ fn shell(b: &mut Builder, p: &Plan) {
     for x in [nx0, nx1] {
         kit::wall_z(b, p.front.z0, p.front.z1, x, IT, FRONT_H, &[Op::Door { s: p.front.cz() + 1.2, w: 1.1, h: 2.4 }], Mat::Plaster);
     }
-    kit::quoins(b, o.x0 + OT / 2.0, fz - OT / 2.0, FRONT_H, OT);
-    kit::quoins(b, o.x1 - OT / 2.0, fz - OT / 2.0, FRONT_H, OT);
+    kit::quoins(b, o.x0 + OT / 2.0, fz - OT / 2.0, 1.0, -1.0, FRONT_H, OT);
+    kit::quoins(b, o.x1 - OT / 2.0, fz - OT / 2.0, -1.0, -1.0, FRONT_H, OT);
     kit::gable_roof(b, front_out, FRONT_H, 1.7, true, 0.45, wall);
     // Потолок вестибюля — дощатый на балках.
     ceiling(b, p.front, FRONT_H - 0.3, true);
@@ -328,7 +328,7 @@ fn shell(b: &mut Builder, p: &Plan) {
     }
     for (x, z) in [(o.x0, o.z0), (o.x1, o.z0)] {
         let sx = if x > cx { -1.0 } else { 1.0 };
-        kit::quoins(b, x + sx * OT / 2.0, z + OT / 2.0, AISLE_H, OT);
+        kit::quoins(b, x + sx * OT / 2.0, z + OT / 2.0, sx, 1.0, AISLE_H, OT);
     }
     // Колоннады нефа и стены второго света над ними.
     let ncol = 5;
@@ -1213,13 +1213,14 @@ fn front_rooms(b: &mut Builder, p: &Plan, rng: &mut Rng) {
     b.lamp(Vec3::new(o.cx(), 2.4, o.cz()), Color::srgb(1.0, 0.7, 0.42), 1_800.0, 5.0);
     // Переплётная: верстак с прессом, доски для переплётов, кожи, нитки.
     let d = p.bindery;
-    let w = Rect::new(d.cx() - 1.2, d.z0 + 0.2, d.cx() + 0.6, d.z0 + 0.9);
+    // Верстак — у южной стены: северная дверь из двора остаётся свободной.
+    let w = Rect::new(d.cx() - 1.2, d.z1 - 0.9, d.cx() + 0.6, d.z1 - 0.2);
     kit::table(b, w, 0.85);
     book_press(b, Vec3::new(w.cx() - 0.4, 0.85, w.cz()));
     for k in 0..3 {
         codex_flat(b, Vec3::new(w.x1 - 0.3, 0.85 + k as f32 * 0.06, w.cz()), Vec2::new(0.26, 0.34), 0.06, if k == 0 { Mat::Wood } else { Mat::Leather }, Vec3::Z);
     }
-    interior::stool(b, Vec3::new(d.cx() - 0.4, 0.0, d.z0 + 1.2));
+    interior::stool(b, Vec3::new(d.cx() - 0.4, 0.0, d.z1 - 1.2));
     shelf_of_boards(b, Rect::new(d.x1 - 0.45, d.z0 + 0.4, d.x1 - 0.05, d.z1 - 0.6));
     b.lamp(Vec3::new(d.cx(), 2.4, d.cz()), Color::srgb(1.0, 0.7, 0.42), 1_800.0, 5.0);
 }

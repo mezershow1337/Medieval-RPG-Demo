@@ -54,6 +54,12 @@ fn students_sit(role: Role, home: Vec3, segs: &mut [Seg]) {
     }
 }
 
+/// Между школьными скамьями (они без столкновений): не простор — ни постоять за делом, ни
+/// поговорить.
+fn among_benches(p: Vec3) -> bool {
+    crate::level::classroom_area().is_some_and(|(a, b)| p.x > a.x && p.x < b.x && p.z > a.y && p.z < b.y)
+}
+
 /// Где можно ходить: высота пола в каждой клетке (NaN — нельзя).
 pub struct Nav {
     x0: f32,
@@ -90,7 +96,7 @@ impl Nav {
             .map(|(c, y)| {
                 let (i, k) = (c as i32 % nx, c as i32 / nx);
                 let p = Vec3::new(min.x + (i as f32 + 0.5) * CELL, *y + 0.05, min.y + (k as f32 + 0.5) * CELL);
-                !y.is_nan() && level.body_is_free(&ROOMY_BODY, p)
+                !y.is_nan() && level.body_is_free(&ROOMY_BODY, p) && !among_benches(p)
             })
             .collect();
         Nav { x0: min.x, z0: min.y, nx, nz, floor, roomy }
@@ -1564,7 +1570,7 @@ fn street_spots(nav: &Nav, agora: Option<&Field>) -> Vec<Spot> {
                 for (di, dk) in [(0, 0), (r, 0), (-r, 0), (0, r), (0, -r), (r, r), (-r, -r), (r, -r), (-r, r)] {
                     let (i, k) = (bi + step / 2 + di, bk + step / 2 + dk);
                     let Some(c) = nav.idx(i, k) else { continue };
-                    if nav.walkable(c) && f.reached(c) && open(i, k, nav.floor[c]) {
+                    if nav.walkable(c) && f.reached(c) && open(i, k, nav.floor[c]) && !among_benches(nav.point(c)) {
                         found = Some(c);
                         break 'search;
                     }
