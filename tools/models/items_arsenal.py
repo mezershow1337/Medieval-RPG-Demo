@@ -153,6 +153,12 @@ def build_sword(key, m):
     g = m.get("guard", "lens")
     if g != "none":
         guard(g, m.get("gmat", "iron"), m["w0"] * 1.6, gems=m.get("gems", 0))
+    else:
+        # Без гарды рукоять кончается в 16 мм от клинка — закрываем зазор железной обоймой
+        # (у саксов и ножей рукоять упирается в плечики клинка через такой ободок).
+        K.mesh_obj("ferrule", K.lathe([(-0.019, 0.0001), (-0.0185, 0.0150, 0.0117), (-0.016, 0.0160, 0.0125),
+                                        (-0.001, 0.0160, 0.0125), (0.0015, 0.0152, 0.0118), (0.002, 0.0001)], 24),
+                   m.get("gmat", "iron"), subsurf=1)
     gl = m.get("grip", 0.1)
     gmat = m.get("gripmat", "wood_dark")
     grip(-gl - 0.016, -0.016, 0.0145, gmat, ribs=4 if m.get("finger_grip") else 3)

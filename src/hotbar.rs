@@ -1,8 +1,8 @@
 //! Хотбар внизу экрана (как панель быстрого доступа в Dark and Darker, только механика).
 //!
 //! - Слот 1 — «Руки»: убрать оружие и драться кулаками.
-//! - Слоты 2–9 — вещи из сумки: оружие берётся в правую руку, щит — в левую (повторное
-//!   нажатие снимает щит), доспех надевается, бинт и зелье применяются, книги читаются.
+//! - Слоты 2–9 — вещи из сумки: оружие берётся в правую руку, щит и факел — в левую
+//!   (повторное нажатие убирает), доспех надевается, бинт и зелье применяются, книги читаются.
 //! - Цифры 1–9 выбирают слот, колесо мыши листает руки и оружие на панели.
 //! - Привязать: в открытом инвентаре навести на вещь и нажать цифру 2–9, или взять вещь
 //!   мышью и щёлкнуть по слоту. ПКМ по слоту в открытом инвентаре — очистить слот.
@@ -145,6 +145,27 @@ impl Hotbar {
                 if let Some(base) = ItemBaseId::find(name) {
                     self.slots[i] = Some(Bind::Kind(base));
                 }
+            }
+            // Факел из стартового набора — на первый свободный слот (взять в левую руку).
+            if let Some(t) = crate::torch::torch_base().and_then(|b| inv.all_items().find(|i| i.base == b))
+                && let Some(free) = (1..SLOTS).find(|i| self.slots[*i].is_none())
+            {
+                self.slots[free] = Some(Bind::for_item(t));
+            }
+        }
+        // Вещи сменили номера (персонаж вернулся из сохранения, новый набор после смерти) —
+        // слот переходит на такую же вещь в сумке.
+        for i in 1..SLOTS {
+            let Some(Bind::Item { uid, base }) = self.slots[i] else { continue };
+            if inv.find(uid).is_some() {
+                continue;
+            }
+            let bound: Vec<ItemUid> = self.slots.iter().filter_map(|b| match b {
+                Some(Bind::Item { uid, .. }) => Some(*uid),
+                _ => None,
+            }).collect();
+            if let Some(same) = inv.all_items().find(|it| it.base == base && !bound.contains(&it.uid)) {
+                self.slots[i] = Some(Bind::Item { uid: same.uid, base });
             }
         }
         let main = inv.equipped(EquipSlot::MainHand);

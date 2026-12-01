@@ -39,7 +39,17 @@ pub struct HeightField {
     pub data: Vec<f32>,
     /// Прямоугольники (min, max по X/Z), где земли нет: там уровень строит свой пол из коробок.
     pub holes: Vec<(Vec2, Vec2)>,
+    /// Скругление изломов, по узлам (0..1); пусто — земля строго билинейная. Там, где вес
+    /// больше нуля, высота усредняется по соседним точкам в [`ROUND_STEP`] долях клетки: ребро
+    /// между клетками превращается в плавный перегиб, и по нему же ходят персонажи.
+    pub round: Vec<f32>,
+    /// Земля за краем сетки (аналитическая высота): дальние горы, до которых можно дойти.
+    /// `None` — за краем высота края сетки.
+    pub beyond: Option<fn(f32, f32) -> f32>,
 }
+
+/// Шаг усреднения при скруглении изломов земли, в долях клетки (он же шаг мелкой сетки меша).
+pub const ROUND_PARTS: usize = 4;
 
 impl HeightField {
     pub fn node(&self, ix: usize, iz: usize) -> f32 {
@@ -50,17 +60,53 @@ impl HeightField {
         self.holes.iter().any(|(a, b)| x > a.x && x < b.x && z > a.y && z < b.y)
     }
 
-    pub fn height(&self, x: f32, z: f32) -> f32 {
-        if self.in_hole(x, z) {
-            return f32::NEG_INFINITY;
-        }
+    /// Билинейная выборка сетки значений по узлам (высот или весов скругления).
+    pub(crate) fn sample(&self, data: &[f32], x: f32, z: f32) -> f32 {
         let fx = ((x - self.origin.x) / self.cell).clamp(0.0, (self.nx - 1) as f32 - 0.001);
         let fz = ((z - self.origin.y) / self.cell).clamp(0.0, (self.nz - 1) as f32 - 0.001);
         let (ix, iz) = (fx as usize, fz as usize);
         let (tx, tz) = (fx - ix as f32, fz - iz as f32);
-        let a = self.node(ix, iz) * (1.0 - tx) + self.node(ix + 1, iz) * tx;
-        let b = self.node(ix, iz + 1) * (1.0 - tx) + self.node(ix + 1, iz + 1) * tx;
+        let at = |jx: usize, jz: usize| data[jz.min(self.nz - 1) * self.nx + jx.min(self.nx - 1)];
+        let a = at(ix, iz) * (1.0 - tx) + at(ix + 1, iz) * tx;
+        let b = at(ix, iz + 1) * (1.0 - tx) + at(ix + 1, iz + 1) * tx;
         a * (1.0 - tz) + b * tz
+    }
+
+    /// Вес скругления изломов в точке (0 — земля строго билинейная).
+    pub fn round_at(&self, x: f32, z: f32) -> f32 {
+        if self.round.is_empty() { 0.0 } else { self.sample(&self.round, x, z) }
+    }
+
+    /// Лежит ли точка за краем сетки (там высоту даёт [`HeightField::beyond`]).
+    pub fn outside(&self, x: f32, z: f32) -> bool {
+        let (fx, fz) = ((x - self.origin.x) / self.cell, (z - self.origin.y) / self.cell);
+        fx < 0.0 || fz < 0.0 || fx > (self.nx - 1) as f32 || fz > (self.nz - 1) as f32
+    }
+
+    pub fn height(&self, x: f32, z: f32) -> f32 {
+        if let Some(f) = self.beyond
+            && self.outside(x, z)
+        {
+            return f(x, z);
+        }
+        if self.in_hole(x, z) {
+            return f32::NEG_INFINITY;
+        }
+        let base = self.sample(&self.data, x, z);
+        let w = self.round_at(x, z);
+        if w <= 0.0 {
+            return base;
+        }
+        // Среднее с весами 1-2-1 по обеим осям: излом в одну линию становится тремя пологими.
+        let r = self.cell / ROUND_PARTS as f32;
+        let taps = [(-r, 0.25), (0.0, 0.5), (r, 0.25)];
+        let mut s = 0.0;
+        for (dz, wz) in taps {
+            for (dx, wx) in taps {
+                s += self.sample(&self.data, x + dx, z + dz) * wx * wz;
+            }
+        }
+        base + (s - base) * w
     }
 }
 
@@ -132,6 +178,11 @@ struct Accel {
 struct DoorFlags {
     first: usize,
     open: Vec<std::sync::atomic::AtomicBool>,
+    /// Открытые створки: коробки после закрытых (с индекса `leaf_first`), у каждой — номер двери;
+    /// мешают, только пока дверь открыта и створки навешены (у недостроенного дома их нет).
+    leaf_first: usize,
+    leaf_of: Vec<u32>,
+    leafless: Vec<std::sync::atomic::AtomicBool>,
     /// Тела жителей: коробки после дверей (с индекса `bodies_first`); погибший не мешает.
     bodies_first: usize,
     gone: Vec<std::sync::atomic::AtomicBool>,
@@ -192,10 +243,19 @@ impl LevelColliders {
 
     /// То же плюс переключаемые группы коробок: `(коробка, номер группы)`, групп — `groups`
     /// (все выключены, пока не включат [`LevelColliders::set_switch`]).
-    pub fn with_switches(mut boxes: Vec<Aabb>, ground: Option<HeightField>, doors: Vec<(Aabb, bool)>, bodies: Vec<Aabb>, switches: Vec<(Aabb, u32)>, groups: usize) -> Self {
+    pub fn with_switches(boxes: Vec<Aabb>, ground: Option<HeightField>, doors: Vec<(Aabb, bool)>, bodies: Vec<Aabb>, switches: Vec<(Aabb, u32)>, groups: usize) -> Self {
+        Self::with_leaves(boxes, ground, doors, Vec::new(), bodies, switches, groups)
+    }
+
+    /// То же плюс коробки открытых створок: `(коробка, номер двери)` — твёрдые, пока дверь открыта.
+    pub fn with_leaves(mut boxes: Vec<Aabb>, ground: Option<HeightField>, doors: Vec<(Aabb, bool)>, leaves: Vec<(Aabb, u32)>, bodies: Vec<Aabb>, switches: Vec<(Aabb, u32)>, groups: usize) -> Self {
         let first = boxes.len();
         let open = doors.iter().map(|(_, o)| std::sync::atomic::AtomicBool::new(*o)).collect();
+        let leafless = doors.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         boxes.extend(doors.iter().map(|(a, _)| *a));
+        let leaf_first = boxes.len();
+        let leaf_of = leaves.iter().map(|(_, d)| *d).collect();
+        boxes.extend(leaves.iter().map(|(a, _)| *a));
         let bodies_first = boxes.len();
         let gone = bodies.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         boxes.extend(bodies);
@@ -204,7 +264,7 @@ impl LevelColliders {
         boxes.extend(switches.iter().map(|(a, _)| *a));
         let switch_on = (0..groups).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let grid = Grid::build(&boxes);
-        LevelColliders(boxes, Accel { grid, ground: ground.map(std::sync::Arc::new), doors: std::sync::Arc::new(DoorFlags { first, open, bodies_first, gone, switch_first, switch_of, switch_on }) })
+        LevelColliders(boxes, Accel { grid, ground: ground.map(std::sync::Arc::new), doors: std::sync::Arc::new(DoorFlags { first, open, leaf_first, leaf_of, leafless, bodies_first, gone, switch_first, switch_of, switch_on }) })
     }
 
     /// Неподвижные коробки, которых нет в раскладке уровня, а ставятся позже (прилавки торговцев:
@@ -266,6 +326,21 @@ impl LevelColliders {
         (id < self.door_count()).then(|| self.0[self.1.doors.first + id])
     }
 
+    /// Коробки открытых створок двери (по месту, где створки встают, распахнувшись).
+    pub fn door_leaf_boxes(&self, id: usize) -> impl Iterator<Item = Aabb> + '_ {
+        let d = &self.1.doors;
+        let k0 = d.leaf_of.partition_point(|&x| (x as usize) < id);
+        let k1 = d.leaf_of.partition_point(|&x| (x as usize) <= id);
+        (k0..k1).map(move |k| self.0[d.leaf_first + k])
+    }
+
+    /// Створок нет (недостроенный дом): открытая дверь — пустой проём.
+    pub fn set_door_leafless(&self, id: usize, leafless: bool) {
+        if let Some(f) = self.1.doors.leafless.get(id) {
+            f.store(leafless, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Открывает или закрывает все двери сразу (для проверок проходимости).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_all_doors(&self, open: bool) {
@@ -282,6 +357,13 @@ impl LevelColliders {
     /// Вырезана ли тут земля карты высот (уровень строит там свою землю из коробок).
     pub fn in_ground_hole(&self, x: f32, z: f32) -> bool {
         self.1.ground.as_ref().is_some_and(|g| g.in_hole(x, z))
+    }
+
+    /// Есть ли над точкой (x, z) коробка, задевающая высоты `y0..y1` (кровля, перекрытие).
+    /// Землю не смотрит: один проход по ближним коробкам — дёшево, годится для травы.
+    pub fn box_over(&self, x: f32, z: f32, y0: f32, y1: f32) -> bool {
+        let a = Aabb { min: Vec3::new(x, y0, z), max: Vec3::new(x, y1, z) };
+        self.near(a).any(|c| x > c.min.x && x < c.max.x && z > c.min.z && z < c.max.z && c.max.y > y0 && c.min.y < y1)
     }
 
     /// Коробки, которые могут пересекаться с `a`.
@@ -302,8 +384,12 @@ impl LevelColliders {
                 let i = i as usize;
                 if i < doors.first {
                     true
-                } else if i < doors.bodies_first {
+                } else if i < doors.leaf_first {
                     !doors.open.get(i - doors.first).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                } else if i < doors.bodies_first {
+                    let id = doors.leaf_of[i - doors.leaf_first] as usize;
+                    let on = |v: &Vec<std::sync::atomic::AtomicBool>| v.get(id).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+                    on(&doors.open) && !on(&doors.leafless)
                 } else if i < doors.switch_first {
                     !doors.gone.get(i - doors.bodies_first).is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
                 } else if let Some(g) = doors.switch_of.get(i - doors.switch_first) {
@@ -668,7 +754,7 @@ mod tests {
             let x = (i % nx) as f32 * 2.0 - 40.0;
             (8.0 - x.abs() * 0.25).max(0.0)
         }).collect();
-        let hf = HeightField { origin: Vec2::splat(-40.0), cell: 2.0, nx, nz: nx, data, holes: vec![] };
+        let hf = HeightField { origin: Vec2::splat(-40.0), cell: 2.0, nx, nz: nx, data, holes: vec![], round: vec![], beyond: None };
         let level = LevelColliders::new(vec![], Some(hf));
         let mut feet = Vec3::new(-35.0, 0.0, 0.0);
         let mut grounded = true;

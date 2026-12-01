@@ -106,6 +106,8 @@ fn drive_daylight(
     for id in ids {
         if let Some(mut w) = waters.get_mut(id) {
             w.extension.water.sky = u;
+            w.extension.water.waves.w = m.visibility;
+            w.extension.water.far = Vec4::new(if crate::far_terrain::far_active() { 1.0 } else { 0.0 }, crate::graphics::sky_dome_radius(&settings), 0.0, 0.0);
             w.extension.water.params.x = 3.0 - m.dayness;
         }
     }

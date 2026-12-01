@@ -168,6 +168,9 @@ impl CharacterAssets {
 }
 
 pub fn run(start: crate::menu::Start) {
+    // Журнал запуска в log.txt и выбор способа рисования — до окна и до чтения настроек графики.
+    crate::gpu::start_log();
+    crate::gpu::prepare();
     // Город строится в фоне, пока открывается окно, запускается видеокарта и грузятся текстуры.
     level::keep_meshes();
     level::prebuild();
@@ -175,26 +178,31 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), ..default() }),
             ..default()
-        }))
+        }).set(crate::gpu::render_plugin()).set(crate::gpu::log_plugin()).set(crate::gpu::task_pool_plugin()))
+        .add_plugins(crate::gpu::GpuWatchPlugin)
         .add_plugins((RenetClientPlugin, NetcodeClientPlugin, PlayerPlugin, fight::FightPlugin, crate::self_body::SelfBodyPlugin, hud::HudPlugin, graphics::GraphicsPlugin, crate::textures::TexturesPlugin))
         .add_plugins(rig::RigPlugin)
         .add_plugins(crate::vegetation::VegetationPlugin)
-        .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin))
+        .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
+        .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
+        .add_plugins(crate::gates::GatesClientPlugin)
         .add_plugins(crate::map::MapClientPlugin)
         .add_plugins(crate::minimap::MinimapPlugin)
         .add_plugins(crate::residents::ResidentsPlugin)
         .add_plugins(crate::world_clock::ClockClientPlugin)
         .add_plugins(crate::life_client::LifeClientPlugin)
         .add_plugins(crate::night_lights::NightLightsPlugin)
+        .add_plugins(crate::torch::TorchPlugin)
         .add_plugins(crate::daylight::DaylightPlugin)
         .add_plugins(crate::civil_client::CivilClientPlugin)
         .add_plugins(crate::trade_client::TradeClientPlugin)
         .add_plugins((crate::lore_client::LoreClientPlugin, crate::lore_client::DevShotPlugin, crate::medicine_client::MedicineClientPlugin, crate::brewing_client::BrewingClientPlugin, crate::alchemy_fx::AlchemyFxPlugin))
         .add_plugins(crate::smithing_client::SmithingClientPlugin)
         .add_plugins(crate::mining_client::MiningClientPlugin)
+            .add_plugins(crate::vineyard_client::VineyardClientPlugin)
         .add_plugins(crate::fishing_client::FishingClientPlugin)
         .add_plugins(crate::rep_demo::RepDemoPlugin)
         .add_plugins(crate::audio::GameAudioPlugin)
@@ -221,7 +229,8 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(ClearColor(Color::srgb(0.55, 0.5, 0.48)))
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.7, 0.72, 0.85), brightness: 250.0, ..default() })
         .add_observer(on_netcode_error)
-        .add_systems(Startup, (level::spawn_level, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Startup, (level::spawn_level, level::spawn_level_props, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Update, level::matte_level_props)
         .add_systems(Update, level::release_meshes_after_start)
         .add_systems(
             Update,
@@ -251,12 +260,14 @@ fn on_netcode_error(event: On<NetcodeErrorEvent>, mut state: ResMut<NetState>) {
 pub struct WaitingCamera;
 
 /// Снимки уровня (MRPG_CAM): прячем интерфейс.
-fn hide_ui_for_shots(mut roots: Query<(&mut Visibility, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>) {
+fn hide_ui_for_shots(mut roots: Query<(Entity, &mut Visibility, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>, scene: Option<Res<crate::settings::SceneTarget>>) {
+    // Картинка 3D-сцены при масштабе рендера < 100 % — тоже корневой узел; её оставляем.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
     // Снимок окна стражи (`MRPG_LAW_DEMO`): его окна оставляем.
     // И окна школы/табличка (`MRPG_SHOT_UI=school…`, `MRPG_WORK_DEMO`).
     let law = std::env::var_os("MRPG_LAW_DEMO").is_some() || std::env::var_os("MRPG_WORK_DEMO").is_some() || std::env::var("MRPG_SHOT_UI").is_ok_and(|s| s.starts_with("school") || s.starts_with("quick") || s.starts_with("library"));
-    for (mut v, keep) in &mut roots {
-        if !(law && keep) {
+    for (e, mut v, keep) in &mut roots {
+        if Some(e) != scene_node && !(law && keep) {
             *v = Visibility::Hidden;
         }
     }
@@ -269,14 +280,38 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
     }
 }
 
-/// Обход для снимков уровня (вместе с `MRPG_CAM`): `MRPG_TOUR="имя:x,y,z,tx,ty,tz;…"` — камера
+/// Обход для снимков уровня (вместе с `MRPG_CAM`): `MRPG_TOUR="имя:x,y,z,tx,ty,tz;…"` (высота `g2` — над землёй) — камера
 /// ожидания по очереди встаёт в каждую точку и сохраняет `MRPG_TOUR_DIR/имя.png` (первый снимок —
 /// через `MRPG_TOUR_FRAMES` кадров, пока всё грузится, следующие — через `MRPG_TOUR_NEXT`, по
 /// умолчанию 8), потом игра выходит.
 /// Одна загрузка уровня на много снимков: на программном рендере это минуты и гигабайты.
 /// `имя@часы:…` — снимок в другое время суток (`@75.5` — 03:30 четвёртых суток).
-fn shot_tour(mut commands: Commands, mut cams: Query<&mut Transform, With<WaitingCamera>>, mut state: Local<(usize, u32)>, mut exit: MessageWriter<AppExit>) {
-    let tour = std::env::var("MRPG_TOUR").unwrap_or_default();
+fn shot_tour(
+    mut commands: Commands,
+    mut cams: Query<&mut Transform, With<WaitingCamera>>,
+    mut ui: Query<(Entity, &mut Node), Without<ChildOf>>,
+    mut state: Local<(usize, u32)>,
+    mut exit: MessageWriter<AppExit>,
+    real: Res<Time<Real>>,
+    scene: Option<Res<crate::settings::SceneTarget>>,
+) {
+    // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
+    // собираются минуту-другую, кадры тем временем идут быстро и пустые (чёрные снимки).
+    let wait: f32 = std::env::var("MRPG_TOUR_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    if real.elapsed_secs() < wait {
+        return;
+    }
+    // Снимки мира — без полосок здоровья и карты (`MRPG_TOUR_HUD=1` — оставить).
+    // Картинку сцены (масштаб рендера < 100 %) не трогаем — иначе снимки чёрные.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
+    if std::env::var("MRPG_TOUR_HUD").is_err() {
+        for (e, mut n) in &mut ui {
+            if Some(e) != scene_node && n.display != Display::None {
+                n.display = Display::None;
+            }
+        }
+    }
+    let tour = tour_spec();
     let views: Vec<(&str, Option<f64>, Transform)> = tour
         .split(';')
         .filter_map(|v| {
@@ -285,8 +320,29 @@ fn shot_tour(mut commands: Commands, mut cams: Query<&mut Transform, With<Waitin
                 Some((n, h)) => (n, h.trim().parse::<f64>().ok().map(|h| h * 3600.0)),
                 None => (name, None),
             };
-            let f: Vec<f32> = cam.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-            (f.len() == 6).then(|| (name.trim(), at, Transform::from_xyz(f[0], f[1], f[2]).looking_at(Vec3::new(f[3], f[4], f[5]), Vec3::Y)))
+            // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
+            if let Some(rest) = cam.strip_prefix('@') {
+                let t: Vec<&str> = rest.split(',').map(str::trim).collect();
+                let p = crate::level::place_pos(t[0])?;
+                let d: Vec<f32> = t[1..].iter().filter_map(|v| v.parse().ok()).collect();
+                if d.len() != 6 {
+                    return None;
+                }
+                let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
+                return Some((name.trim(), at, tf));
+            }
+            let t: Vec<&str> = cam.split(',').map(str::trim).collect();
+            let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
+            if f.len() != 6 {
+                return None;
+            }
+            // Высота `g1.7` — над землёй в этой точке (как в `MRPG_CAM`).
+            for i in [1, 4] {
+                if t[i].starts_with('g') {
+                    f[i] += crate::level::ground_y(f[i - 1], f[i + 1]);
+                }
+            }
+            Some((name.trim(), at, Transform::from_xyz(f[0], f[1], f[2]).looking_at(Vec3::new(f[3], f[4], f[5]), Vec3::Y)))
         })
         .collect();
     let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
@@ -314,6 +370,20 @@ fn shot_tour(mut commands: Commands, mut cams: Query<&mut Transform, With<Waitin
         *i += 1;
         *n = 0;
     }
+}
+
+/// Точки обхода: `MRPG_TOUR` или, если там `@файл`, — из файла (по точке на строку или через `;`):
+/// сотни точек в переменную окружения не влезают.
+fn tour_spec() -> String {
+    static SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SPEC.get_or_init(|| {
+        let v = std::env::var("MRPG_TOUR").unwrap_or_default();
+        match v.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path.trim()).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.trim_end_matches(';')).collect::<Vec<_>>().join(";"),
+            None => v,
+        }
+    })
+    .clone()
 }
 
 fn spawn_waiting_camera(mut commands: Commands) {
@@ -411,8 +481,8 @@ fn spawn_remote_shield(p: &mut ChildSpawnerCommands, kind: ShieldKind) {
     p.spawn((RemoteShield, NeedsShield(kind), Transform::from_xyz(-0.42, 1.05, -0.1), Visibility::default()));
 }
 
-/// Где левая рука держит щит (ремни на обратной стороне).
-const SHIELD_GRIP: Vec3 = Vec3::new(0.0, -0.02, 0.07);
+/// Где левая рука держит щит: поперечная рукоять за умбоном (shields.glb, обратная сторона).
+pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, 0.0, -0.012);
 
 fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot) {
     let pos: Vec3 = snap.pos.into();
@@ -482,6 +552,44 @@ fn spawn_corpse(commands: &mut Commands, index: &mut CorpseIndex, corpse_id: u64
         })
         .id();
     index.0.insert(corpse_id, entity);
+}
+
+/// Тело с добычей, которое рисует сам обыск (`own_model`: демо-тело у точки появления,
+/// отладочное F8, смерть без боевой модели): лежащий навзничь человек в одежде и доспехе по
+/// подписи («Павший рыцарь», «Пехотинец», «Тело игрока»), его оружие — рядом на земле.
+/// Раньше вместо тела лежали серая металлическая капсула и шар.
+pub(crate) fn spawn_loot_body(c: &mut ChildSpawnerCommands, name: &str, seed: u64) {
+    let low = name.to_lowercase();
+    let kind = if low.contains("рыцар") || low.contains("капитан") || low.contains("букеллар") {
+        ActorKind::Bucellarius
+    } else if low.contains("пехотин") || low.contains("страт") || low.contains("страж") {
+        ActorKind::Stratiotes
+    } else if low.contains("гот") {
+        ActorKind::GothWarrior
+    } else if low.contains("алан") {
+        ActorKind::AlanLancer
+    } else if low.contains("кочев") || low.contains("гунн") {
+        ActorKind::HunArcher
+    } else {
+        ActorKind::Player
+    };
+    let gear = Gear::default();
+    c.spawn((BodyRig, CorpseFall { t: 1.0, seed }, NeedsRig(outfit_of(kind, seed, &gear)), rig::fall_transform(1.0), Visibility::default()));
+    if kind != ActorKind::Player {
+        let proto = crate::npc::fighter_for(kind);
+        c.spawn((
+            NeedsWeapon(proto.weapon),
+            Transform::from_xyz(0.5, 0.025, 0.35).with_rotation(Quat::from_rotation_y(0.35) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            Visibility::default(),
+        ));
+        if let Some(shield) = shield_of(kind, proto.has_shield, &gear) {
+            c.spawn((
+                NeedsShield(shield),
+                Transform::from_xyz(-0.6, 0.06, 0.55).with_rotation(Quat::from_rotation_y(-0.5) * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                Visibility::default(),
+            ));
+        }
+    }
 }
 
 /// Тело мирного человека (в своей одежде, без оружия).
@@ -840,7 +948,7 @@ fn gear_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<Wa
 /// `MRPG_PEOPLE_SHOWCASE=x,y,z` (или пусто — у агоры): для снимков ряд горожан разного облика
 /// (бороды, усы, бритые, кожа, сложение), лицом к +Z. `MRPG_PEOPLE_WALK=1` — шагают на месте,
 /// `MRPG_PEOPLE_FOCUS=x` — камера крупно у фигуры x, `MRPG_PEOPLE_SEED` — другой набор людей,
-/// `MRPG_PEOPLE_FACES=1` — все варианты лица подряд.
+/// `MRPG_PEOPLE_FACES=1` — все варианты лица подряд, `MRPG_PEOPLE_KOMES=1` — комит со свитой.
 #[derive(Component)]
 struct ShowcasePerson(usize);
 
@@ -854,13 +962,22 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
     let o = if v.len() == 3 { Vec3::new(v[0], v[1], v[2]) } else { crate::level::place_pos("agora").unwrap_or_default() + Vec3::new(4.0, 0.0, 4.0) };
     let seed: u64 = std::env::var("MRPG_PEOPLE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     use crate::level::Role;
-    let roles = [Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant];
-    const GAP: f32 = 0.85;
+    // `MRPG_PEOPLE_KOMES=1` — комит Херсона со свитой (щитоносец, секретарь) для снимков одежды;
+    // `MRPG_PEOPLE_SET=2` — второй ряд ролей (женщины, дети, клир, стража).
+    let roles: &[Role] = if std::env::var_os("MRPG_PEOPLE_KOMES").is_some() {
+        &[Role::Guardsman, Role::Komes, Role::Secretary]
+    } else if std::env::var("MRPG_PEOPLE_SET").is_ok_and(|v| v == "2") {
+        &[Role::Housewife, Role::Weaver, Role::Cook, Role::Child, Role::Student, Role::Monk, Role::Soldier, Role::Officer]
+    } else {
+        &[Role::Householder, Role::Craftsman, Role::Sailor, Role::Noble, Role::Farmer, Role::Priest, Role::Shopkeeper, Role::Servant]
+    };
+    // Комита со свитой ставим реже: их снимают и сбоку.
+    let gap: f32 = if roles.len() == 3 { 2.4 } else { 0.85 };
     if std::env::var("MRPG_CAM").is_err() {
         let mid = (roles.len() - 1) as f32 * 0.5;
         *cam = match std::env::var("MRPG_PEOPLE_FOCUS").ok().and_then(|s| s.parse::<f32>().ok()) {
-            Some(f) => Transform::from_translation(o + Vec3::new(f * GAP, 1.6, 1.25)).looking_at(o + Vec3::new(f * GAP, 1.5, 0.0), Vec3::Y),
-            None => Transform::from_translation(o + Vec3::new(mid * GAP, 1.3, 4.4)).looking_at(o + Vec3::new(mid * GAP, 0.95, 0.0), Vec3::Y),
+            Some(f) => Transform::from_translation(o + Vec3::new(f * gap, 1.6, 1.25)).looking_at(o + Vec3::new(f * gap, 1.5, 0.0), Vec3::Y),
+            None => Transform::from_translation(o + Vec3::new(mid * gap, 1.3, 4.4)).looking_at(o + Vec3::new(mid * gap, 0.95, 0.0), Vec3::Y),
         };
     }
     // `MRPG_PEOPLE_FACES=1` — вместо горожан бритые одинаковые люди со всеми вариантами лица подряд.
@@ -892,10 +1009,30 @@ fn people_showcase(mut commands: Commands, mut cams: Query<&mut Transform, With<
             let look = crate::appearance::Look { face: i as u8, beard: 4, hair: 1, ..crate::appearance::Look::PLAYER_DEFAULT };
             crate::residents::outfit(Role::Householder, 100).with_look(look)
         } else {
-            crate::residents::outfit(roles[i], 100 + i as u64 * 7 + seed * 131)
+            let o = crate::residents::outfit(roles[i], 100 + i as u64 * 7 + seed * 131);
+            // `MRPG_PEOPLE_LOOKS="причёска,борода,цвет,кожа,туника;..."` — облик по номерам (для крупных
+            // планов волос и бород): i-я запись — i-му человеку.
+            match std::env::var("MRPG_PEOPLE_LOOKS").ok().and_then(|s| s.split(';').nth(i).map(str::to_owned)) {
+                Some(e) => {
+                    let n: Vec<u8> = e.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                    let g = |k: usize, d: u8| n.get(k).copied().unwrap_or(d);
+                    let look = crate::appearance::Look { hair: g(0, 0), beard: g(1, 4), hair_color: g(2, 2), skin: g(3, 2), ..crate::appearance::Look::PLAYER_DEFAULT };
+                    let mut o = o.with_look(look);
+                    o.head = rig::HeadGear::Bare;
+                    // Пятое число — крой туники: 0 ромейская, 1 готская, 2 кафтан.
+                    match n.get(4) {
+                        Some(0) => o.tunic = rig::Tunic::Byzantine,
+                        Some(1) => o.tunic = rig::Tunic::Gothic,
+                        Some(2) => o.tunic = rig::Tunic::Kaftan,
+                        _ => {}
+                    }
+                    o
+                }
+                None => o,
+            }
         };
         commands
-            .spawn((Transform::from_translation(o + Vec3::X * (i as f32 * GAP)).with_rotation(Quat::from_rotation_y(std::f32::consts::PI)), Visibility::default()))
+            .spawn((Transform::from_translation(o + Vec3::X * (i as f32 * gap)).with_rotation(Quat::from_rotation_y(std::f32::consts::PI)), Visibility::default()))
             .with_children(|c| {
                 c.spawn((BodyRig, ShowcasePerson(i), NeedsRig(outfit), Transform::default(), Visibility::default()));
             });
@@ -1121,6 +1258,28 @@ pub(crate) struct BodyMotion {
     pub speed: f32,
     pub pitch: f32,
     pub time: f32,
+    /// В левой руке горящий факел (левая рука держит его перед собой).
+    pub torch: bool,
+}
+
+/// Где левая рука держит факел: (кулак, ось древка) в системе бойца (вперёд — −Z).
+/// Чуть впереди и левее груди, голова факела выше плеча; на ходу покачивается.
+pub(crate) fn torch_hold(m: &BodyMotion) -> (Vec3, Vec3) {
+    let eye = 1.65 - 0.6 * m.crouch;
+    let step = m.walk_phase.sin() * m.walk;
+    let grip = Vec3::new(-0.25 + 0.012 * step, eye - 0.43 - 0.012 * (m.walk_phase * 2.0).cos().abs() * m.walk, -0.3);
+    let axis = Vec3::new(-0.08 + 0.02 * step, 1.0, -0.26).normalize();
+    (grip, axis)
+}
+
+impl RemoteActor {
+    pub(crate) fn holds_torch(&self) -> bool {
+        crate::torch::holds_torch(&self.gear)
+    }
+    /// Движение тела для позы (как в `animate_remote`).
+    pub(crate) fn motion(&self, now: f32) -> BodyMotion {
+        BodyMotion { crouch: self.crouch, walk_phase: self.walk_phase, walk: self.walk, speed: self.speed, pitch: self.pitch, time: now + self.id as f32, torch: self.holds_torch() }
+    }
 }
 
 /// Щит на руке: в стойке — перед собой, иначе — у левого бока. Плавно из `from` (доля `k`).
@@ -1163,8 +1322,10 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
     // Меч и щит ставятся как раньше (по ним считается бой), руки тянутся к ним.
     let mut sword_tf = Transform::from_translation(Vec3::Y * (eye - 0.25) + aim * hilt).with_rotation(Quat::from_rotation_arc(Vec3::Y, aim * dir));
     let (right, left) = weapon_grips(fighter.weapon);
+    // Факел в левой руке (если она не на древке и не со щитом).
+    let torch_l = (m.torch && left.is_none() && shield_tf.is_none()).then(|| torch_hold(m));
     // Без оружия и без щита левый кулак тоже поднят (стойка кулачного бойца).
-    let fist_l = (fighter.weapon == WeaponKind::Fists && shield_tf.is_none()).then(|| {
+    let fist_l = (fighter.weapon == WeaponKind::Fists && shield_tf.is_none() && torch_l.is_none()).then(|| {
         let guard = matches!(fighter.action, Action::Windup { .. } | Action::Strike { .. } | Action::Recovery { .. });
         Vec3::Y * (eye - 0.25) + aim * if guard { Vec3::new(-0.16, -0.08, -0.28) } else { Vec3::new(-0.2, -0.18, -0.3) }
     });
@@ -1178,10 +1339,12 @@ pub(crate) fn solve_fighter_body(fighter: &Fighter, hilt: Vec3, dir: Vec3, m: &B
         lean,
         time: m.time,
         right_grip: Some(sword_tf.transform_point(right)),
-        left_grip: left.map(|l| sword_tf.transform_point(l)).or(shield_tf.map(|s| s.transform_point(SHIELD_GRIP))).or(fist_l),
+        left_grip: left.map(|l| sword_tf.transform_point(l)).or(shield_tf.map(|s| s.transform_point(SHIELD_GRIP))).or(torch_l.map(|t| t.0)).or(fist_l),
         // Кулак обхватывает рукоять/древко по оси оружия, щит — за горизонтальную ручку.
         right_axis: Some(sword_tf.rotation * Vec3::Y),
-        left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
+        left_axis: if left.is_some() { Some(sword_tf.rotation * Vec3::Y) } else { shield_tf.map(|s| s.rotation * Vec3::NEG_X).or(torch_l.map(|t| t.1)).or(fist_l.map(|_| aim * Vec3::new(0.15, 0.25, -1.0).normalize())) },
+        sit: 0.0,
+        foot_rest: 0.0,
     };
     let mut solved = rig::solve_pose(&input);
     // Если руки не дотягиваются до рукояти, меч придвигается к ним (только внешний вид,
@@ -1253,7 +1416,7 @@ fn animate_remote(
         let crouch_target = if r.crouching { 1.0 } else { 0.0 };
         r.crouch += (crouch_target - r.crouch) * (1.0 - (-10.0 * dt).exp());
 
-        let (want_hilt, want_dir) = combat::weapon_pose(&r.fighter.action, r.fighter.weapon, now);
+        let (want_hilt, want_dir) = combat::shown_weapon_pose(&r.fighter.action, r.fighter.weapon, r.fighter.has_shield, now);
         // Сглаживаем смену фаз (комбо, отбитый удар, снимок сервера пришёл с опозданием).
         let k = 1.0 - (-30.0 * dt).exp();
         let (hilt, dir) = match r.weapon_smooth {
@@ -1287,7 +1450,7 @@ fn animate_remote(
             *shield = shield_pose(&r.fighter.action, r.crouch, *shield, t * 1.5);
             shield_tf = Some(*shield);
         }
-        let motion = BodyMotion { crouch: r.crouch, walk_phase: r.walk_phase, walk: r.walk, speed: r.speed, pitch: r.pitch, time: now + r.id as f32 };
+        let motion = r.motion(now);
         let (solved_pose, sword_tf) = solve_fighter_body(&r.fighter, hilt, dir, &motion, shield_tf, now);
         if let Some(e) = rig_entity
             && let Ok(mut pose) = rigs.get_mut(e)

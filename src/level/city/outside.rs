@@ -17,7 +17,9 @@ use terrain::{balka_x, ground_y};
 
 pub(crate) mod mines;
 pub(crate) mod fishing;
+pub(crate) mod highlands;
 pub(crate) mod village;
+pub(crate) mod vineyard;
 
 const ROAD_W: f32 = 4.0;
 
@@ -26,10 +28,8 @@ fn g(x: f32, z: f32) -> Vec3 {
 }
 
 pub fn outside(b: &mut Builder) {
+    // Дороги и тропы рисует сама земля по карте дорог (`level::roads`), здесь их не строим.
     let roads = roads();
-    for r in &roads {
-        road(b, r);
-    }
     milestone(b);
     necropolis(b, &roads);
     kleros(b);
@@ -45,14 +45,62 @@ pub fn outside(b: &mut Builder) {
     mines::mines(b);
     fishing::fishing_hut(b);
     wilderness(b, &roads);
+    highlands::highlands(b, &roads);
     // Село — последним: его усадьба на продажу идёт в конце списка (сохранения не сдвигаются).
     village::village(b);
+    // Камни на дне — после всего: свой счётчик, остальная раскладка не сдвигается.
+    sea_rocks(b);
+}
+
+/// Валуны и плиты под водой у берега: там, где дно скальное (та же формула грунта, что
+/// в шейдере дна, `seabed::ground_mix`), — гряды глыб, на гальке — редкие одиночные камни.
+/// Крупные непроходимы и для пловца.
+fn sea_rocks(b: &mut Builder) {
+    let mut rng = Rng::new(7193);
+    let step = 4.5;
+    let mut z = -terrain::WORLD_HALF + 4.0;
+    while z < terrain::WORLD_HALF - 4.0 {
+        let mut x = -terrain::WORLD_HALF + 4.0;
+        while x < terrain::WORLD_HALF - 4.0 {
+            let p = Vec2::new(x + rng.range(-1.8, 1.8), z + rng.range(-1.8, 1.8));
+            x += step;
+            let (roll, size) = (rng.f(), rng.f());
+            let Some((g, depth)) = crate::seabed::ground_at(p.x, p.y) else { continue };
+            if !(0.7..11.0).contains(&depth) || terrain::port_ground(p.x, p.y) {
+                continue;
+            }
+            let s = if g.rock > 0.5 && roll < 0.16 {
+                0.6 + size * size * 2.0
+            } else if g.sand < 0.4 && roll < 0.012 {
+                0.35 + size * 0.6
+            } else {
+                continue;
+            };
+            b.at(p.x, p.y);
+            for k in 0..1 + rng.int(3) {
+                let off = if k == 0 { Vec2::ZERO } else { Vec2::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * s * 1.1 };
+                let h = s * if k == 0 { 1.0 } else { rng.range(0.3, 0.6) };
+                let q = p + off;
+                if !crate::water::is_water(q.x, q.y) {
+                    continue;
+                }
+                let c = Vec3::new(q.x, ground_y(q.x, q.y) - h * 0.15, q.y);
+                b.plant(PlantKind::Rock, c, h, rng.range(0.0, TAU), rng.int(64) as u32);
+                if h > 0.8 {
+                    let r = h * 0.4;
+                    b.invisible.push(Aabb::new(Vec3::new(c.x - r, c.y - 0.3, c.z - r), Vec3::new(c.x + r, c.y + h * 0.3, c.z + r)));
+                }
+            }
+        }
+        z += step;
+    }
 }
 
 // ---------------- дороги ----------------
 
 /// Дороги: от главных ворот — на запад к готам и на юг к кочевникам (мимо родника);
-/// от южных ворот — через некрополь, вдоль бухты, к аланам.
+/// от южных ворот — через некрополь, по плато над бухтой и вокруг её вершины к аланам;
+/// от некрополя — к карнизу над бухтой и по нему вниз, в порт.
 pub fn roads() -> Vec<Vec<Vec2>> {
     let gx = main_gate_x();
     let sx = south_gate_x();
@@ -61,12 +109,31 @@ pub fn roads() -> Vec<Vec<Vec2>> {
     let mut all = vec![
         vec![v(gx, 183.4), v(gx, 200.0), v(-110.0, 262.0), fork, v(-200.0, 420.0), v(-330.0, 482.0), v(GOTH_VILLAGE.x + 24.0, GOTH_VILLAGE.z + 2.0)],
         vec![fork, v(-20.0, 455.0), v(30.0, 506.0), v(balka_x(548.0), 548.0), v(120.0, 600.0), v(STEPPE_CAMP.x - 20.0, STEPPE_CAMP.z - 4.0)],
-        vec![v(sx, 183.4), v(sx, 200.0), v(185.0, 240.0), v(205.0, 300.0), v(260.0, 400.0), v(330.0, 478.0), v(420.0, 600.0), v(ALAN_CAMP.x - 19.0, ALAN_CAMP.z - 8.0)],
+        vec![v(sx, 183.4), v(sx, 200.0), v(185.0, 240.0), v(205.0, 300.0), v(200.0, 400.0), v(200.0, 530.0), v(228.0, 600.0), v(275.0, 630.0), v(340.0, 648.0), v(420.0, 668.0), v(ALAN_CAMP.x - 19.0, ALAN_CAMP.z - 8.0)],
+        port_road(),
     ];
     // Тропы к руднику и к стану углежогов.
     all.extend(mines::mine_roads());
     all.extend(village::village_roads());
+    // Тропы в горы.
+    all.extend(highlands::trail_links());
+    all.extend(highlands::trails().iter().cloned());
     all
+}
+
+/// Дорога в порт: от южных ворот к началу карниза и по нему вниз, до набережной.
+pub fn port_road() -> Vec<Vec2> {
+    let v = Vec2::new;
+    let x = terrain::DESCENT_X;
+    let mut pts = vec![v(south_gate_x(), 200.0), v(205.0, 197.0), v(x - 8.0, 202.0), v(x, 214.0)];
+    let mut z = 240.0;
+    while z < terrain::DESCENT_Z.1 + 14.0 {
+        pts.push(v(x, z));
+        z += 24.0;
+    }
+    pts.push(v(x + 6.0, terrain::DESCENT_Z.1 + 22.0));
+    pts.push(v(terrain::PORT_X.0 + 6.0, terrain::DESCENT_Z.1 + 34.0));
+    pts
 }
 
 fn seg_distance(p: Vec2, a: Vec2, c: Vec2) -> f32 {
@@ -84,26 +151,21 @@ fn road_distance(roads: &[Vec<Vec2>], p: Vec2) -> f32 {
     roads.iter().flat_map(|r| r.windows(2).map(move |w| seg_distance(p, w[0], w[1]))).fold(f32::MAX, f32::min)
 }
 
-/// Грунтовая дорога, лежащая по рельефу (без коллизии — по ней идут по земле).
-fn road(b: &mut Builder, pts: &[Vec2]) {
-    let lift = |p: Vec2| Vec3::new(p.x, ground_y(p.x, p.y) + 0.1, p.y);
-    for w in pts.windows(2) {
-        let (a, c) = (w[0], w[1]);
-        let len = a.distance(c);
-        let n = (len / 4.0).ceil() as usize;
-        let dir = (c - a) / len;
-        let side = Vec2::new(-dir.y, dir.x) * (ROAD_W / 2.0);
-        for k in 0..n {
-            let p0 = a + (c - a) * (k as f32 / n as f32);
-            let p1 = a + (c - a) * ((k + 1) as f32 / n as f32);
-            b.at(p0.x, p0.y);
-            b.mesh(Mat::Earth).quad([lift(p0 - side), lift(p1 - side), lift(p1 + side), lift(p0 + side)], Vec3::Y);
-        }
-    }
-    for p in &pts[1..pts.len() - 1] {
-        b.at(p.x, p.y);
-        b.mesh(Mat::Earth).disc(lift(*p) - Vec3::Y * 0.01, ROAD_W / 2.0, 12, true);
-    }
+/// Все дороги и тропы для карты дорог (`level::roads`): тележные грунтовки, горные тропы
+/// и тропинки рудника.
+pub fn road_specs() -> Vec<crate::level::roads::RoadSpec> {
+    use crate::level::roads::{RoadKind, RoadSpec};
+    let trails: Vec<Vec<Vec2>> = highlands::trails().iter().cloned().chain(highlands::trail_links()).collect();
+    let mut out: Vec<RoadSpec> = roads()
+        .into_iter()
+        .map(|pts| {
+            let trail = trails.contains(&pts);
+            RoadSpec { pts, half: if trail { highlands::TRAIL_W / 2.0 } else { ROAD_W / 2.0 }, kind: if trail { RoadKind::Trail } else { RoadKind::Cart } }
+        })
+        .collect();
+    out.extend(mines::footpaths().into_iter().map(|(pts, w)| RoadSpec { pts, half: w / 2.0, kind: RoadKind::Footpath }));
+    out.extend(fishing::paths().into_iter().map(|(pts, w)| RoadSpec { pts, half: w / 2.0, kind: RoadKind::Trail }));
+    out
 }
 
 /// Мильный столб у главных ворот (римский обычай: «от Херсона — миля первая»).
@@ -122,11 +184,85 @@ fn terrace(b: &mut Builder, r: Rect, mat: Mat) -> f32 {
     let (lo, y) = terrace_levels(r);
     b.at(r.cx(), r.cz());
     b.solid([r.x0, lo - 0.8, r.z0], [r.x1, y, r.z1], mat);
-    // Ступени вокруг, чтобы на террасу можно было подняться с любой стороны.
-    let levels = (((y - lo) / 0.4).ceil() as usize).saturating_sub(1).min(5);
-    for i in 1..=levels {
-        let e = 0.6 * i as f32;
-        b.solid([r.x0 - e, lo - 0.8, r.z0 - e], [r.x1 + e, y - 0.4 * i as f32, r.z1 + e], mat);
+    // Площадка — утоптанная земля, а не каменный пол.
+    b.decor([r.x0 + 0.02, y - 0.05, r.z0 + 0.02], [r.x1 - 0.02, y + 0.012, r.z1 - 0.02], Mat::Earth);
+    // Склон вокруг — земляная насыпь откосом (как подсыпают двор на склоне), под кромкой —
+    // полоса бутовой кладки в ладонь. Раньше вокруг шли каменные ступени уступами, и дом на
+    // склоне стоял на пирамиде. Для ходьбы — мелкие невидимые ступени по линии откоса.
+    const LIP: f32 = 0.15;
+    const SLOPE: f32 = 0.67;
+    let n = ((y - LIP - lo) / 0.1).ceil().clamp(0.0, 40.0) as usize;
+    for i in 1..=n {
+        let e = 0.15 * i as f32;
+        b.invisible.push(Aabb::new(Vec3::new(r.x0 - e, lo - 0.8, r.z0 - e), Vec3::new(r.x1 + e, y - LIP - 0.1 * (i - 1) as f32, r.z1 + e)));
+    }
+    // Кольцо по краю площадки: точка на кромке и наружная нормаль; на углах нормаль
+    // поворачивается веером, и откос обходит угол конусом.
+    let mut ring: Vec<(Vec3, Vec3)> = Vec::new();
+    let corners = [(Vec2::new(r.x0, r.z0), -FRAC_PI_2 - FRAC_PI_2), (Vec2::new(r.x1, r.z0), -FRAC_PI_2), (Vec2::new(r.x1, r.z1), 0.0), (Vec2::new(r.x0, r.z1), FRAC_PI_2)];
+    for k in 0..4 {
+        let (c, a0) = corners[k];
+        for j in 0..=4 {
+            let a = a0 + FRAC_PI_2 * j as f32 / 4.0;
+            ring.push((Vec3::new(c.x, y - LIP, c.y), Vec3::new(a.cos(), 0.0, a.sin())));
+        }
+        let (c1, _) = corners[(k + 1) % 4];
+        let len = c.distance(c1);
+        let steps = (len / 0.6).ceil().max(1.0) as usize;
+        let dir = Vec3::new(c1.x - c.x, 0.0, c1.y - c.y) / len;
+        let out = Vec3::new(dir.z, 0.0, -dir.x);
+        for j in 1..steps {
+            let q = Vec3::new(c.x, y - LIP, c.y) + dir * (len * j as f32 / steps as f32);
+            ring.push((q, out));
+        }
+    }
+    // Нижний край откоса — там, где его линия уходит в землю.
+    let foot = |p: Vec3, n: Vec3| -> Vec3 {
+        let mut e = 0.0;
+        while e < 4.0 {
+            let q = p + n * e;
+            let line = p.y - e * SLOPE;
+            if line <= ground_y(q.x, q.z) - 0.04 {
+                return Vec3::new(q.x, ground_y(q.x, q.z) - 0.04, q.z);
+            }
+            e += 0.15;
+        }
+        let q = p + n * 4.0;
+        Vec3::new(q.x, ground_y(q.x, q.z) - 0.04, q.z)
+    };
+    let rows: Vec<(Vec3, Vec3, Vec3)> = ring.iter().map(|&(p, n)| { let f = foot(p, n); (p, Vec3::new(f.x, f.y.min(p.y), f.z), n) }).collect();
+    let m = b.mesh(Mat::Terrain);
+    let count = rows.len();
+    for i in 0..count {
+        let (a0, a1, na) = rows[i];
+        let (b0, b1, nb) = rows[(i + 1) % count];
+        // Где земля и так у кромки (верх по склону), откоса нет.
+        if a0.y - a1.y < 0.03 && b0.y - b1.y < 0.03 {
+            continue;
+        }
+        let up_a = (Vec3::Y + na * SLOPE).normalize();
+        let up_b = (Vec3::Y + nb * SLOPE).normalize();
+        let ids = [
+            m.vert(a0, up_a, Vec2::new(a0.x, a0.z)),
+            m.vert(b0, up_b, Vec2::new(b0.x, b0.z)),
+            m.vert(b1, up_b.lerp(Vec3::Y, 0.5).normalize(), Vec2::new(b1.x, b1.z)),
+            m.vert(a1, up_a.lerp(Vec3::Y, 0.5).normalize(), Vec2::new(a1.x, a1.z)),
+        ];
+        // Обход — против часовой, если смотреть сверху-снаружи (на углах верхние точки совпадают —
+        // один из треугольников вырожден, другой даёт конус).
+        let pos = [a0, b0, b1, a1];
+        let out = na + nb + Vec3::Y;
+        for [i0, i1, i2] in [[0usize, 1, 2], [0, 2, 3]] {
+            let face = (pos[i1] - pos[i0]).cross(pos[i2] - pos[i0]);
+            if face.length_squared() < 1e-8 {
+                continue;
+            }
+            if face.dot(out) > 0.0 {
+                m.index_tri(ids[i0], ids[i1], ids[i2]);
+            } else {
+                m.index_tri(ids[i0], ids[i2], ids[i1]);
+            }
+        }
     }
     y
 }
@@ -167,29 +303,126 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
     let mut under = crate::level::geom::MeshBuilder::default();
     under.gable_roof_slopes(Vec2::new(ro.x0, ro.z0), Vec2::new(ro.x1, ro.z1), e - 0.25, top - 0.25, ridge_x);
     b.mesh(Mat::Thatch).append(under.flipped());
-    // Толстый срез кровли по свесу и конёк, прижатый жердями (по ним тоже можно ступить).
+    // Кровля — толстый пласт камыша, а не лист: торцы над фронтонами закрыты срезом снопов,
+    // по свесу — округлый валик, конёк — толстый жгут, прижатый жердями (по ним можно ступить).
+    let th = 0.25;
+    {
+        let m = b.mesh(Mat::Thatch);
+        let (lo, hi, c) = if ridge_x { (ro.z0, ro.z1, r.cz()) } else { (ro.x0, ro.x1, r.cx()) };
+        let (e0, e1) = if ridge_x { (ro.x0, ro.x1) } else { (ro.z0, ro.z1) };
+        let pt = |along: f32, across: f32, y: f32| if ridge_x { Vec3::new(along, y, across) } else { Vec3::new(across, y, along) };
+        for (end, sgn) in [(e0, -1.0f32), (e1, 1.0)] {
+            let out = pt(sgn, 0.0, 0.0) - pt(0.0, 0.0, 0.0);
+            for side in [lo, hi] {
+                m.quad([pt(end, side, e), pt(end, c, top), pt(end, c, top - th), pt(end, side, e - th)], out);
+            }
+        }
+    }
     b.roof(Mat::Thatch, |m| {
         if ridge_x {
             for z in [ro.z0, ro.z1] {
-                m.beam(Vec3::new(ro.x0, e - 0.12, z), Vec3::new(ro.x1, e - 0.12, z), 0.12, 0.13, Vec3::Y);
+                // Валик на сантиметр короче пласта: его торец лежал в плоскости среза снопов.
+                m.ridge_pipe(Vec3::new(ro.x0 + 0.01, e - 0.13, z), Vec3::new(ro.x1 - 0.01, e - 0.13, z), 0.14, 6);
+                m.beam(Vec3::new(ro.x0, e - 0.19, z), Vec3::new(ro.x1, e - 0.19, z), 0.14, 0.06, Vec3::Y);
             }
-            m.beam(Vec3::new(ro.x0, top, r.cz()), Vec3::new(ro.x1, top, r.cz()), 0.25, 0.12, Vec3::Y);
+            m.ridge_pipe(Vec3::new(ro.x0 - 0.04, top - 0.1, r.cz()), Vec3::new(ro.x1 + 0.04, top - 0.1, r.cz()), 0.26, 7);
         } else {
             for x in [ro.x0, ro.x1] {
-                m.beam(Vec3::new(x, e - 0.12, ro.z0), Vec3::new(x, e - 0.12, ro.z1), 0.12, 0.13, Vec3::Y);
+                m.ridge_pipe(Vec3::new(x, e - 0.13, ro.z0 + 0.01), Vec3::new(x, e - 0.13, ro.z1 - 0.01), 0.14, 6);
+                m.beam(Vec3::new(x, e - 0.19, ro.z0), Vec3::new(x, e - 0.19, ro.z1), 0.14, 0.06, Vec3::Y);
             }
-            m.beam(Vec3::new(r.cx(), top, ro.z0), Vec3::new(r.cx(), top, ro.z1), 0.25, 0.12, Vec3::Y);
+            m.ridge_pipe(Vec3::new(r.cx(), top - 0.1, ro.z0 - 0.04), Vec3::new(r.cx(), top - 0.1, ro.z1 + 0.04), 0.26, 7);
         }
     });
+    // Жерди-прижимы поперёк конька (каждые ~1.1 м) и стропила под свесом.
+    {
+        let m = b.mesh(Mat::Timber);
+        let len = if ridge_x { ro.w() } else { ro.d() };
+        let n = (len / 1.1).round().max(2.0) as usize;
+        let slope = Vec2::new(half + over, top - e).normalize();
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            for sgn in [-1.0f32, 1.0] {
+                // Середина лежит на жгуте конька (его верх — `top + 0.16`), концы вдавлены
+                // в камыш на скате (раньше жерди висели на 4–20 см над кровлей).
+                let (y0, y1) = (top + 0.14, top - slope.y * 0.75 - 0.02);
+                let (a, c) = if ridge_x {
+                    let x = ro.x0 + 0.15 + (len - 0.3) * t;
+                    (Vec3::new(x, y0, r.cz()), Vec3::new(x, y1, r.cz() + sgn * slope.x * 0.75))
+                } else {
+                    let z = ro.z0 + 0.15 + (len - 0.3) * t;
+                    (Vec3::new(r.cx(), y0, z), Vec3::new(r.cx() + sgn * slope.x * 0.75, y1, z))
+                };
+                m.beam_along(a, c, 0.025, 0.025, Vec3::Y);
+            }
+        }
+    }
+    // Фронтоны: толстый щит (кладка или доски) от верха стен до конька — с лица, с изнанки
+    // (раньше был один лист наружу, и изнутри в треугольнике было небо) и по скатам сверху.
+    // Верх щита — внутри пласта камыша (на 6–20 см ниже его лица): кладка не проступает
+    // полосой по кровле.
     let m = b.mesh(gable);
+    let t = 0.3;
+    let sink = |d: f32| 0.06 + 0.14 * (1.0 - d / half).max(0.0);
+    let slope_y = |d: f32| eave + rise * (1.0 - d / half).max(0.0) - sink(d);
+    let apex = top - sink(0.0);
+    let base = eave - 0.06;
     if ridge_x {
         for (x, s) in [(r.x0, -1.0f32), (r.x1, 1.0)] {
-            m.tri(Vec3::new(x, eave, r.z0), Vec3::new(x, eave, r.z1), Vec3::new(x, top, r.cz()), Vec3::X * s);
+            let xi = x - s * t;
+            m.tri(Vec3::new(x, base, r.z0), Vec3::new(x, base, r.z1), Vec3::new(x, apex, r.cz()), Vec3::X * s);
+            m.tri(Vec3::new(xi, base, r.z1), Vec3::new(xi, base, r.z0), Vec3::new(xi, apex, r.cz()), -Vec3::X * s);
+            for z in [r.z0, r.z1] {
+                m.quad([Vec3::new(x, slope_y(half), z), Vec3::new(x, apex, r.cz()), Vec3::new(xi, apex, r.cz()), Vec3::new(xi, slope_y(half), z)], Vec3::Y);
+            }
         }
     } else {
         for (z, s) in [(r.z0, -1.0f32), (r.z1, 1.0)] {
-            m.tri(Vec3::new(r.x0, eave, z), Vec3::new(r.x1, eave, z), Vec3::new(r.cx(), top, z), Vec3::Z * s);
+            let zi = z - s * t;
+            m.tri(Vec3::new(r.x0, base, z), Vec3::new(r.x1, base, z), Vec3::new(r.cx(), apex, z), Vec3::Z * s);
+            m.tri(Vec3::new(r.x1, base, zi), Vec3::new(r.x0, base, zi), Vec3::new(r.cx(), apex, zi), -Vec3::Z * s);
+            for x in [r.x0, r.x1] {
+                m.quad([Vec3::new(x, slope_y(half), z), Vec3::new(r.cx(), apex, z), Vec3::new(r.cx(), apex, zi), Vec3::new(x, slope_y(half), zi)], Vec3::Y);
+            }
         }
+    }
+    // Изнутри — стропила-жерди под пластом камыша (через ~0,9 м) и конёк-прогон: без них
+    // потолок читался гладкой доской.
+    let len = if ridge_x { r.w() } else { r.d() };
+    let nraf = ((len - 0.8) / 0.9).round().max(1.0) as usize;
+    let under_y = |d: f32| top - 0.25 - rise * d / half;
+    for i in 0..=nraf {
+        let a = if ridge_x { r.x0 } else { r.z0 } + 0.4 + (len - 0.8) * i as f32 / nraf as f32;
+        for sgn in [-1.0f32, 1.0] {
+            let (d0, d1) = (half - 0.35, 0.05);
+            let at = |d: f32| {
+                let y = under_y(d) - 0.06;
+                if ridge_x { Vec3::new(a, y, r.cz() + sgn * d) } else { Vec3::new(r.cx() + sgn * d, y, a) }
+            };
+            kit::pole(b, at(d0), at(d1), 0.055);
+        }
+    }
+    // Обрешётка: тонкие жерди поперёк стропил через ~0,32 м — к ним привязан камыш. Снизу
+    // видны ряды жердей и между ними — комли снопов, а не сплошной гладкий пласт.
+    let span = if ridge_x { (r.x0 + 0.12, r.x1 - 0.12) } else { (r.z0 + 0.12, r.z1 - 0.12) };
+    let nlath = ((half - 0.35) / 0.32).floor().max(1.0) as usize;
+    for i in 0..=nlath {
+        let d = 0.2 + (half - 0.55) * i as f32 / nlath as f32;
+        for sgn in [-1.0f32, 1.0] {
+            let y = under_y(d) - 0.025;
+            let (a, c) = if ridge_x {
+                (Vec3::new(span.0, y, r.cz() + sgn * d), Vec3::new(span.1, y, r.cz() + sgn * d))
+            } else {
+                (Vec3::new(r.cx() + sgn * d, y, span.0), Vec3::new(r.cx() + sgn * d, y, span.1))
+            };
+            kit::pole(b, a, c, 0.022);
+        }
+    }
+    let ry = top - 0.25 - 0.11;
+    if ridge_x {
+        kit::pole(b, Vec3::new(r.x0 + 0.1, ry, r.cz()), Vec3::new(r.x1 - 0.1, ry, r.cz()), 0.09);
+    } else {
+        kit::pole(b, Vec3::new(r.cx(), ry, r.z0 + 0.1), Vec3::new(r.cx(), ry, r.z1 - 0.1), 0.09);
     }
 }
 
@@ -199,8 +432,8 @@ pub fn thatch_roof(b: &mut Builder, r: Rect, eave: f32, rise: f32, ridge_x: bool
 /// крестами, известняковые саркофаги, склепы с дромосом, маленькая поминальная церковь.
 fn necropolis(b: &mut Builder, roads: &[Vec<Vec2>]) {
     let c = Vec2::new(NECROPOLIS.x, NECROPOLIS.z);
-    let area = Rect::new(166.0, 206.0, 290.0, 300.0);
-    let chapel_c = Vec2::new(245.0, 268.0);
+    let area = Rect::new(160.0, 206.0, 219.0, 330.0);
+    let chapel_c = Vec2::new(208.0, 232.0);
     memorial_chapel(b, chapel_c);
     let mut rng = Rng::new(510);
     let mut z = area.z0 + 1.5;
@@ -245,10 +478,16 @@ fn stele(b: &mut Builder, p: Vec3, cross: bool) {
 
 /// Плитовая могила: перекрыта известняковыми плитами, обложена камнем; стела — в головах (на западе).
 fn slab_grave(b: &mut Builder, p: Vec2, rng: &mut Rng) {
-    let y = ground_y(p.x, p.y);
+    // На склоне — по верхнему углу (иначе рельеф проступал сквозь обкладку), а обкладка
+    // уходит в землю ниже нижнего угла.
+    let corners = [(-1.15f32, -0.5f32), (1.15, -0.5), (-1.15, 0.5), (1.15, 0.5), (0.0, 0.0)].map(|(dx, dz)| ground_y(p.x + dx, p.y + dz));
+    let y = corners.iter().copied().fold(f32::MIN, f32::max);
+    let low = corners.iter().copied().fold(f32::MAX, f32::min);
     let base = Vec3::new(p.x, y, p.y);
     let m = b.mesh(Mat::Rubble);
-    m.cuboid(base + Vec3::new(-1.15, -0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
+    m.cuboid(base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.12, 0.5));
+    // Твердь под плитами: по могиле можно пройти, и трава не прорастает сквозь камень.
+    kit::hidden(b, base + Vec3::new(-1.15, (low - y) - 0.3, -0.5), base + Vec3::new(1.15, 0.2, 0.5));
     let m = b.mesh(Mat::Limestone);
     let n = 3;
     for k in 0..n {
@@ -285,9 +524,13 @@ fn sarcophagus(b: &mut Builder, p: Vec2, rng: &mut Rng) {
 fn crypt(b: &mut Builder, p: Vec2) {
     let y = ground_y(p.x, p.y);
     let base = Vec3::new(p.x, y, p.y);
-    b.solid([p.x - 1.6, y - 0.6, p.y - 1.3], [p.x + 1.2, y + 1.2, p.y + 1.3], Mat::Rubble);
+    // Камера — под холмиком, снаружи её не видно; раньше бутовый короб углами торчал
+    // из холмика. Опора для ног — невидимый короб целиком внутри холмика.
+    kit::hidden(b, Vec3::new(p.x - 1.4, y - 0.6, p.y - 1.0), Vec3::new(p.x + 1.0, y + 0.7, p.y + 1.0));
     // Невысокий земляной холмик над камерой.
-    let mound = [(2.6, -0.3), (2.3, 0.2), (1.8, 0.75), (1.1, 1.15), (0.4, 1.32), (0.0, 1.35)];
+    // Пологий, чтобы склоны оставались травяными: у крутого холмика шейдер рельефа рисовал
+    // нижний пояс скалой, и курган выглядел валуном с травяной шапкой.
+    let mound = [(2.7, -0.3), (2.4, 0.05), (1.9, 0.4), (1.3, 0.72), (0.7, 0.92), (0.3, 0.98), (0.0, 1.0)];
     b.mesh(Mat::Terrain).lathe(base - Vec3::new(0.2, 0.0, 0.0), &mound, 14);
     // Фасад-портал с плитой-закладом.
     let f = base + Vec3::new(1.2, 0.0, 0.0);
@@ -339,26 +582,9 @@ fn memorial_chapel(b: &mut Builder, c: Vec2) {
 /// Клер — надел херсонесского земледельца: виноградники за низкими каменными оградами
 /// и усадьба с оборонительной башней, давильней, пифосами и жилым домом.
 fn kleros(b: &mut Builder) {
-    // Виноградники: участки по 40 × 28 м.
-    let mut rng = Rng::new(2050);
-    for (px, pz) in [(-262.0f32, 232.0f32), (-218.0, 232.0), (-174.0, 232.0), (-262.0, 264.0), (-218.0, 264.0)] {
-        let plot = Rect::new(px, pz, px + 40.0, pz + 28.0);
-        b.at(plot.cx(), plot.cz());
-        low_wall(b, Vec2::new(plot.x0, plot.z0), Vec2::new(plot.x1, plot.z0));
-        low_wall(b, Vec2::new(plot.x0, plot.z1), Vec2::new(plot.x1 - 4.0, plot.z1));
-        low_wall(b, Vec2::new(plot.x0, plot.z0), Vec2::new(plot.x0, plot.z1));
-        low_wall(b, Vec2::new(plot.x1, plot.z0), Vec2::new(plot.x1, plot.z1));
-        let mut z = plot.z0 + 2.0;
-        while z < plot.z1 - 1.5 {
-            let mut x = plot.x0 + 2.0;
-            while x < plot.x1 - 2.0 {
-                let x1 = (x + 9.0).min(plot.x1 - 2.0);
-                kit::vine_row(b, g(x, z), g(x1, z), rng.range(1.1, 1.4));
-                x = x1 + 1.5;
-            }
-            z += 2.4;
-        }
-    }
+    // Виноградник (участки, плантажные стенки, лозы на кольях) и давильня перед усадьбой.
+    vineyard::vineyard(b);
+    vineyard::winery_build(b);
     // Усадьба.
     let f = KLEROS_FARM;
     let y = terrace(b, kleros_yard().inset(-0.6), Mat::Rubble);
@@ -376,8 +602,8 @@ fn kleros(b: &mut Builder) {
         kit::wall_x(t, tw.x0, tw.x1, tw.z1 - 0.4, 0.8, 8.0, &[Op::Door { s: 3.6, w: 1.1, h: 2.1 }], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x0 + 0.4, 0.8, 8.0, &[], Mat::Limestone);
         kit::wall_z(t, tw.z0 + 0.8, tw.z1 - 0.8, tw.x1 - 0.4, 0.8, 8.0, &[Op::Window { s: 3.6, w: 0.5, sill: 5.0, top: 5.9 }], Mat::Limestone);
-        kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, 8.0, 0.8);
-        kit::hip_roof(t, tw.inset(-0.3), 8.0, 1.6);
+        kit::quoins(t, tw.x1 - 0.4, tw.z1 - 0.4, -1.0, -1.0, 8.0, 0.8);
+        kit::hip_roof(t, tw, 8.0, 1.6, 0.3);
         for k in 0..3 {
             kit::pithos(t, Vec3::new(2.0 + k as f32 * 1.4, 0.0, 2.3), 1.4, 0.3);
         }
@@ -397,8 +623,7 @@ fn kleros(b: &mut Builder) {
         let mut rr = Rng::new(31);
         extras(t, Rect::new(8.6, 10.6, 14.75, 15.4), L::Kitchen, &["Корзина с припасами"], &[(Role::Housewife, Vec3::new(11.5, 0.0, 12.6), Vec3::new(10.5, 0.0, 13.6))], &mut rr);
         extras(t, Rect::new(1.0, 7.5, 7.5, 9.5), L::Household, &[], &[(Role::Farmer, Vec3::new(5.0, 0.0, 8.5), Vec3::new(10.0, 0.0, 3.5))], &mut rr);
-        // Давильня, пифосы для сусла, ручная мельница, поленница.
-        kit::wine_press(t, Rect::new(9.0, 2.0, 12.0, 5.0));
+        // Пифосы для сусла, ручная мельница, поленница (давильня — за воротами, `vineyard`).
         for k in 0..4 {
             kit::pithos(t, Vec3::new(16.5 + k as f32 * 1.2, 0.0, 2.0), 1.3, 0.6);
         }
@@ -459,15 +684,13 @@ fn spring(b: &mut Builder) {
     }
 }
 
-/// Ива у воды.
+/// Ива у воды: настоящее дерево с кроной из листвы (модель лиственного дерева), а не
+/// прежние гранёные «шары» на столбе.
 fn willow(b: &mut Builder, p: Vec3, h: f32, rng: &mut Rng) {
-    b.mesh(Mat::Wood).lathe(p - Vec3::Y * 0.2, &[(0.3, 0.0), (0.22, h * 0.45), (0.12, h * 0.6)], 7);
-    for k in 0..6 {
-        let a = k as f32 / 6.0 * TAU + rng.range(0.0, 0.8);
-        let c = p + Vec3::new(a.cos() * h * 0.25, h * rng.range(0.6, 0.8), a.sin() * h * 0.25);
-        b.mesh(Mat::HerbSilver).lathe(c, &[(0.0, -h * 0.35), (h * 0.18, -h * 0.25), (h * 0.22, 0.0), (h * 0.12, h * 0.1), (0.0, h * 0.12)], 7);
+    let (yaw, v) = (rng.range(0.0, TAU), (rng.range(0.0, 3.0)) as u32);
+    if b.plant(PlantKind::Oak, p - Vec3::Y * 0.15, h * 1.35, yaw, v) {
+        kit::hidden(b, p - Vec3::new(0.3, 0.2, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3));
     }
-    kit::hidden(b, p - Vec3::new(0.3, 0.2, 0.3), p + Vec3::new(0.3, h * 0.5, 0.3));
 }
 
 // ---------------- готское селение ----------------
@@ -488,8 +711,10 @@ fn goth_village(b: &mut Builder) {
         } else {
             kit::Side::N
         };
+        b.vary(k + 2);
         goth_house(b, p, front, k, &mut rng);
     }
+    b.variant = 0;
     // Ток — мощёный круг для обмолота, у центра.
     let tp = g(c.x - 2.0, c.z - 1.0);
     b.at(tp.x, tp.z);
@@ -502,7 +727,7 @@ fn goth_village(b: &mut Builder) {
     m.cuboid(cr + Vec3::new(-0.08, 2.1, -0.6), cr + Vec3::new(0.08, 2.3, 0.6));
     kit::hidden(b, cr + Vec3::new(-0.12, -0.3, -0.12), cr + Vec3::new(0.12, 3.0, 0.12));
     // Загон.
-    let pen = Rect::new(c.x + 26.0, c.z - 8.0, c.x + 40.0, c.z + 6.0);
+    let pen = goth_pen();
     b.at(pen.cx(), pen.cz());
     low_wall(b, Vec2::new(pen.x0, pen.z0), Vec2::new(pen.x1, pen.z0));
     low_wall(b, Vec2::new(pen.x1, pen.z0), Vec2::new(pen.x1, pen.z1));
@@ -512,6 +737,13 @@ fn goth_village(b: &mut Builder) {
     let hay = g(pen.x1 - 3.0, pen.z1 - 3.0);
     b.roof(Mat::Thatch, |m| m.lathe(hay - Vec3::Y * 0.2, &[(1.3, 0.0), (1.4, 0.8), (1.0, 1.8), (0.0, 2.4)], 10));
     kit::hidden(b, hay - Vec3::new(1.0, 0.2, 1.0), hay + Vec3::new(1.0, 2.0, 1.0));
+}
+
+/// Загон готов — к югу от въезда: прежде он стоял прямо на дороге в селение, и дорога
+/// проходила сквозь его ограду.
+pub(crate) fn goth_pen() -> Rect {
+    let c = GOTH_VILLAGE;
+    Rect::new(c.x + 26.0, c.z - 24.0, c.x + 40.0, c.z - 10.0)
 }
 
 fn goth_house(b: &mut Builder, p: Vec2, front: kit::Side, k: usize, rng: &mut Rng) {
@@ -524,19 +756,13 @@ fn goth_house(b: &mut Builder, p: Vec2, front: kit::Side, k: usize, rng: &mut Rn
     let seed = rng.int(1000) as u32;
     b.placed(Vec3::new(p.x, y, p.y), move |t| {
         let mut rng = Rng::new(seed);
-        let r = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
-        let h = 2.3;
-        let wt = 0.65;
-        let door = [Op::Door { s: 0.0, w: 1.1, h: 1.9 }];
-        let none: [Op; 0] = [];
-        let ops = |s: kit::Side| -> &[Op] { if s == front { &door } else { &none } };
-        kit::wall_x(t, r.x0, r.x1, r.z0 + wt / 2.0, wt, h, ops(kit::Side::N), Mat::Rubble);
-        kit::wall_x(t, r.x0, r.x1, r.z1 - wt / 2.0, wt, h, ops(kit::Side::S), Mat::Rubble);
-        kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x0 + wt / 2.0, wt, h, ops(kit::Side::W), Mat::Rubble);
-        kit::wall_z(t, r.z0 + wt, r.z1 - wt, r.x1 - wt / 2.0, wt, h, ops(kit::Side::E), Mat::Rubble);
-        // Конёк — вдоль длинной стороны.
-        thatch_roof(t, r, h, 1.9, along_x, 0.6, Mat::Rubble);
-        t.decor([r.x0 + wt, 0.0, r.z0 + wt], [r.x1 - wt, 0.03, r.z1 - wt], Mat::Earth);
+        // Пресет мазанки: дверь на улицу, конёк вдоль длинной стороны; у каждого двора — оконце
+        // со своей стороны (сбоку от двери или в задней стене).
+        let rear = match front { kit::Side::N => kit::Side::S, kit::Side::S => kit::Side::N, kit::Side::W => kit::Side::E, kit::Side::E => kit::Side::W };
+        let win = if seed % 2 == 0 { (front, 1.6) } else { (rear, -0.6) };
+        let c = super::presets::Cottage { wt: 0.65, ridge_x: along_x, over: 0.6, door: (front, 0.0, 1.1), windows: [Some(win), None, None], ..super::presets::Cottage::new(w, d) };
+        super::presets::stone_cottage(t, &c);
+        let (r, h, wt) = (c.rect(), c.wall_h, c.wt);
         // Внутри: очаг в центре, лежанка у дальней стены, пифос, ткацкий станок или жернов.
         let back = -front.out() * (if along_x { d } else { w } / 2.0 - wt - 0.6);
         kit::hearth(t, Vec3::new(0.0, 0.0, 0.0) + front.out() * 0.3);
@@ -597,40 +823,231 @@ fn steppe_camp(b: &mut Builder) {
 }
 
 /// Юрта: решётчатая стена и купол из войлока на жердях, дверной проём на `door_yaw`.
+/// Войлок не гладкий цилиндр: стенные полотнища перетянуты волосяными арканами (между ними
+/// войлок выпирает), низ подогнут по земле и придавлен; купол провисает между жердями-уни,
+/// сверху крест-накрест идут арканы от тюндюка, дымовой клапан откинут. Внутри видны решётка
+/// стены (косые рейки), жерди купола и кольцо тюндюка, у двери — скатанный войлочный полог.
 fn yurt(b: &mut Builder, p: Vec2, r: f32, door_yaw: f32, rng: &mut Rng) {
     let y = [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)].iter().map(|(dx, dz)| ground_y(p.x + dx, p.y + dz)).fold(f32::MIN, f32::max);
     let base = Vec3::new(p.x, y, p.y);
     b.at(p.x, p.y);
     let wall_h = 1.6;
     let door_w = 0.55;
-    // Войлочная стена — дугой, с разрывом под дверь.
     let gap = door_w / r;
-    let wall = [(r, -0.6), (r, wall_h)];
-    b.mesh(Mat::Felt).lathe_arc(base, &wall, door_yaw + gap, door_yaw + TAU - gap, 18, false);
-    b.mesh(Mat::Felt).lathe_arc(base, &[(r - 0.08, -0.6), (r - 0.08, wall_h)], door_yaw + gap, door_yaw + TAU - gap, 18, true);
-    // Купол и дымовое кольцо (тюндюк).
-    let roof: Vec<(f32, f32)> = (0..=6).map(|k| {
-        let t = k as f32 / 6.0;
-        (r + 0.1 - t * (r - 0.45), wall_h + (1.0 - (1.0 - t).powi(2)) * r * 0.55)
-    }).collect();
-    b.roof(Mat::Felt, |m| m.lathe(base, &roof, 18));
-    b.mesh(Mat::Wood).lathe(base + Vec3::Y * (roof[6].1 - 0.05), &[(0.5, 0.0), (0.5, 0.15), (0.38, 0.15), (0.38, 0.0)], 10);
-    // Обвязка волосяными арканами.
-    for hh in [0.6, 1.3] {
-        b.mesh(Mat::Canvas).lathe_arc(base, &[(r + 0.03, hh), (r + 0.03, hh + 0.06)], door_yaw + gap, door_yaw + TAU - gap, 18, false);
+    let (a0, a1) = (door_yaw + gap, door_yaw + TAU - gap);
+    // Решётка: головок по кругу (на каждую опирается жердь купола).
+    let heads = ((TAU * r / 0.42).round() as usize).max(24);
+    let ph = rng.range(0.0, TAU);
+    let bands = [0.42f32, 1.02, 1.5];
+    // Радиус стены на угле `a` и высоте `h` (над основанием): арканы перетягивают, между ними
+    // войлок выпирает; у головок решётки чуть бугрится; полотнища немного разные.
+    let wall_r = move |a: f32, h: f32| -> f32 {
+        let mut pull = 0.0f32;
+        for bh in bands {
+            pull += (-((h - bh) / 0.12).powi(2)).exp();
+        }
+        let bulge = 0.022 * (1.0 - pull.min(1.0));
+        let lattice = 0.006 * (a * heads as f32 + ph).cos().abs();
+        let sheet = 0.012 * (a * 2.0 + ph * 1.7).sin() * (h / wall_h).min(1.0);
+        r + bulge + lattice + sheet - 0.012 * pull.min(1.0)
+    };
+    // Земля под стеной на угле `a` (относительно основания): низ войлока ложится на неё.
+    let ground_at = |a: f32, rr: f32| ground_y(p.x + a.cos() * rr, p.y + a.sin() * rr) - y;
+    let na = heads * 2;
+    let ang = move |i: usize| a0 + (a1 - a0) * i as f32 / na as f32;
+    // Стена снаружи: от земли (с подгибом войлока) до верха решётки.
+    let rows = [0.0f32, 0.04, 0.12, 0.3, 0.42, 0.56, 0.78, 1.02, 1.18, 1.36, 1.5, 1.6];
+    let low: Vec<f32> = (0..=na).map(|i| ground_at(ang(i), r).min(0.0)).collect();
+    {
+        let low = low.clone();
+        let m = b.mesh(Mat::Felt);
+        kit::grid_shell(
+            m,
+            na,
+            rows.len() - 1,
+            false,
+            &|i, j| {
+                let a = ang(i);
+                let h = rows[j];
+                // Низ: войлок подогнут и прижат к земле — край отходит наружу и ложится на неё.
+                let (hh, flare) = if j == 0 { (low[i] - 0.03, 0.07) } else if j == 1 { (low[i].max(-0.3) + 0.05, 0.035) } else { (h, 0.0) };
+                let rr = wall_r(a, h.max(0.05)) + flare;
+                base + Vec3::new(a.cos() * rr, hh, a.sin() * rr)
+            },
+            &|i, j| Vec2::new(ang(i) * r, wall_h - rows[j]),
+        );
     }
-    // Дверная рама.
+    // Изнанка стены — войлок за решёткой.
+    b.mesh(Mat::Felt).lathe_arc(base, &[(r - 0.07, -0.05), (r - 0.07, wall_h)], a0, a1, 36, true);
+    // Купол: от верха стены до тюндюка, провисает между жердями (жерди на чётных столбцах).
+    let crown_r = 0.5;
+    let crown_y = wall_h + r * 0.55;
+    let dome = move |a: f32, t: f32| -> Vec3 {
+        let rr = r + 0.09 - t * (r + 0.09 - crown_r);
+        let yy = wall_h - 0.04 + (1.0 - (1.0 - t).powf(1.6)) * (crown_y - wall_h + 0.04);
+        let sag = 0.035 * (a * heads as f32 * 0.5 + ph).sin().powi(2) * (t * (1.0 - t) * 4.0).min(1.0);
+        let n = Vec3::new(a.cos() * (crown_y - wall_h) / r, 1.0, a.sin() * (crown_y - wall_h) / r).normalize();
+        Vec3::new(a.cos() * rr, yy, a.sin() * rr) - n * sag
+    };
+    let nt = 8;
+    // Нижние полотнища купола — светлый войлок, верхнее у тюндюка — закопчённое дымом, бурое.
+    let soot_from = 6;
+    let dome_uv = move |i: usize, j: usize| {
+        let a = TAU * i as f32 / (heads * 2) as f32;
+        Vec2::new(a * r, (1.0 - j as f32 / nt as f32) * r * 0.9)
+    };
+    b.roof(Mat::Felt, |m| {
+        kit::grid_shell(m, heads * 2, soot_from, false, &|i, j| base + dome(TAU * i as f32 / (heads * 2) as f32, j as f32 / nt as f32), &dome_uv);
+    });
+    b.roof(Mat::Sacking, |m| {
+        kit::grid_shell(m, heads * 2, nt - soot_from, false, &|i, j| base + dome(TAU * i as f32 / (heads * 2) as f32, (j + soot_from) as f32 / nt as f32) * Vec3::new(1.0, 1.0, 1.0) + Vec3::Y * 0.004, &|i, j| dome_uv(i, j + soot_from));
+    });
+    // Край верхнего полотнища лежит внахлёст на нижнем.
+    {
+        let pts: Vec<Vec3> = (0..=heads * 2).map(|i| {
+            let a = TAU * i as f32 / (heads * 2) as f32;
+            let q = dome(a, soot_from as f32 / nt as f32);
+            base + q + Vec3::new(q.x, 0.0, q.z).normalize_or_zero() * 0.01 + Vec3::Y * 0.008
+        }).collect();
+        b.mesh(Mat::Sacking).beam_path(&pts, 0.03, 0.008, Vec3::Y);
+    }
+    // Узорная тканая лента по верху стены (как у кочевников — шерстяной пояс поверх войлока).
+    {
+        let (h0, h1) = (wall_h - 0.34, wall_h - 0.08);
+        let na = heads * 2;
+        let band = |i: usize, j: usize| {
+            let a = a0 + (a1 - a0) * i as f32 / na as f32;
+            let h = if j == 0 { h0 } else { h1 };
+            let rr = wall_r(a, h).max(wall_r(a, (h0 + h1) * 0.5)) + 0.014;
+            base + Vec3::new(a.cos() * rr, h, a.sin() * rr)
+        };
+        kit::grid_shell(b.mesh(Mat::Rug), na, 1, false, &band, &|i, j| Vec2::new(i as f32 * 0.2, j as f32 * 0.26));
+    }
+    // Изнанка купола (видна изнутри) — закопчённый войлок.
+    b.mesh(Mat::Felt).lathe(base, &[(crown_r + 0.55, crown_y - 0.06 - 0.55 * (crown_y - wall_h) / (r - crown_r)), (r - 0.05, wall_h - 0.05)], 24);
+    b.mesh(Mat::Felt).lathe(base, &[(crown_r + 0.02, crown_y - 0.06), (crown_r + 0.57, crown_y - 0.065 - 0.57 * (crown_y - wall_h) / (r - crown_r))], 24);
+    // Край нижнего полотнища купола: свисает на стену складкой.
+    b.mesh(Mat::Felt).lathe_arc(base, &[(r + 0.1, wall_h - 0.02), (r + 0.075, wall_h - 0.2)], 0.0, TAU, 48, false);
+    // Тюндюк — деревянное кольцо со спицами крест-накрест; поверх — откинутый клапан.
+    let crown = base + Vec3::Y * crown_y;
+    b.mesh(Mat::Timber).lathe(crown - Vec3::Y * 0.06, &[(crown_r + 0.04, 0.0), (crown_r + 0.04, 0.1), (crown_r - 0.05, 0.1), (crown_r - 0.05, 0.0), (crown_r + 0.04, 0.0)], 20);
+    for k in 0..3 {
+        let a = ph + k as f32 * PI / 3.0;
+        let d = Vec3::new(a.cos(), 0.0, a.sin()) * (crown_r - 0.04);
+        kit::rod(b, Mat::Timber, crown - d + Vec3::Y * 0.06, crown + d + Vec3::Y * 0.06, 0.025, 6);
+    }
+    // Дымовой клапан (урх) откинут на подветренную сторону: войлочный лоскут с провисом.
+    {
+        let a = ph + 0.9;
+        let (f, s) = (Vec3::new(a.cos(), 0.0, a.sin()), Vec3::new(-a.sin(), 0.0, a.cos()));
+        let hinge = crown + f * (crown_r + 0.05) + Vec3::Y * 0.04;
+        let m = b.mesh(Mat::Felt);
+        let w = crown_r + 0.2;
+        let pts = |u: f32, v: f32| hinge + s * (u * w) + f * (v * 0.75) - Vec3::Y * (v * v * 0.28 + 0.03 * (1.0 - u * u) * v);
+        let n = 4;
+        for i in 0..n {
+            for j in 0..3 {
+                let (u0, u1) = (-1.0 + 2.0 * i as f32 / n as f32, -1.0 + 2.0 * (i + 1) as f32 / n as f32);
+                let (v0, v1) = (j as f32 / 3.0, (j + 1) as f32 / 3.0);
+                m.quad([pts(u0, v0), pts(u1, v0), pts(u1, v1), pts(u0, v1)], Vec3::Y);
+                m.quad([pts(u0, v0) - Vec3::Y * 0.015, pts(u0, v1) - Vec3::Y * 0.015, pts(u1, v1) - Vec3::Y * 0.015, pts(u1, v0) - Vec3::Y * 0.015], -Vec3::Y);
+            }
+        }
+    }
+    // Волосяные арканы: три пояса по стене и восемь от тюндюка по куполу вниз (тёмные).
+    for (k, bh) in bands.into_iter().enumerate() {
+        let n = heads * 2;
+        let pts: Vec<Vec3> = (0..=n)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                let rr = wall_r(a, bh) + 0.012;
+                base + Vec3::new(a.cos() * rr, bh + 0.01 * (k as f32 - 1.0), a.sin() * rr)
+            })
+            .collect();
+        b.mesh(Mat::Leather).beam_path(&pts, 0.018, 0.014, Vec3::Y);
+    }
+    for k in 0..8 {
+        let a = ph + 0.2 + k as f32 * TAU / 8.0;
+        let pts: Vec<Vec3> = (0..=nt)
+            .map(|j| {
+                let t = j as f32 / nt as f32;
+                let q = dome(a, t);
+                let n = Vec3::new(q.x, 0.0, q.z).normalize_or_zero() * 0.3 + Vec3::Y;
+                base + q + n.normalize() * 0.012
+            })
+            .collect();
+        b.mesh(Mat::Leather).beam_path(&pts, 0.016, 0.012, Vec3::Y);
+    }
+    // Внутри: решётка-хана из косых реек и жерди-уни от каждой головки к тюндюку.
+    {
+        let ri = r - 0.11;
+        let step = (a1 - a0) / heads as f32;
+        for i in 0..heads {
+            let a = a0 + step * i as f32;
+            for (da, h0, h1) in [(step * 2.0, 0.02, wall_h - 0.05), (-step * 2.0, 0.02, wall_h - 0.05)] {
+                let ae = a + da;
+                if ae < a0 - 1e-3 || ae > a1 + 1e-3 {
+                    continue;
+                }
+                let lo = base + Vec3::new(a.cos() * ri, h0, a.sin() * ri);
+                let hi = base + Vec3::new(ae.cos() * ri, h1, ae.sin() * ri);
+                // Рейка идёт по дуге стены (иначе срезала бы угол внутрь).
+                let mid_a = (a + ae) * 0.5;
+                let mid = base + Vec3::new(mid_a.cos() * ri, (h0 + h1) * 0.5, mid_a.sin() * ri);
+                b.mesh(Mat::Wood).beam_path(&[lo, mid, hi], 0.014, 0.008, Vec3::new(mid_a.cos(), 0.0, mid_a.sin()));
+            }
+        }
+        for i in 0..heads {
+            let a = TAU * i as f32 / heads as f32 + ph * 0.0;
+            let a = a + step * 0.0;
+            let foot = base + Vec3::new(a.cos() * (r - 0.1), wall_h - 0.08, a.sin() * (r - 0.1));
+            let top = crown + Vec3::new(a.cos() * (crown_r - 0.02), -0.07, a.sin() * (crown_r - 0.02));
+            kit::rod(b, Mat::Timber, foot, top, 0.022, 5);
+        }
+    }
+    // Дверная рама и порог; над проёмом скатан войлочный полог, подвязанный арканами.
     let dir = Vec3::new(door_yaw.cos(), 0.0, door_yaw.sin());
     let side = Vec3::new(-dir.z, 0.0, dir.x);
     let dp = base + dir * r;
-    let m = b.mesh(Mat::Wood);
+    let door_h = 1.42;
     for s in [-1.0f32, 1.0] {
-        m.beam(dp + side * s * door_w - Vec3::Y * 0.6, dp + side * s * door_w + Vec3::Y * 1.5, 0.05, 0.05, dir);
+        kit::rod(b, Mat::Timber, dp + side * s * door_w - Vec3::Y * 0.3, dp + side * s * door_w + Vec3::Y * (door_h + 0.08), 0.045, 6);
     }
-    m.beam(dp - side * (door_w + 0.05) + Vec3::Y * 1.5, dp + side * (door_w + 0.05) + Vec3::Y * 1.5, 0.05, 0.07, Vec3::Y);
-    // Пол — войлочные кошмы; очаг в центре.
-    b.mesh(Mat::Felt).disc(base + Vec3::Y * 0.04, r - 0.1, 14, true);
+    b.mesh(Mat::Timber).beam_along(dp - side * (door_w + 0.08) + Vec3::Y * door_h, dp + side * (door_w + 0.08) + Vec3::Y * door_h, 0.05, 0.06, Vec3::Y);
+    b.mesh(Mat::Timber).beam_along(dp - side * (door_w + 0.06) + Vec3::Y * 0.04, dp + side * (door_w + 0.06) + Vec3::Y * 0.04, 0.06, 0.05, Vec3::Y);
+    // Стена над дверью до верха решётки.
+    b.mesh(Mat::Felt).obox(dp + Vec3::Y * ((door_h + wall_h) * 0.5 + 0.03), Vec3::new(0.035, (wall_h - door_h) * 0.5, door_w + 0.1), door_yaw);
+    let roll_c = dp + dir * 0.07 + Vec3::Y * (door_h + 0.14);
+    kit::rod(b, Mat::Felt, roll_c - side * (door_w + 0.12), roll_c + side * (door_w + 0.12), 0.085, 10);
+    // Узорный войлочный полог, подвёрнутый наполовину: висит из-под скатки до пояса.
+    {
+        let top = dp + dir * 0.1 + Vec3::Y * (door_h + 0.06);
+        let pt = |i: usize, j: usize| {
+            let (u, v) = (i as f32 / 6.0, j as f32 / 3.0);
+            top + side * ((u - 0.5) * 2.0 * (door_w + 0.06)) - Vec3::Y * (v * 0.55) + dir * (0.03 * v + 0.015 * (u * 9.0).sin() * v)
+        };
+        let uvp = |i: usize, j: usize| Vec2::new(i as f32 * 0.2, j as f32 * 0.18);
+        kit::grid_shell(b.mesh(Mat::Rug), 6, 3, false, &pt, &uvp);
+        kit::grid_shell(b.mesh(Mat::Rug), 6, 3, true, &pt, &uvp);
+    }
+    for s in [-0.6f32, 0.6] {
+        let q = roll_c + side * (s * door_w);
+        b.mesh(Mat::Rope).beam_path(&[q + Vec3::Y * 0.1 - dir * 0.05, q + dir * 0.09, q - Vec3::Y * 0.09 + dir * 0.02, q - dir * 0.08 - Vec3::Y * 0.02], 0.01, 0.01, side);
+    }
+    // Пол — кошмы внахлёст (войлок и узорные ковры); очаг в центре прямо на полу.
+    b.mesh(Mat::Felt).disc(base + Vec3::Y * 0.015, r - 0.08, 24, true);
+    for k in 0..4 {
+        let a = door_yaw + PI + (k as f32 - 1.5) * 0.95;
+        let c = base + Vec3::new(a.cos(), 0.0, a.sin()) * (r * 0.55) + Vec3::Y * (0.03 + 0.004 * k as f32);
+        let mat = if k % 2 == 0 { Mat::Felt } else { Mat::Rug };
+        b.mesh(mat).obox(c, Vec3::new(0.75, 0.008, 0.5), a + FRAC_PI_2);
+    }
+    let was_local = b.local;
+    b.local = true;
     kit::hearth(b, base + Vec3::Y * 0.02);
+    b.local = was_local;
+    // Огонь в очаге: дым уходит в тюндюк, свет — на решётку и жерди.
+    b.fire(base + Vec3::Y * 0.08, 0.2);
     if rng.chance(0.5) {
         b.loot(L::Household);
         kit::chest(b, base - dir * (r - 0.7), true);
@@ -701,23 +1118,15 @@ fn wagon(b: &mut Builder, p: Vec2, yaw: f32, covered: bool) {
 
 /// Костёр: кольцо камней, угли, огонь и свет.
 fn campfire(b: &mut Builder, p: Vec3) {
-    b.at(p.x, p.z);
-    kit::hearth(b, p);
-    let m = b.mesh(Mat::Wood);
-    for k in 0..4 {
-        let a = k as f32 / 4.0 * TAU + 0.4;
-        let d = Vec3::new(a.cos(), 0.0, a.sin());
-        m.beam(p + d * 0.45 + Vec3::Y * 0.1, p + d * 0.05 + Vec3::Y * 0.35, 0.05, 0.05, Vec3::Y);
-    }
-    b.torch(p.x, p.y + 0.55, p.z, Vec3::ZERO);
-    b.lamp(p + Vec3::Y * 1.0, Color::srgb(1.0, 0.6, 0.3), 30_000.0, 14.0);
-    // Сиденья-брёвна.
-    for k in 0..3 {
-        let a = k as f32 / 3.0 * TAU + 1.0;
+    kit::campfire(b, p, 0.85);
+    // Сиденья — брёвна с корой, на земле (концы по рельефу).
+    for k in 0..3u32 {
+        let a = k as f32 / 3.0 * TAU + 2.0;
         let c = p + Vec3::new(a.cos(), 0.0, a.sin()) * 2.6;
         let t = Vec3::new(-a.sin(), 0.0, a.cos()) * 0.9;
         let (ya, yc) = (ground_y((c - t).x, (c - t).z), ground_y((c + t).x, (c + t).z));
-        b.mesh(Mat::Wood).beam(Vec3::new((c - t).x, ya + 0.2, (c - t).z), Vec3::new((c + t).x, yc + 0.2, (c + t).z), 0.2, 0.2, Vec3::Y);
+        kit::log(b, Vec3::new((c - t).x, ya + 0.15, (c - t).z), Vec3::new((c + t).x, yc + 0.15, (c + t).z), 0.19, 0.17, (7400 + k).wrapping_add(p.x as i32 as u32));
+        kit::hidden(b, Vec3::new(c.x - 0.6, ya.min(yc), c.z - 0.6), Vec3::new(c.x + 0.6, ya.max(yc) + 0.34, c.z + 0.6));
     }
 }
 
@@ -729,11 +1138,11 @@ fn tether_line(b: &mut Builder, a: Vec2, c: Vec2) {
     for k in 0..=n {
         let p = a + (c - a) * (k as f32 / n as f32);
         let q = g(p.x, p.y);
-        b.mesh(Mat::Wood).beam(q - Vec3::Y * 0.3, q + Vec3::Y * 1.3, 0.07, 0.07, Vec3::X);
+        kit::pole(b, q - Vec3::Y * 0.3, q + Vec3::Y * 1.3, 0.07);
         kit::hidden(b, q - Vec3::new(0.1, 0.3, 0.1), q + Vec3::new(0.1, 1.3, 0.1));
         tops.push(q + Vec3::Y * 1.2);
     }
-    b.mesh(Mat::Canvas).beam_path(&tops, 0.015, 0.015, Vec3::Y);
+    b.mesh(Mat::Rope).beam_path(&tops, 0.015, 0.015, Vec3::Y);
 }
 
 // ---------------- аланы ----------------
@@ -770,10 +1179,10 @@ fn cone_tent(b: &mut Builder, p: Vec2, r: f32, door_yaw: f32) {
     // Покрышка — и крыша, и стена: внутри тесно ровно настолько, насколько она клонится.
     b.roof(Mat::Felt, |m| m.lathe_arc(base - Vec3::Y * 0.4, &[(r * 1.08, 0.0), (r, 0.4), (0.12, h)], door_yaw + gap, door_yaw + TAU - gap, 14, false));
     b.mesh(Mat::Felt).lathe_arc(base - Vec3::Y * 0.4, &[(r * 1.08 - 0.06, 0.0), (r - 0.06, 0.4), (0.06, h - 0.1)], door_yaw + gap, door_yaw + TAU - gap, 14, true);
-    let m = b.mesh(Mat::Wood);
+    let m = b.mesh(Mat::Timber);
     for k in 0..7 {
         let a = k as f32 / 7.0 * TAU;
-        m.beam(base + Vec3::new(a.cos() * r, 0.0, a.sin() * r), base + Vec3::Y * (h + 0.4) - Vec3::new(a.cos() * 0.1, 0.0, a.sin() * 0.1), 0.03, 0.03, Vec3::Y);
+        m.beam_along(base + Vec3::new(a.cos() * r, 0.0, a.sin() * r), base + Vec3::Y * (h + 0.4) - Vec3::new(a.cos() * 0.1, 0.0, a.sin() * 0.1), 0.03, 0.03, Vec3::Y);
     }
     kit::hearth(b, base);
     let n = 10;
@@ -792,15 +1201,15 @@ fn cone_tent(b: &mut Builder, p: Vec2, r: f32, door_yaw: f32) {
 
 /// Логово разбойников в балке: шалаш из жердей и веток, костровище, награбленные амфоры.
 fn brigand_camps(b: &mut Builder) {
-    for (x, z) in [(-20.0f32, 525.0f32), (232.0, 330.0)] {
+    for (x, z) in [(-20.0f32, 525.0f32), (150.0, 372.0)] {
         let p = g(x + 5.0, z + 3.0);
         b.at(p.x, p.z);
         // Шалаш: наклонные жерди на коньковой перекладине, сверху ветки.
         let (l, w) = (3.0, 1.6);
-        let m = b.mesh(Mat::Wood);
-        m.beam(p + Vec3::new(-l / 2.0, 1.6, 0.0), p + Vec3::new(l / 2.0, 1.6, 0.0), 0.05, 0.05, Vec3::Y);
+        let m = b.mesh(Mat::Timber);
+        m.beam_along(p + Vec3::new(-l / 2.0, 1.6, 0.0), p + Vec3::new(l / 2.0, 1.6, 0.0), 0.05, 0.05, Vec3::Y);
         for s in [-1.0f32, 1.0] {
-            m.beam(p + Vec3::new(s * l / 2.0, -0.2, -0.3), p + Vec3::new(s * l / 2.0, 1.7, 0.0), 0.05, 0.05, Vec3::X);
+            m.beam_along(p + Vec3::new(s * l / 2.0, -0.2, -0.3), p + Vec3::new(s * l / 2.0, 1.7, 0.0), 0.05, 0.05, Vec3::X);
         }
         let leaves = b.mesh(Mat::Conifer);
         leaves.quad([p + Vec3::new(-l / 2.0, 0.0, w), p + Vec3::new(l / 2.0, 0.0, w), p + Vec3::new(l / 2.0, 1.65, 0.0), p + Vec3::new(-l / 2.0, 1.65, 0.0)], Vec3::new(0.0, 1.0, 1.0));
@@ -816,7 +1225,8 @@ fn brigand_camps(b: &mut Builder) {
 
 // ---------------- травы ----------------
 
-/// Заросли лекарственных трав (см. [`places::herb_patches`]): у каждого вида — свой облик.
+/// Заросли лекарственных трав (см. [`places::herb_patches`]): травы — модели из Blender
+/// (tools/vegetation/blender_herbs.py, [`PlantKind::Herb`]); можжевельник и дуб — деревья.
 fn herbs(b: &mut Builder) {
     for (i, h) in places::herb_patches().iter().enumerate() {
         let mut rng = Rng::new(9000 + i as u32 * 31);
@@ -825,13 +1235,102 @@ fn herbs(b: &mut Builder) {
             "quercus" => 4,
             "juniperus" => 7,
             "rosa" => 6,
-            _ => (h.radius * h.radius * 1.2) as usize + 6,
+            // Низкие чабрец и подорожник растут ковром, их много: поодиночке в траве их не видно.
+            "thymus" | "plantago" => (h.radius * h.radius * 5.0) as usize + 20,
+            // Лёгкие стебли (тысячелистник, мак, вайда, девясил, мальва...) — по 0,3–2 тыс. треугольников.
+            "achillea" | "papaver" | "isatis" | "hyoscyamus" | "inula" | "symphytum" | "malva" => (h.radius * h.radius * 2.2) as usize + 10,
+            // Полынь — самый тяжёлый куст (~6 тыс. треугольников), а заросли у неё самые большие.
+            "artemisia" => (h.radius * h.radius * 0.9) as usize + 6,
+            // Густые кусты (шалфей, зверобой, мята, марена) — по 3–9 тыс. треугольников.
+            _ => (h.radius * h.radius * 1.2) as usize + 8,
         };
+        if matches!(h.herb, "quercus" | "juniperus") {
+            for _ in 0..n {
+                let a = rng.range(0.0, TAU);
+                let d = h.radius * rng.f().sqrt();
+                let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.02;
+                if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
+                    continue;
+                }
+                herb_plant(b, p, h.herb, 1.0, &mut rng);
+            }
+            continue;
+        }
+        // Травы растут куртинами: посередине куртины гуще и выше, к краю реже и ниже, между
+        // куртинами — редкие одиночки. Ровно рассыпанные кустики не читались как заросль.
+        let clump_r = match h.herb {
+            "thymus" | "plantago" => 0.9,
+            "rosa" => 1.4,
+            _ => 1.2,
+        };
+        // Куртины теснятся в середине заросли (на 0,6 радиуса), по ~6 кустов в каждой: при
+        // куртинах по всей площади большая заросль полыни сверху выглядела редкими кочками.
+        let per = match h.herb {
+            "thymus" | "plantago" => 12,
+            "rosa" => 2,
+            _ => 6,
+        };
+        let core = (h.radius * 0.6).max(clump_r);
+        let clumps: Vec<(Vec2, f32)> = (0..(n / per).max(2))
+            .map(|_| {
+                let a = rng.range(0.0, TAU);
+                let d = core * rng.f().sqrt();
+                (Vec2::new(a.cos() * d, a.sin() * d), clump_r * rng.range(0.7, 1.3))
+            })
+            .collect();
         for _ in 0..n {
-            let a = rng.range(0.0, TAU);
-            let d = h.radius * rng.f().sqrt();
-            let p = g(h.pos.x + a.cos() * d, h.pos.z + a.sin() * d) - Vec3::Y * 0.03;
-            herb_plant(b, p, h.herb, &mut rng);
+            let (off, k) = if rng.chance(0.12) {
+                // Одиночка где угодно в заросли.
+                let a = rng.range(0.0, TAU);
+                let d = h.radius * rng.f().sqrt();
+                (Vec2::new(a.cos() * d, a.sin() * d), rng.range(0.7, 0.9))
+            } else {
+                let (c, r) = clumps[rng.int(clumps.len())];
+                let a = rng.range(0.0, TAU);
+                // Линейное расстояние даёт плотность ~1/r: середина куртины густая.
+                let t = rng.f();
+                (c + Vec2::new(a.cos(), a.sin()) * r * t, 1.15 - 0.4 * t)
+            };
+            if off.length() > h.radius {
+                continue;
+            }
+            let p = g(h.pos.x + off.x, h.pos.z + off.y) - Vec3::Y * 0.02;
+            // По наезженной дороге травы не растут (заросли местами задевают обочину).
+            if crate::level::roads::road_edge_distance(p.x, p.z) < 0.7 {
+                continue;
+            }
+            herb_plant(b, p, h.herb, k, &mut rng);
+        }
+    }
+}
+
+/// `k` — множитель роста (середина куртины выше края).
+pub(crate) fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, k: f32, rng: &mut Rng) {
+    match herb {
+        "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
+        "quercus" => {
+            if rng.chance(0.5) {
+                kit::oak(b, p, rng.range(6.0, 9.0), rng);
+            } else {
+                kit::shrub(b, p, 1.6);
+            }
+        }
+        _ => {
+            let Some(i) = crate::level::herb_index(herb) else { return };
+            let s = rng.range(0.8, 1.15) * k;
+            let yaw = rng.range(0.0, TAU);
+            let v = rng.int(2) as u32;
+            // Подорожник большой у дорог и на выпасе раскидывает розетку до 40 см: мелкий в траве терялся.
+            let h = crate::level::HERBS[i].1 * s * match herb {
+                "rosa" => 0.9,
+                "plantago" => 1.3,
+                _ => 1.0,
+            };
+            b.plant(PlantKind::Herb, p, h, yaw, i as u32 * 2 + v);
+            if herb == "rosa" {
+                // Колючий шиповник не пройти насквозь.
+                kit::hidden(b, p - Vec3::new(0.5, 0.0, 0.5), p + Vec3::new(0.5, h * 0.8, 0.5));
+            }
         }
     }
 }
@@ -848,99 +1347,30 @@ fn stems(b: &mut Builder, p: Vec3, n: usize, h: f32, spread: f32, flower: Mat, h
     }
 }
 
+/// Кустик травы: пучок узких листьев, расходящихся от корня и поникающих на концах
+/// (раньше был гладкий гранёный «холмик»). Раскладка листьев — от положения куста.
 fn mound(b: &mut Builder, p: Vec3, r: f32, h: f32, mat: Mat) {
-    b.mesh(mat).lathe(p, &[(0.0, 0.0), (r * 0.8, 0.0), (r, h * 0.45), (r * 0.6, h * 0.9), (0.0, h)], 7);
-}
-
-/// Розетка прикорневых листьев (подорожник).
-fn rosette(b: &mut Builder, p: Vec3, r: f32, rng: &mut Rng) {
-    let m = b.mesh(Mat::HerbGreen);
-    let n = 6;
-    let a0 = rng.range(0.0, TAU);
+    let hash = |k: f32| {
+        let v = ((p.x * 12.9898 + p.z * 78.233 + k * 37.719).sin() * 43758.547).abs();
+        v - v.floor()
+    };
+    let m = b.mesh(mat);
+    let n = 11;
     for k in 0..n {
-        let a = a0 + k as f32 / n as f32 * TAU;
-        m.obox(p + Vec3::new(a.cos() * r * 0.5, 0.03, a.sin() * r * 0.5), Vec3::new(r * 0.5, 0.01, r * 0.18), a);
-    }
-}
-
-fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
-    let s = rng.range(0.75, 1.25);
-    match herb {
-        "salvia" => {
-            mound(b, p, 0.35 * s, 0.45 * s, Mat::HerbSilver);
-            stems(b, p + Vec3::Y * 0.3 * s, 5, 0.4 * s, 0.15, Mat::PetalPurple, 0.04, rng);
-        }
-        "thymus" => {
-            mound(b, p, 0.28 * s, 0.12 * s, Mat::HerbGreen);
-            b.mesh(Mat::PetalPink).lathe(p + Vec3::Y * 0.06 * s, &[(0.0, 0.0), (0.24 * s, 0.02), (0.18 * s, 0.07 * s), (0.0, 0.09 * s)], 7);
-        }
-        "hypericum" => stems(b, p, 6, 0.6 * s, 0.12, Mat::PetalYellow, 0.05, rng),
-        "hyoscyamus" => {
-            mound(b, p, 0.32 * s, 0.3 * s, Mat::HerbGreen);
-            stems(b, p, 3, 0.7 * s, 0.1, Mat::PetalYellow, 0.06, rng);
-        }
-        "juniperus" => kit::juniper(b, p, rng.range(1.2, 2.8), rng),
-        "artemisia" => {
-            mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbSilver);
-            stems(b, p, 4, 0.75 * s, 0.2, Mat::HerbSilver, 0.05, rng);
-        }
-        "achillea" => {
-            rosette(b, p, 0.18 * s, rng);
-            for _ in 0..3 {
-                let a = rng.range(0.0, TAU);
-                let top = p + Vec3::new(a.cos() * 0.08, 0.55 * s, a.sin() * 0.08);
-                b.mesh(Mat::HerbGreen).beam(p, top, 0.01, 0.01, Vec3::X);
-                b.mesh(Mat::PetalWhite).lathe(top, &[(0.0, 0.0), (0.1, 0.02), (0.09, 0.04), (0.0, 0.045)], 7);
-            }
-        }
-        "plantago" => {
-            rosette(b, p, 0.22 * s, rng);
-            stems(b, p, 3, 0.3 * s, 0.05, Mat::HerbGreen, 0.02, rng);
-        }
-        "rosa" => {
-            let h = 1.3 * s;
-            kit::shrub(b, p, h);
-            for _ in 0..10 {
-                let a = rng.range(0.0, TAU);
-                let y = rng.range(0.3, 0.9) * h;
-                let r = 0.8 * s * (1.0 - (y / h - 0.45).powi(2) * 1.6).max(0.3);
-                b.mesh(Mat::PetalPink).lathe(p + Vec3::new(a.cos() * r, y, a.sin() * r), &[(0.0, 0.0), (0.05, 0.02), (0.0, 0.04)], 5);
-            }
-            kit::hidden(b, p - Vec3::new(0.5, 0.0, 0.5), p + Vec3::new(0.5, h * 0.8, 0.5));
-        }
-        "malva" => {
-            mound(b, p, 0.25 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p, 4, 0.8 * s, 0.12, Mat::PetalPurple, 0.05, rng);
-        }
-        "papaver" => stems(b, p, 3, 0.5 * s, 0.08, Mat::PetalRed, 0.06, rng),
-        "mentha" => {
-            mound(b, p, 0.3 * s, 0.35 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.2, 4, 0.25 * s, 0.15, Mat::PetalPurple, 0.03, rng);
-        }
-        "rubia" => {
-            mound(b, p, 0.5 * s, 0.25 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.15, 5, 0.15 * s, 0.35, Mat::PetalYellow, 0.02, rng);
-        }
-        "isatis" => {
-            rosette(b, p, 0.2 * s, rng);
-            stems(b, p, 4, 1.0 * s, 0.1, Mat::PetalYellow, 0.12, rng);
-        }
-        "quercus" => {
-            if rng.chance(0.5) {
-                kit::oak(b, p, rng.range(6.0, 9.0), rng);
-            } else {
-                kit::shrub(b, p, 1.6);
-            }
-        }
-        "symphytum" => {
-            mound(b, p, 0.45 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p + Vec3::Y * 0.3, 4, 0.4 * s, 0.2, Mat::PetalPurple, 0.04, rng);
-        }
-        "inula" => {
-            mound(b, p, 0.4 * s, 0.6 * s, Mat::HerbGreen);
-            stems(b, p, 3, 1.6 * s, 0.15, Mat::PetalYellow, 0.09, rng);
-        }
-        _ => mound(b, p, 0.3 * s, 0.3 * s, Mat::HerbGreen),
+        let f = k as f32;
+        let a = (f + hash(f)) / n as f32 * TAU * 1.9;
+        let dir = Vec3::new(a.cos(), 0.0, a.sin());
+        // Внутренние листья стоят круче и выше, наружные лежат шире.
+        let out = 0.35 + 0.65 * (f / n as f32);
+        let len = r * (0.75 + 0.5 * hash(f + 20.0)) * out;
+        let top = h * (1.15 - 0.55 * out) * (0.8 + 0.4 * hash(f + 40.0));
+        let root = p + dir * (r * 0.08);
+        let mid = root + dir * (len * 0.65) + Vec3::Y * top;
+        let tip = mid + dir * (len * 0.5) - Vec3::Y * (top * 0.3);
+        let w = (r * 0.11).clamp(0.015, 0.05);
+        let up = Vec3::Y.cross(dir).cross(mid - root).normalize_or(Vec3::Y);
+        m.beam(root, mid, w, 0.006, up);
+        m.beam(mid, tip, w * 0.6, 0.005, up);
     }
 }
 
@@ -949,6 +1379,7 @@ fn herb_plant(b: &mut Builder, p: Vec3, herb: &str, rng: &mut Rng) {
 /// Шибляк и редколесье плато: можжевельник высокий, крымская сосна на гребнях,
 /// дуб пушистый ближе к предгорьям; известняковые выходы. Вокруг стен — чисто (обзор для стражи).
 fn wilderness(b: &mut Builder, roads: &[Vec<Vec2>]) {
+    let first_plant = b.plants.len();
     let mut clear: Vec<(Vec2, f32)> = vec![
         (Vec2::new(NECROPOLIS.x + 10.0, NECROPOLIS.z + 2.0), 72.0),
         (Vec2::new(-197.0, 270.0), 80.0),
@@ -963,11 +1394,23 @@ fn wilderness(b: &mut Builder, roads: &[Vec<Vec2>]) {
     for h in places::herb_patches() {
         clear.push((Vec2::new(h.pos.x, h.pos.z), h.radius + 2.0));
     }
+    // Рыбацкая хижина с причалом и подход к ней.
+    clear.push((Vec2::new(fishing::HUT.cx(), fishing::HUT.cz()), 20.0));
     clear.extend(mines::clearings());
     clear.push(village::clearing());
+    // Деревьям у стен нельзя (обзор для стражи), а низким кустам можно — с 14 м от стены.
+    let blocked_low = |p: Vec2| {
+        terrain::city_distance(p.x, p.y) < 14.0
+            || terrain::port_ground(p.x, p.y)
+            || p.x.abs() > WORLD_HALF - 12.0
+            || p.y.abs() > WORLD_HALF - 12.0
+            || ground_y(p.x, p.y) < WATER_Y + 1.2
+            || road_distance(roads, p) < ROAD_W / 2.0 + 1.5
+            || clear.iter().any(|(c, r)| p.distance(*c) < *r)
+    };
     let blocked = |p: Vec2| {
         terrain::city_distance(p.x, p.y) < 40.0
-            || p.y < 186.0 && p.x < 330.0
+            || terrain::port_ground(p.x, p.y)
             || p.x.abs() > WORLD_HALF - 12.0
             || p.y.abs() > WORLD_HALF - 12.0
             || ground_y(p.x, p.y) < WATER_Y + 1.6
@@ -975,44 +1418,226 @@ fn wilderness(b: &mut Builder, roads: &[Vec<Vec2>]) {
             || clear.iter().any(|(c, r)| p.distance(*c) < *r)
     };
     let mut rng = Rng::new(1783);
-    let step = 21.0;
+    // Зелени много: рощи сливаются в редколесье, между ними — одиночные деревья и кусты.
+    let step = 15.0;
     let mut z = -WORLD_HALF + 10.0;
     while z < WORLD_HALF {
         let mut x = -WORLD_HALF + 10.0;
         while x < WORLD_HALF {
-            let p = Vec2::new(x + rng.range(-8.0, 8.0), z + rng.range(-8.0, 8.0));
+            let p = Vec2::new(x + rng.range(-6.5, 6.5), z + rng.range(-6.5, 6.5));
             x += step;
             let density = terrain::fbm(p.x * 0.007, p.y * 0.007, 77);
-            let chance = ((density - 0.42) * 3.0).clamp(0.0, 0.85);
+            let chance = ((density - 0.34) * 2.6).clamp(0.07, 0.92);
             if !rng.chance(chance) || blocked(p) {
-                // Камни — на открытых местах.
-                if rng.chance(0.12) && !blocked(p) {
+                if blocked(p) {
+                    // Полоса у стен и у берега: только кусты, зато чаще — не голая земля.
+                    if !blocked_low(p) && rng.chance(0.45) {
+                        b.at(p.x, p.y);
+                        for _ in 0..1 + rng.int(3) {
+                            let s = p + Vec2::new(rng.range(-3.5, 3.5), rng.range(-3.5, 3.5));
+                            if !blocked_low(s) {
+                                kit::shrub(b, g(s.x, s.y) - Vec3::Y * 0.05, rng.range(0.6, 1.5));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // На открытых местах — камни и куртины кустов.
+                if rng.chance(0.11) {
                     rock(b, p, rng.range(0.5, 1.8), &mut rng);
+                } else if rng.chance(0.27) {
+                    b.at(p.x, p.y);
+                    for _ in 0..1 + rng.int(2) {
+                        let s = p + Vec2::new(rng.range(-2.5, 2.5), rng.range(-2.5, 2.5));
+                        if !blocked(s) {
+                            kit::shrub(b, g(s.x, s.y) - Vec3::Y * 0.05, rng.range(0.7, 1.8));
+                        }
+                    }
                 }
                 continue;
             }
             b.at(p.x, p.y);
-            let q = g(p.x, p.y) - Vec3::Y * 0.1;
             let up = ((p.y - 300.0) / 400.0).clamp(0.0, 1.0);
-            let roll = rng.f();
-            // На самом плато сосна редка (крымская сосна — дерево гор), больше можжевельника,
-            // дуба пушистого и диких груш (их изображает тот же лиственный вид).
-            if roll < 0.55 - up * 0.3 {
-                kit::juniper(b, q, rng.range(2.0, 4.5), &mut rng);
-            } else if roll < 0.64 - up * 0.1 {
-                kit::pine(b, q, rng.range(7.0, 12.0), &mut rng);
-            } else {
-                kit::oak(b, q, rng.range(6.0, 10.0), &mut rng);
+            // В густой роще деревья стоят по два-три.
+            let grove = density > 0.55;
+            let trees = if grove { 3 + rng.int(3) } else if density > 0.48 { 2 + rng.int(2) } else { 1 + rng.chance(0.25) as usize };
+            for k in 0..trees {
+                let tp = if k == 0 { p } else { p + Vec2::new(rng.range(-7.0, 7.0), rng.range(-7.0, 7.0)) };
+                if k > 0 && (blocked(tp) || tp.distance(p) < 2.5) {
+                    continue;
+                }
+                let q = g(tp.x, tp.y) - Vec3::Y * 0.1;
+                let roll = rng.f();
+                // На самом плато сосна редка (крымская сосна — дерево гор), больше можжевельника,
+                // дуба пушистого и диких груш (их изображает тот же лиственный вид).
+                if grove && roll > 0.9 {
+                    // Тёмные свечи кипарисов среди бора.
+                    kit::cypress(b, q, rng.range(7.0, 11.0));
+                } else if roll < 0.5 - up * 0.3 {
+                    kit::juniper(b, q, rng.range(2.0, 4.5), &mut rng);
+                } else if roll < 0.6 - up * 0.1 + if grove { 0.2 } else { 0.0 } {
+                    // В сердце рощи — сосновый бор: тёмная стена хвои.
+                    kit::pine(b, q, rng.range(7.0, 13.0), &mut rng);
+                } else {
+                    kit::oak(b, q, rng.range(6.0, 10.0), &mut rng);
+                }
             }
             // Подлесок: кусты шибляка вокруг деревьев.
-            for _ in 0..1 + rng.int(4) {
+            for _ in 0..1 + rng.int(3) {
                 let a = rng.range(0.0, TAU);
                 let d = rng.range(1.8, 5.0);
-                let s = g(p.x + a.cos() * d, p.y + a.sin() * d);
-                kit::shrub(b, s - Vec3::Y * 0.05, rng.range(0.9, 2.0));
+                let s = Vec2::new(p.x + a.cos() * d, p.y + a.sin() * d);
+                if !blocked(s) {
+                    kit::shrub(b, g(s.x, s.y) - Vec3::Y * 0.05, rng.range(0.9, 2.0));
+                }
             }
         }
         z += step;
+    }
+    // Берега Карантинной бухты: хвойный бор стеной по кромке обрывов и валуны у самой воды.
+    // Свой счётчик случайных чисел — остальная зелень от этого не сдвигается.
+    let mut rng = Rng::new(9127);
+    let near_water = |p: Vec2, r: f32| (0..8).any(|k| ground_y(p.x + (k as f32 * TAU / 8.0).cos() * r, p.y + (k as f32 * TAU / 8.0).sin() * r) < WATER_Y);
+    let mut z = 140.0;
+    while z < 640.0 {
+        let mut x = 250.0;
+        while x < 540.0 {
+            let p = Vec2::new(x + rng.range(-3.0, 3.0), z + rng.range(-3.0, 3.0));
+            x += 7.0;
+            let (roll, size, yaw, variant) = (rng.f(), rng.f(), rng.range(0.0, TAU), rng.int(64) as u32);
+            let y = ground_y(p.x, p.y);
+            if y < WATER_Y - 0.3 {
+                continue;
+            }
+            if y < WATER_Y + 1.7 {
+                // Полоса прибоя: валуны, поодиночке и кучками.
+                if roll < 0.2 && terrain::city_distance(p.x, p.y) > 14.0 && !terrain::port_ground(p.x, p.y) && road_distance(roads, p) > ROAD_W / 2.0 + 1.5 && near_water(p, 4.0) {
+                    rock(b, p, 0.7 + size * size * 2.4, &mut rng);
+                }
+                continue;
+            }
+            let chance = if near_water(p, 22.0) { 0.7 } else if near_water(p, 48.0) { 0.5 } else if near_water(p, 75.0) { 0.22 } else { 0.0 };
+            // На отвесной скале деревья не растут.
+            let steep = (ground_y(p.x + 1.5, p.y) - y).abs().max((ground_y(p.x, p.y + 1.5) - y).abs()) > 1.6;
+            if roll >= chance || steep || blocked(p) {
+                continue;
+            }
+            b.at(p.x, p.y);
+            let q = g(p.x, p.y) - Vec3::Y * 0.15;
+            // Каждая четвёртая ель — великан: бор с ровной кромкой издали похож на забор.
+            let h = 9.0 + size * 8.5 + if variant % 4 == 0 { 3.0 + size * 5.0 } else { 0.0 };
+            if b.plant(PlantKind::Fir, q, h, yaw, variant) {
+                b.invisible.push(Aabb::new(q - Vec3::new(0.25, 0.0, 0.25), q + Vec3::new(0.25, h * 0.5, 0.25)));
+            }
+        }
+        z += 7.0;
+    }
+    // Ёлки на уступах обрывов бухты: невысокие, редко — без них стена через бухту читалась
+    // голой лентой, а на референсе лес спускается по скалам к самой воде. Свой счётчик.
+    let mut rng = Rng::new(6203);
+    let mut z = 140.0;
+    while z < 640.0 {
+        let mut x = 250.0;
+        while x < 540.0 {
+            let p = Vec2::new(x + rng.range(-2.5, 2.5), z + rng.range(-2.5, 2.5));
+            x += 5.0;
+            let (roll, size, yaw, variant) = (rng.f(), rng.f(), rng.range(0.0, TAU), rng.int(64) as u32);
+            let y = ground_y(p.x, p.y);
+            if y < WATER_Y + 0.5 || !near_water(p, 40.0) || blocked(p) {
+                continue;
+            }
+            // У самой воды, под стеной, — изредка; на уступах стены — гуще.
+            let rise = (ground_y(p.x + 1.5, p.y) - y).abs().max((ground_y(p.x, p.y + 1.5) - y).abs());
+            let chance = if (1.3..=5.0).contains(&rise) { 0.38 } else if y < WATER_Y + 1.7 { 0.12 } else { 0.0 };
+            if roll >= chance {
+                continue;
+            }
+            b.at(p.x, p.y);
+            let q = g(p.x, p.y) - Vec3::Y * 0.6;
+            b.plant(PlantKind::Fir, q, 4.5 + size * 5.5, yaw, variant);
+        }
+        z += 5.0;
+    }
+    // Глыбы у кромки воды в бухте: наполовину в воде, поодиночке и кучками — на референсе берег
+    // озера каменистый, а у нас вода встречалась с гладким склоном. Кромку ищем на отрезке в
+    // случайную сторону от узла сетки (под обрывом она слишком узкая, чтобы попасть в неё узлом).
+    // Свой счётчик.
+    let mut rng = Rng::new(6204);
+    let level = WATER_Y + 0.1;
+    let mut z = 140.0;
+    while z < 640.0 {
+        let mut x = 250.0;
+        while x < 540.0 {
+            let p = Vec2::new(x + rng.range(-2.0, 2.0), z + rng.range(-2.0, 2.0));
+            x += 4.0;
+            let (roll, size, turn) = (rng.f(), rng.f(), rng.range(0.0, TAU));
+            let q = p + Vec2::from_angle(turn) * 5.0;
+            let ya = ground_y(p.x, p.y) - level;
+            if roll > 0.5 || ya * (ground_y(q.x, q.y) - level) >= 0.0 {
+                continue;
+            }
+            let (mut a, mut c) = (p, q);
+            for _ in 0..6 {
+                let m = (a + c) * 0.5;
+                if (ground_y(m.x, m.y) - level) * ya > 0.0 {
+                    a = m;
+                } else {
+                    c = m;
+                }
+            }
+            let s = (a + c) * 0.5;
+            if terrain::city_distance(s.x, s.y) < 40.0 || terrain::port_ground(s.x, s.y) || road_distance(roads, s) < ROAD_W / 2.0 + 2.5 || clear.iter().any(|(c, r)| s.distance(*c) < *r) {
+                continue;
+            }
+            // Сканы приземистые (высота — около трети размера), поэтому глыбы крупные и почти не
+            // утоплены: иначе над водой остаётся одна макушка.
+            b.at(s.x, s.y);
+            let big = 1.6 + size * size * 2.6;
+            for k in 0..1 + rng.int(3) {
+                let off = if k == 0 { Vec2::ZERO } else { Vec2::new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) * big * 0.9 };
+                let h = big * if k == 0 { 1.0 } else { rng.range(0.35, 0.7) };
+                let q = s + off;
+                let c = Vec3::new(q.x, ground_y(q.x, q.y).max(WATER_Y - 0.5) - h * 0.08, q.y);
+                b.plant(PlantKind::Rock, c, h, rng.range(0.0, TAU), rng.int(64) as u32);
+                if h > 0.7 {
+                    let r = h * 0.4;
+                    b.invisible.push(Aabb::new(Vec3::new(c.x - r, c.y - 0.3, c.z - r), Vec3::new(c.x + r, c.y + h * 0.3, c.z + r)));
+                }
+            }
+        }
+        z += 4.0;
+    }
+    // На обрыве большие деревья не держатся: их место занимает можжевельник (дубы на отвесной
+    // скале издали торчали зелёными шарами на палочках). Счётчик случайных чисел не трогаем.
+    for p in b.plants.iter_mut().skip(first_plant) {
+        if !matches!(p.kind, PlantKind::Oak | PlantKind::Pine | PlantKind::Cypress) {
+            continue;
+        }
+        let y = ground_y(p.pos.x, p.pos.z);
+        let rise = (ground_y(p.pos.x + 1.5, p.pos.z) - y).abs().max((ground_y(p.pos.x, p.pos.z + 1.5) - y).abs()).max((ground_y(p.pos.x - 1.5, p.pos.z) - y).abs()).max((ground_y(p.pos.x, p.pos.z - 1.5) - y).abs());
+        if rise > 1.3 {
+            p.kind = PlantKind::Juniper;
+            p.height = (p.height * 0.35).clamp(1.8, 3.4);
+        }
+    }
+    // Каменные выходы на крутых склонах по всему плато: глыбы и осыпь вместо голой земли.
+    // Опять свой счётчик: деревья и кусты остаются на своих местах.
+    let mut rng = Rng::new(4471);
+    let mut z = -WORLD_HALF + 14.0;
+    while z < WORLD_HALF - 14.0 {
+        let mut x = -WORLD_HALF + 14.0;
+        while x < WORLD_HALF - 14.0 {
+            let p = Vec2::new(x + rng.range(-2.6, 2.6), z + rng.range(-2.6, 2.6));
+            x += 5.5;
+            let (roll, size) = (rng.f(), rng.f());
+            let y = ground_y(p.x, p.y);
+            let rise = (ground_y(p.x + 1.5, p.y) - y).abs().max((ground_y(p.x, p.y + 1.5) - y).abs());
+            if roll > 0.7 || y < WATER_Y + 0.4 || !(0.6..3.2).contains(&rise) || terrain::city_distance(p.x, p.y) < 14.0 || terrain::port_ground(p.x, p.y) || road_distance(roads, p) < ROAD_W / 2.0 + 2.0 || clear.iter().any(|(c, r)| p.distance(*c) < *r) {
+                continue;
+            }
+            rock(b, p, 0.9 + size * size * 2.8, &mut rng);
+        }
+        z += 5.5;
     }
 }
 
@@ -1096,4 +1721,26 @@ fn camp_forge(b: &mut Builder, r: Rect, name: &'static str) {
         let l = Rect::new(-w / 2.0, -d / 2.0, w / 2.0, d / 2.0);
         kit::forge_set(t, name, Vec3::new(l.x0 + 1.3, 0.0, l.cz() + 0.15), Vec3::X, true);
     });
+}
+
+#[cfg(test)]
+mod floor_probe {
+    use super::*;
+
+    /// Высоты полов хижин на террасах (для снимков изнутри).
+    #[test]
+    #[ignore]
+    fn print_hut_floors() {
+        let c = highlands::sites().camp;
+        let hut = Rect::new(c.x - 6.5, c.y - 12.0, c.x + 0.5, c.y - 6.5);
+        println!("shep hut {:?} floor {:.2} ground {:.2}", hut, terrace_levels(hut.inset(-1.0)).1, ground_y(hut.cx(), hut.cz()));
+        let r = fishing::HUT;
+        println!("fish hut {:?} floor {:.2} ground {:.2}", r, terrace_levels(r.inset(-0.8)).1, ground_y(r.cx(), r.cz()));
+        let g = GOTH_VILLAGE;
+        for (dx, dz) in [(-15.0f32, -11.0f32), (2.0, -17.0)] {
+            let p = Vec2::new(g.x + dx, g.z + dz);
+            let r = Rect::new(p.x - 3.7, p.y - 3.7, p.x + 3.7, p.y + 3.7);
+            println!("goth {p:?} floor {:.2} ground {:.2}", terrace_levels(r.inset(-1.2)).1, ground_y(p.x, p.y));
+        }
+    }
 }

@@ -48,8 +48,6 @@ pub struct Mood {
     pub tint: Vec3,
     /// Сила подсветки облаков снизу низким солнцем.
     pub cloud_glow: f32,
-    /// Цвета поглощения и рассеяния дымки (см. `FogFalloff::from_visibility_colors`).
-    pub fog_far: (Color, Color),
     pub visibility: f32,
     pub shadow_distance: f32,
     pub day: bool,
@@ -147,7 +145,6 @@ fn castle_mood() -> Mood {
         glow: Vec3::new(1.0, 0.66, 0.46),
         tint: Vec3::new(0.34, 0.40, 0.66),
         cloud_glow: 1.5,
-        fog_far: (Color::srgb(0.36, 0.36, 0.46), Color::srgb(0.62, 0.56, 0.60)),
         visibility: 380.0,
         shadow_distance: 160.0,
         day: false,
@@ -178,7 +175,6 @@ struct Key {
     glow: Vec3,
     tint: Vec3,
     cloud_glow: f32,
-    fog_far: (Vec3, Vec3),
     visibility: f32,
     sky_light: f32,
     haze: f32,
@@ -199,7 +195,6 @@ impl Key {
             glow: v(self.glow, o.glow),
             tint: v(self.tint, o.tint),
             cloud_glow: f(self.cloud_glow, o.cloud_glow),
-            fog_far: (v(self.fog_far.0, o.fog_far.0), v(self.fog_far.1, o.fog_far.1)),
             visibility: f(self.visibility, o.visibility),
             sky_light: f(self.sky_light, o.sky_light),
             haze: f(self.haze, o.haze),
@@ -212,16 +207,16 @@ impl Key {
 const DAY: Key = Key {
     sun_color: Vec3::new(1.0, 0.93, 0.8),
     lux: 15_000.0,
-    ambient: (Vec3::new(0.55, 0.68, 0.95), 170.0),
+    // Рассеянного света днём много (как на референсе: тени тёмные, но не чёрные).
+    ambient: (Vec3::new(0.55, 0.68, 0.95), 400.0),
     horizon: Vec3::new(0.62, 0.72, 0.86),
     horizon_sun: (Vec3::new(0.35, 0.28, 0.15), 8.0),
-    zenith: Vec3::new(0.07, 0.2, 0.62),
+    zenith: Vec3::new(0.11, 0.25, 0.6),
     glow: Vec3::new(1.0, 0.66, 0.46),
     tint: Vec3::new(0.34, 0.40, 0.66),
     cloud_glow: 1.5,
-    fog_far: (Vec3::new(0.50, 0.62, 0.80), Vec3::new(0.78, 0.78, 0.74)),
-    visibility: 850.0,
-    sky_light: 760.0,
+    visibility: 2600.0,
+    sky_light: 980.0,
     haze: 0.0003,
     exposure: 0.0,
 };
@@ -238,7 +233,6 @@ const GOLD: Key = Key {
     glow: Vec3::new(1.0, 0.66, 0.46),
     tint: Vec3::new(0.34, 0.40, 0.66),
     cloud_glow: 1.5,
-    fog_far: (Vec3::new(0.5, 0.5, 0.56), Vec3::new(0.8, 0.77, 0.74)),
     visibility: 1600.0,
     sky_light: 950.0,
     haze: 0.0007,
@@ -259,7 +253,6 @@ const SET: Key = Key {
     glow: Vec3::new(0.55, 0.1, 0.14),
     tint: Vec3::new(0.38, 0.32, 0.49),
     cloud_glow: 5.2,
-    fog_far: (Vec3::new(0.25, 0.2, 0.3), Vec3::new(0.48, 0.27, 0.33)),
     visibility: 1500.0,
     sky_light: 550.0,
     haze: 0.0013,
@@ -277,7 +270,6 @@ const DUSK: Key = Key {
     glow: Vec3::new(0.24, 0.05, 0.07),
     tint: Vec3::new(0.10, 0.09, 0.19),
     cloud_glow: 1.6,
-    fog_far: (Vec3::new(0.14, 0.13, 0.22), Vec3::new(0.28, 0.2, 0.26)),
     visibility: 1300.0,
     sky_light: 900.0,
     haze: 0.0016,
@@ -295,7 +287,6 @@ const NIGHT: Key = Key {
     glow: Vec3::new(0.02, 0.022, 0.04),
     tint: Vec3::new(0.012, 0.016, 0.035),
     cloud_glow: 0.0,
-    fog_far: (Vec3::new(0.025, 0.032, 0.06), Vec3::new(0.04, 0.05, 0.08)),
     visibility: 900.0,
     sky_light: 900.0,
     haze: 0.0018,
@@ -366,7 +357,6 @@ pub fn mood_at(game: f64) -> Mood {
         (moon, Vec3::new(0.62, 0.72, 1.0), moon_lux)
     };
     let fog = w.fog;
-    let fog_tint = |c: Vec3| c.lerp(horizon * 1.1, 0.6 * fog.max(overcast * 0.5));
     let visibility = (key.visibility * (1.0 - 0.94 * fog) * (1.0 - 0.55 * w.rain)).max(55.0);
     let c = |v: Vec3| Color::linear_rgb(v.x, v.y, v.z);
     Mood {
@@ -382,7 +372,6 @@ pub fn mood_at(game: f64) -> Mood {
         glow: grey(key.glow, 0.8 * overcast) * dim,
         tint: grey(key.tint, 0.6 * overcast) * dim,
         cloud_glow: key.cloud_glow * (1.0 - 0.8 * overcast),
-        fog_far: (c(fog_tint(key.fog_far.0)), c(fog_tint(key.fog_far.1))),
         visibility,
         shadow_distance: 240.0,
         day: e > 0.3,
@@ -408,6 +397,8 @@ pub struct GraphicsPlugin;
 impl Plugin for GraphicsPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/surface.wesl");
+        embedded_asset!(app, "shaders/surface_vertex.wesl");
+        embedded_asset!(app, "shaders/surface_prepass_vertex.wesl");
         embedded_asset!(app, "shaders/glass.wesl");
         embedded_asset!(app, "shaders/flame.wesl");
         embedded_asset!(app, "shaders/sky.wesl");
@@ -415,6 +406,7 @@ impl Plugin for GraphicsPlugin {
         embedded_asset!(app, "shaders/smoke.wesl");
         // Общая функция неба — модуль, который импортируют небо, море и дым.
         bevy::shader::load_shader_library!(app, "shaders/sky_common.wesl");
+        app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin));
         app.add_plugins((
             MaterialPlugin::<SurfaceMaterial>::default(),
             MaterialPlugin::<GlassMaterial>::default(),
@@ -443,6 +435,10 @@ impl Plugin for GraphicsPlugin {
             warn!("Фотоматериалы не загружены — остаются процедурные поверхности");
         }
         let _ = SURFACE_TEXTURES.set(tex);
+        // Дороги рисует земля по карте дорог (запекается за доли секунды).
+        let roads = crate::level::roads::road_images();
+        let (atlas, index) = (images.add(roads.atlas), images.add(roads.index));
+        let _ = ROAD_TEXTURES.set((atlas, index, roads.params));
     }
 }
 
@@ -473,6 +469,21 @@ pub struct SurfaceExt {
     /// rgb — средний линейный цвет слоя z, w — сила рельефа нормалей фото.
     #[uniform(100)]
     pub photo_mean_b: Vec4,
+    /// Варианты той же поверхности для разных построек (см. [`variant_layers`]): два слоя
+    /// взамен слоя x и два взамен слоя z. Какой брать, говорит вершина (второй набор UV).
+    #[uniform(100)]
+    pub variants: Vec4,
+    /// 1/метров на тайл для каждого из четырёх вариантов.
+    #[uniform(100)]
+    pub variant_inv: Vec4,
+    /// Дальняя земля (`far_terrain.rs`): x — 0 обычная поверхность, 1 — вблизи (с фото),
+    /// 2 — вдали (без фото); y — радиус купола неба; z — откуда поджимать глубину; w — докуда
+    /// тянется земля.
+    #[uniform(100)]
+    pub far: Vec4,
+    /// Прямоугольник старой карты (xmin, xmax, zmin, zmax): там ближе купола землю рисует карта.
+    #[uniform(100)]
+    pub far_rect: Vec4,
     /// Цвет фото (массив слоёв, sRGB).
     #[texture(101, dimension = "2d_array")]
     #[sampler(102)]
@@ -480,9 +491,26 @@ pub struct SurfaceExt {
     /// Нормаль (RG) и шероховатость (B).
     #[texture(103, dimension = "2d_array")]
     pub nrm: Option<Handle<Image>>,
+    /// Карта дорог (см. `level::roads`): атлас плиток и где какая плитка лежит.
+    #[texture(104)]
+    #[sampler(105)]
+    pub road_atlas: Option<Handle<Image>>,
+    #[texture(106, sample_type = "u_int")]
+    pub road_index: Option<Handle<Image>>,
+    /// Параметры карты дорог (`level::roads::RoadImages::params`).
+    #[uniform(100)]
+    pub road_a: Vec4,
+    #[uniform(100)]
+    pub road_b: Vec4,
 }
 
 impl MaterialExtension for SurfaceExt {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://medieval_rpg/shaders/surface_vertex.wesl".into()
+    }
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://medieval_rpg/shaders/surface_prepass_vertex.wesl".into()
+    }
     fn fragment_shader() -> ShaderRef {
         "embedded://medieval_rpg/shaders/surface.wesl".into()
     }
@@ -511,7 +539,16 @@ const P_EARTH: f32 = 18.0;
 const P_TERRAIN: f32 = 19.0;
 const P_THATCH: f32 = 20.0;
 const P_LOG: f32 = 21.0;
+const P_VELUM: f32 = 22.0;
 const P_PLAIN: f32 = 30.0;
+/// Полотно навесов: фото льна + полосы сшитых кусков, выгоревший верх, пятна.
+const P_CANVAS: f32 = 31.0;
+/// Гончарная посуда: фото глины + кольца гончарного круга, облака обжига, тон сосуда.
+const P_CERAMIC: f32 = 32.0;
+/// Икона: картина из слоя фото по UV 0..1, без тайлинга и перекраски.
+const P_ICON: f32 = 33.0;
+/// Тканый ковёр: фото переплетения + узор килима (каймы, зигзаг, ромбы), см. surface.wesl.
+const P_RUG: f32 = 34.0;
 
 fn lin(c: Color) -> Vec4 {
     let l = c.to_linear();
@@ -522,21 +559,23 @@ fn lin(c: Color) -> Vec4 {
 pub fn surface_material(mat: Mat) -> SurfaceMaterial {
     // (основной цвет, второй цвет, узор, масштаб, разброс, рельеф, шероховатость, металл, мох, грязь, свечение)
     let (a, b, pattern, scale, var, bump, rough, metal, moss, grime, glow) = match mat {
-        Mat::Grass => (Color::srgb(0.13, 0.22, 0.08), Color::srgb(0.24, 0.26, 0.12), P_GRASS, 1.0, 0.5, 0.4, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Grass => (Color::srgb(0.15, 0.21, 0.125), Color::srgb(0.24, 0.26, 0.15), P_GRASS, 1.0, 0.5, 0.4, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Cobble => (Color::srgb(0.36, 0.34, 0.32), Color::srgb(0.12, 0.11, 0.10), P_COBBLE, 1.0, 0.35, 1.0, 0.85, 0.0, 0.35, 0.0, 0.0),
         Mat::Stone => (Color::srgb(0.52, 0.51, 0.49), Color::srgb(0.22, 0.21, 0.20), P_ASHLAR, 0.8, 0.25, 1.0, 0.88, 0.0, 0.5, 0.6, 0.0),
         Mat::DarkStone => (Color::srgb(0.38, 0.37, 0.38), Color::srgb(0.14, 0.13, 0.14), P_ASHLAR, 0.9, 0.25, 1.0, 0.85, 0.0, 0.4, 0.6, 0.0),
         Mat::Floor => (Color::srgb(0.42, 0.38, 0.34), Color::srgb(0.16, 0.14, 0.13), P_FLAGSTONE, 1.0, 0.3, 0.8, 0.55, 0.0, 0.0, 0.2, 0.0),
-        Mat::Wood => (Color::srgb(0.34, 0.22, 0.12), Color::srgb(0.18, 0.11, 0.06), P_WOOD, 1.0, 0.35, 0.6, 0.75, 0.0, 0.0, 0.0, 0.0),
+        Mat::Wood => (Color::srgb(0.27, 0.19, 0.12), Color::srgb(0.15, 0.10, 0.06), P_WOOD, 1.0, 0.35, 0.6, 0.75, 0.0, 0.0, 0.0, 0.0),
+        Mat::GateOak => (Color::srgb(0.3, 0.24, 0.19), Color::srgb(0.15, 0.11, 0.08), P_WOOD, 1.0, 0.25, 0.6, 0.8, 0.0, 0.0, 0.25, 0.0),
         Mat::Banner => (Color::srgb(0.50, 0.04, 0.05), Color::srgb(0.85, 0.62, 0.20), P_CLOTH, 1.0, 0.2, 0.3, 0.9, 0.0, 0.0, 0.0, 0.0),
         Mat::Gold => (Color::srgb(0.90, 0.68, 0.30), Color::srgb(0.55, 0.38, 0.12), P_METAL, 1.0, 0.2, 0.3, 0.3, 1.0, 0.0, 0.0, 0.0),
         Mat::Trim => (Color::srgb(0.62, 0.58, 0.52), Color::srgb(0.30, 0.28, 0.25), P_ASHLAR, 1.6, 0.15, 0.5, 0.8, 0.0, 0.3, 0.4, 0.0),
         Mat::Roof => (Color::srgb(0.20, 0.22, 0.27), Color::srgb(0.08, 0.09, 0.11), P_SLATE, 1.0, 0.3, 1.0, 0.6, 0.0, 0.25, 0.0, 0.0),
         Mat::Iron => (Color::srgb(0.22, 0.21, 0.20), Color::srgb(0.35, 0.20, 0.12), P_METAL, 1.0, 0.3, 0.3, 0.45, 0.9, 0.0, 0.0, 0.0),
+        Mat::Lead => (Color::srgb(0.36, 0.35, 0.34), Color::srgb(0.3, 0.29, 0.28), P_METAL, 1.0, 0.25, 0.3, 0.75, 0.1, 0.0, 0.0, 0.0),
         Mat::Coals => (Color::srgb(0.08, 0.05, 0.04), Color::srgb(1.0, 0.35, 0.08), P_COALS, 1.0, 0.5, 0.5, 0.9, 0.0, 0.0, 0.0, 6.0),
         Mat::Water => (Color::srgb(0.06, 0.13, 0.16), Color::srgb(0.10, 0.2, 0.22), P_WATER, 1.0, 0.0, 0.3, 0.05, 0.0, 0.0, 0.0, 0.0),
         Mat::Leaves => (Color::srgb(0.07, 0.15, 0.07), Color::srgb(0.16, 0.24, 0.09), P_LEAVES, 1.0, 0.4, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0),
-        Mat::Paving => (Color::srgb(0.66, 0.61, 0.52), Color::srgb(0.36, 0.33, 0.28), P_FLAGSTONE, 0.8, 0.3, 0.9, 0.8, 0.0, 0.1, 0.0, 0.0),
+        Mat::Paving => (Color::srgb(0.54, 0.50, 0.42), Color::srgb(0.30, 0.27, 0.23), P_FLAGSTONE, 0.8, 0.3, 0.9, 0.8, 0.0, 0.1, 0.0, 0.0),
         Mat::Limestone => (Color::srgb(0.70, 0.64, 0.52), Color::srgb(0.42, 0.38, 0.31), P_ASHLAR, 0.62, 0.22, 1.0, 0.9, 0.0, 0.25, 0.55, 0.0),
         Mat::Rubble => (Color::srgb(0.62, 0.57, 0.47), Color::srgb(0.55, 0.50, 0.42), P_RUBBLE, 1.0, 0.35, 1.2, 0.92, 0.0, 0.15, 0.6, 0.0),
         Mat::Plaster => (Color::srgb(0.86, 0.83, 0.76), Color::srgb(0.66, 0.60, 0.50), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.05, 0.8, 0.0),
@@ -544,18 +583,25 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Brick => (Color::srgb(0.55, 0.25, 0.14), Color::srgb(0.68, 0.63, 0.55), P_BRICK, 1.0, 0.25, 0.8, 0.9, 0.0, 0.0, 0.5, 0.0),
         Mat::OpusMixtum => (Color::srgb(0.68, 0.63, 0.53), Color::srgb(0.62, 0.58, 0.50), P_MIXTUM, 1.0, 0.25, 1.0, 0.9, 0.0, 0.1, 0.55, 0.0),
         Mat::Marble => (Color::srgb(0.88, 0.87, 0.84), Color::srgb(0.52, 0.55, 0.60), P_MARBLE, 1.0, 0.1, 0.25, 0.3, 0.0, 0.0, 0.2, 0.0),
+        // Пол зала: свой мрамор из Blender уже нужного тона; без грязи у земли (пол в доме метут).
+        Mat::HallFloor => (Color::srgb(0.68, 0.66, 0.62), Color::srgb(0.4, 0.42, 0.45), P_MARBLE, 1.0, 0.08, 0.3, 0.35, 0.0, 0.0, 0.0, 0.0),
+        Mat::Velum => (Color::srgb(0.46, 0.24, 0.19), Color::srgb(0.3, 0.1, 0.07), P_VELUM, 1.0, 0.15, 0.3, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Mosaic => (Color::srgb(0.85, 0.80, 0.70), Color::srgb(0.58, 0.18, 0.12), P_MOSAIC, 1.0, 0.1, 0.4, 0.55, 0.0, 0.0, 0.0, 0.0),
         Mat::Earth => (Color::srgb(0.48, 0.41, 0.32), Color::srgb(0.66, 0.62, 0.55), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
-        Mat::Terrain => (Color::srgb(0.30, 0.33, 0.15), Color::srgb(0.60, 0.57, 0.50), P_TERRAIN, 1.0, 0.3, 0.8, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Tilled => (Color::srgb(0.22, 0.16, 0.11), Color::srgb(0.36, 0.29, 0.21), P_PLAIN, 1.0, 0.35, 0.9, 0.97, 0.0, 0.0, 0.0, 0.0),
+        Mat::Terrain => (Color::srgb(0.26, 0.31, 0.215), Color::srgb(0.60, 0.57, 0.50), P_TERRAIN, 1.0, 0.3, 0.8, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Signinum => (Color::srgb(0.68, 0.45, 0.38), Color::srgb(0.50, 0.33, 0.28), P_PLASTER, 1.6, 0.25, 0.4, 0.8, 0.0, 0.1, 0.6, 0.0),
-        Mat::Canvas => (Color::srgb(0.78, 0.72, 0.60), Color::srgb(0.6, 0.55, 0.45), P_PLAIN, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
-        Mat::Felt => (Color::srgb(0.62, 0.56, 0.47), Color::srgb(0.4, 0.34, 0.28), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
+        Mat::Canvas => (Color::srgb(0.5, 0.44, 0.34), Color::srgb(0.44, 0.39, 0.3), P_CANVAS, 1.0, 0.15, 0.2, 0.95, 0.0, 0.0, 0.0, 0.0),
+        Mat::Sacking => (Color::srgb(0.5, 0.4, 0.27), Color::srgb(0.32, 0.25, 0.16), P_PLAIN, 1.0, 0.2, 0.35, 1.0, 0.0, 0.0, 0.45, 0.0),
+        Mat::Rope => (Color::srgb(0.46, 0.38, 0.26), Color::srgb(0.3, 0.24, 0.15), P_PLAIN, 1.0, 0.25, 0.5, 1.0, 0.0, 0.0, 0.3, 0.0),
+        Mat::Icon => (Color::srgb(0.5, 0.36, 0.22), Color::srgb(0.3, 0.2, 0.12), P_ICON, 1.0, 0.0, 0.3, 0.55, 0.0, 0.0, 0.0, 0.0),
+        Mat::Felt => (Color::srgb(0.52, 0.47, 0.4), Color::srgb(0.36, 0.31, 0.26), P_PLAIN, 1.0, 0.25, 0.4, 1.0, 0.0, 0.0, 0.4, 0.0),
         // Шерсть, крашенная мареной (ковры, покрывала) и вайдой (покрывала, занавеси).
-        Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_PLAIN, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
-        Mat::Cloth => (Color::srgb(0.24, 0.3, 0.46), Color::srgb(0.14, 0.18, 0.3), P_PLAIN, 1.0, 0.25, 0.3, 1.0, 0.0, 0.0, 0.2, 0.0),
+        Mat::Rug => (Color::srgb(0.5, 0.17, 0.12), Color::srgb(0.32, 0.1, 0.07), P_RUG, 1.0, 0.3, 0.4, 1.0, 0.0, 0.0, 0.3, 0.0),
+        Mat::Cloth => (Color::srgb(0.27, 0.31, 0.41), Color::srgb(0.16, 0.19, 0.27), P_PLAIN, 1.0, 0.25, 0.3, 1.0, 0.0, 0.0, 0.2, 0.0),
         // Солома и камыш: стебли по развёртке вниз по скату (раньше — узор досок, кровли выглядели дощатыми).
-        Mat::Thatch => (Color::srgb(0.6, 0.5, 0.31), Color::srgb(0.3, 0.24, 0.14), P_THATCH, 1.0, 0.4, 1.0, 1.0, 0.0, 0.3, 0.0, 0.0),
-        Mat::Ceramic => (Color::srgb(0.66, 0.40, 0.26), Color::srgb(0.5, 0.3, 0.2), P_PLAIN, 1.0, 0.2, 0.15, 0.75, 0.0, 0.0, 0.3, 0.0),
+        Mat::Thatch => (Color::srgb(0.5, 0.43, 0.31), Color::srgb(0.3, 0.24, 0.14), P_THATCH, 1.0, 0.4, 1.0, 1.0, 0.0, 0.3, 0.0, 0.0),
+        Mat::Ceramic => (Color::srgb(0.63, 0.43, 0.31), Color::srgb(0.5, 0.32, 0.22), P_CERAMIC, 1.0, 0.2, 0.15, 0.85, 0.0, 0.0, 0.3, 0.0),
         Mat::Bronze => (Color::srgb(0.55, 0.40, 0.22), Color::srgb(0.25, 0.42, 0.33), P_METAL, 1.0, 0.25, 0.3, 0.4, 0.9, 0.0, 0.0, 0.0),
         Mat::Conifer => (Color::srgb(0.08, 0.15, 0.10), Color::srgb(0.12, 0.2, 0.12), P_LEAVES, 1.6, 0.35, 1.0, 0.9, 0.0, 0.0, 0.0, 0.0),
         Mat::HerbGreen => (Color::srgb(0.16, 0.30, 0.10), Color::srgb(0.25, 0.36, 0.14), P_LEAVES, 3.0, 0.35, 0.6, 0.85, 0.0, 0.0, 0.0, 0.0),
@@ -575,31 +621,49 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
         Mat::Soot => (Color::srgb(0.075, 0.068, 0.062), Color::srgb(0.03, 0.03, 0.03), P_EARTH, 1.0, 0.3, 0.7, 0.95, 0.0, 0.0, 0.0, 0.0),
         Mat::Shingle => (Color::srgb(0.52, 0.48, 0.4), Color::srgb(0.4, 0.37, 0.31), P_EARTH, 1.0, 0.3, 0.8, 0.9, 0.0, 0.0, 0.0, 0.0),
         // Окорённое бревно: серо-бурое, обветренное; второй цвет — светлый торец.
-        Mat::Timber => (Color::srgb(0.36, 0.27, 0.19), Color::srgb(0.62, 0.5, 0.36), P_LOG, 1.0, 0.35, 0.8, 0.85, 0.0, 0.0, 0.0, 0.0),
+        Mat::Timber => (Color::srgb(0.4, 0.34, 0.27), Color::srgb(0.5, 0.42, 0.31), P_LOG, 1.0, 0.35, 0.8, 0.85, 0.0, 0.0, 0.0, 0.0),
+        Mat::Wicker => (Color::srgb(0.5, 0.39, 0.24), Color::srgb(0.3, 0.22, 0.13), P_PLAIN, 1.0, 0.3, 0.9, 0.9, 0.0, 0.0, 0.2, 0.0),
+        Mat::Limewash => (Color::srgb(0.9, 0.88, 0.82), Color::srgb(0.7, 0.66, 0.58), P_PLASTER, 1.0, 0.14, 0.3, 0.9, 0.0, 0.03, 0.7, 0.0),
+        Mat::PlasterOchre => (Color::srgb(0.8, 0.68, 0.48), Color::srgb(0.62, 0.5, 0.32), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.03, 0.75, 0.0),
+        Mat::PlasterRose => (Color::srgb(0.8, 0.6, 0.5), Color::srgb(0.6, 0.42, 0.34), P_PLASTER, 1.0, 0.18, 0.3, 0.9, 0.0, 0.03, 0.75, 0.0),
         // Пергамент: тёплый кремовый, матовый, с лёгкой неровностью выделки.
         Mat::Parchment => (Color::srgb(0.80, 0.72, 0.55), Color::srgb(0.66, 0.57, 0.41), P_PLAIN, 1.0, 0.18, 0.15, 0.85, 0.0, 0.0, 0.15, 0.0),
     };
     let photo = photo_layers(mat);
     let tex = surface_textures();
+    let roads = ROAD_TEXTURES.get();
     // Слой, файла которого не нашлось, выключает фото только у своих материалов. Рельеф
     // вдобавок берёт почву и гальку по номерам прямо в шейдере.
     let extra_ok = mat != Mat::Terrain || (photo_layer_ok(crate::surface_layers::L_SOIL) && photo_layer_ok(crate::surface_layers::L_GRAVEL));
     let has_photo = tex.is_some() && extra_ok && photo.is_some_and(|(top, side, ..)| photo_layer_ok(top) && photo_layer_ok(side));
     let (top, side, tint, relief) = photo.unwrap_or((0, 0, 0.0, 0.0));
     let layer = |l: u32| &crate::surface_layers::LAYERS[l as usize];
+    // Доски на фото шириной 0,8 м — для дверей, ящиков и мостков это бревно, а не доска:
+    // рисунок мельче, доска ~0,45 м.
+    let photo_zoom = if mat == Mat::Wood { 1.7 } else { 1.0 };
     let mean = |l: u32| Vec3::from_array(layer(l).mean);
+    let (vt, vs) = (variant_layers(top), variant_layers(side));
+    let inv = |l: u32| photo_zoom / layer(l).meters;
     ExtendedMaterial {
         base: StandardMaterial { base_color: a, perceptual_roughness: rough, metallic: metal, reflectance: 0.4, ..default() },
         extension: SurfaceExt {
             color_b: lin(b).truncate().extend(wet_capacity(mat)),
             params: Vec4::new(pattern, scale, var, bump),
             params2: Vec4::new(moss, grime, glow, 0.0),
-            photo: if has_photo { Vec4::new(top as f32, 1.0 / layer(top).meters, side as f32, 1.0 / layer(side).meters) } else { Vec4::new(-1.0, 1.0, -1.0, 1.0) },
+            photo: if has_photo { Vec4::new(top as f32, photo_zoom / layer(top).meters, side as f32, photo_zoom / layer(side).meters) } else { Vec4::new(-1.0, 1.0, -1.0, 1.0) },
             // Воде вместо фото передаём солнце (для отражений неба и солнечной дорожки) и «день».
             photo_mean: if mat == Mat::Water { mood().sun.normalize().extend(0.0) } else { mean(top).extend(tint) },
             photo_mean_b: if mat == Mat::Water { Vec4::new(if mood().day { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0) } else { mean(side).extend(relief) },
+            variants: Vec4::new(vt[0] as f32, vt[1] as f32, vs[0] as f32, vs[1] as f32),
+            variant_inv: Vec4::new(inv(vt[0]), inv(vt[1]), inv(vs[0]), inv(vs[1])),
+            far: Vec4::ZERO,
+            far_rect: Vec4::ZERO,
             albedo: tex.map(|t| t.0.clone()),
             nrm: tex.map(|t| t.1.clone()),
+            road_atlas: roads.map(|r| r.0.clone()),
+            road_index: roads.map(|r| r.1.clone()),
+            road_a: roads.map_or(Vec4::new(1.0e6, 1.0e6, 1.0, 1.0), |r| r.2[0]),
+            road_b: roads.map_or(Vec4::ONE, |r| r.2[1]),
         },
     }
 }
@@ -608,13 +672,13 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
 fn wet_capacity(mat: Mat) -> f32 {
     match mat {
         Mat::Paving | Mat::Cobble => 1.0,
-        Mat::Earth => 0.9,
+        Mat::Earth | Mat::Tilled => 0.9,
         Mat::Tile | Mat::Roof => 0.8,
         Mat::Terrain => 0.7,
         Mat::Marble => 0.6,
         Mat::Limestone | Mat::Stone | Mat::DarkStone | Mat::Rubble | Mat::Trim | Mat::OpusMixtum | Mat::Brick => 0.5,
-        Mat::Grass | Mat::Wood | Mat::Timber | Mat::Thatch => 0.45,
-        Mat::Plaster | Mat::Signinum => 0.3,
+        Mat::Grass | Mat::Wood | Mat::Timber | Mat::Thatch | Mat::GateOak => 0.45,
+        Mat::Plaster | Mat::Signinum | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 0.3,
         _ => 0.0,
     }
 }
@@ -625,39 +689,88 @@ fn wet_capacity(mat: Mat) -> f32 {
 /// а с дрожанием кадра TAA это видно как мерцание. Возвращает сдвиг грани по нормали в метрах.
 pub fn depth_rank(mat: Mat) -> f32 {
     let rank = match mat {
-        Mat::Rug | Mat::Banner => 12,
-        Mat::Felt | Mat::Canvas | Mat::Cloth => 11,
-        Mat::Water | Mat::Coals => 10,
-        Mat::Mosaic | Mat::Signinum => 9,
-        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Parchment => 8,
-        Mat::Ochre => 7,
-        Mat::Paving | Mat::Floor | Mat::Cobble => 7,
-        Mat::Plaster | Mat::Trim => 6,
-        Mat::Wood | Mat::Timber => 5,
-        Mat::Marble => 4,
-        Mat::OpusMixtum | Mat::Brick | Mat::Tile | Mat::Roof => 3,
-        Mat::Limestone | Mat::Stone | Mat::DarkStone => 2,
-        Mat::Rubble => 1,
+        // Полотно навесов и мешков — поверх крашеной ткани (они лежали в одной плоскости).
+        Mat::Canvas | Mat::Sacking => 17,
+        Mat::Rug | Mat::Banner | Mat::Velum | Mat::Icon => 16,
+        // Войлок на ткани, ткань на остальном.
+        Mat::Felt => 15,
+        Mat::Cloth => 14,
+        Mat::Water | Mat::Coals => 13,
+        Mat::Mosaic | Mat::Signinum => 12,
+        Mat::Ceramic | Mat::Bronze | Mat::Iron | Mat::Gold | Mat::Glass | Mat::Bread | Mat::Leather | Mat::Wicker | Mat::Parchment => 11,
+        Mat::Ochre | Mat::Paving | Mat::Floor | Mat::Cobble => 10,
+        Mat::Plaster | Mat::Trim | Mat::Limewash | Mat::PlasterOchre | Mat::PlasterRose => 9,
+        // Брус поверх доски.
+        Mat::Timber => 8,
+        Mat::Wood | Mat::GateOak => 7,
+        // Черепица — над кладкой фронтонов (кромка кровли ложилась на фронтон).
+        Mat::Tile | Mat::Roof | Mat::Marble | Mat::HallFloor => 6,
+        Mat::OpusMixtum | Mat::Brick => 5,
+        Mat::Limestone | Mat::Stone | Mat::DarkStone => 4,
+        // Бут под соломой; солома выше нуля: подстилка на полу и кожаные вещи на ней иначе совпадали.
+        Mat::Rubble => 3,
+        Mat::Thatch => 2,
+        // Сажа на земле.
+        Mat::Soot => 1,
         _ => 0,
     };
-    // Полтора миллиметра на ступень: незаметно глазу, но глубины уже не совпадают.
-    rank as f32 * 0.0015
+    rank as f32 * RANK_STEP
 }
 
+/// Сдвиг по нормали за ступень ранга материала, м: незаметно глазу, но глубины уже не совпадают.
+/// Больше, чем дают все варианты одного материала ([`VARIANT_STEP`] × 8 = 1,04 мм), с запасом.
+pub const RANK_STEP: f32 = 0.0012;
+
 /// Сдвигает вершины меша по их нормалям на `dist` метров.
+/// Варианты текстуры одного материала (соседние дома с разной кладкой, черепицей) тоже
+/// разводятся — на [`VARIANT_STEP`] за номер варианта, меньше шага между материалами: там,
+/// где стены двух домов совпали, одна всегда поверх другой, а не рябью попеременно.
 pub fn push_along_normals(mesh: &mut Mesh, dist: f32) {
     use bevy::mesh::VertexAttributeValues as V;
-    if dist == 0.0 {
+    let variants: Option<Vec<f32>> = match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+        Some(V::Float32x2(v)) => Some(v.iter().map(|uv| uv[0]).collect()),
+        _ => None,
+    };
+    if dist == 0.0 && variants.is_none() {
         return;
     }
     let Some(V::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).cloned() else { return };
-    if let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
-        for (p, n) in pos.iter_mut().zip(&normals) {
-            for i in 0..3 {
-                p[i] += n[i] * dist;
-            }
+    let Some(V::Float32x3(pos)) = mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION) else { return };
+    // Сдвиг каждой вершины по своей нормали раздвигал грани коробки на углах: по рёбрам
+    // шкафов, ящиков, станка светились щели в 1 см (видно стену за ними). В точке, где сходятся
+    // грани с разными нормалями, вершины сдвигаются на сумму этих нормалей: каждая грань уходит
+    // на `dist` вдоль своей нормали, а углы остаются сшитыми.
+    let key = |p: &[f32; 3]| [(p[0] * 2000.0).round() as i32, (p[1] * 2000.0).round() as i32, (p[2] * 2000.0).round() as i32];
+    let mut at: std::collections::HashMap<[i32; 3], Vec<Vec3>> = std::collections::HashMap::with_capacity(pos.len() / 2);
+    for (p, n) in pos.iter().zip(&normals) {
+        let n = Vec3::from_array(*n);
+        let list = at.entry(key(p)).or_default();
+        if list.len() < 6 && !list.iter().any(|m| m.dot(n) > 0.995) {
+            list.push(n);
         }
     }
+    for (k, (p, n)) in pos.iter_mut().zip(&normals).enumerate() {
+        let list = &at[&key(p)];
+        // Сумма разных нормалей — для углов коробки; гладкая поверхность (одна нормаль) и
+        // встречные грани (нормали гасят друг друга) сдвигаются по своей нормали.
+        // Направление — сумма нормалей, длина — чтобы каждая грань ушла не меньше чем на `dist`
+        // (у угла коробки это ровно (1,1,1)). Острые вершины (конусы, встречные грани) — как раньше.
+        let dir = list.iter().copied().sum::<Vec3>().normalize_or_zero();
+        let min_dot = list.iter().map(|m| m.dot(dir)).fold(f32::MAX, f32::min);
+        let off = if list.len() > 1 && min_dot > 0.55 { dir / min_dot } else { Vec3::from_array(*n) };
+        let v = variants.as_ref().map_or(0.0, |v| v[k] * VARIANT_STEP);
+        for i in 0..3 {
+            p[i] += off[i] * dist + n[i] * v;
+        }
+    }
+}
+
+/// Сдвиг грани по нормали за номер варианта текстуры, м (вариантов до 9: 1,04 мм < [`RANK_STEP`]).
+pub const VARIANT_STEP: f32 = 0.00013;
+
+/// Сдвиг вершин варианта `variant` (для аудита мерцания, как в [`push_along_normals`]).
+pub fn variant_push(variant: u8) -> f32 {
+    variant as f32 * VARIANT_STEP
 }
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
@@ -679,29 +792,72 @@ fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
         Mat::Brick => (L_BRICK, L_BRICK, 0.5, 1.0),
         Mat::OpusMixtum => (L_ASHLAR, L_BRICK, 0.7, 1.0),
         Mat::Marble => (L_MARBLE, L_MARBLE, 0.6, 0.4),
+        Mat::HallFloor => (L_HALLFLOOR, L_HALLFLOOR, 0.3, 1.0),
+        Mat::Velum => (L_VELUM, L_VELUM, 0.0, 0.9),
         Mat::Earth => (L_EARTH, L_EARTH, 0.6, 0.9),
+        Mat::Tilled => (L_SOIL, L_SOIL, 0.8, 1.0),
         Mat::Terrain => (L_GRASS, L_ROCK, 0.5, 1.0),
         Mat::Wood => (L_WOOD, L_WOOD, 0.85, 0.9),
+        // Створки ворот (своя текстура из Blender: доски, гвозди, ржавчина) — тон уже нужный.
+        Mat::GateOak => (L_GATE, L_GATE, 0.15, 1.0),
         // Своя черепица (запечена в Blender) уже нужного тона — перекрашиваем слегка.
         Mat::Tile => (L_ROOF, L_ROOF, 0.15, 1.0),
         // Своя солома (тоже из Blender): пучки разного оттенка, перекрашиваем умеренно.
-        Mat::Thatch => (L_THATCH, L_THATCH, 0.35, 1.0),
-        Mat::Iron => (L_IRON, L_IRON, 0.9, 0.6),
+        // Солома под солнцем и дождями сереет: перекраска сильнее, к серо-бурому тону старой кровли.
+        Mat::Thatch => (L_THATCH, L_THATCH, 0.6, 1.0),
+        // Кованое железо: тёмное, но ржавчина и окалина со скана видны.
+        Mat::Iron => (L_IRON, L_IRON, 0.6, 0.8),
+        Mat::Lead => (L_IRON, L_IRON, 0.9, 0.6),
         Mat::Bronze => (L_BRONZE, L_BRONZE, 0.5, 0.6),
         Mat::Gold => (L_GOLD, L_GOLD, 0.4, 0.5),
-        Mat::Canvas | Mat::Felt | Mat::Rug | Mat::Cloth => (L_WOOL, L_WOOL, 1.0, 0.7),
+        Mat::Cloth => (L_WOOL, L_WOOL, 1.0, 0.7),
+        // Утварь и убранство: глина, кожа, лён, войлок, ковёр, плетёнка — свои фото.
+        Mat::Canvas => (L_LINEN, L_LINEN, 1.0, 0.8),
+        Mat::Felt => (L_FELT, L_FELT, 1.0, 0.8),
+        Mat::Sacking => (L_HESSIAN, L_HESSIAN, 0.6, 1.0),
+        Mat::Icon => (L_ICON, L_ICON, 0.0, 0.5),
+        Mat::Rope => (L_HESSIAN, L_HESSIAN, 1.0, 1.0),
+        Mat::Rug => (L_RUG, L_RUG, 0.6, 0.8),
+        Mat::Ceramic => (L_CERAMIC, L_CERAMIC, 0.75, 0.6),
+        Mat::Bread => (L_CERAMIC, L_CERAMIC, 1.0, 0.5),
+        Mat::Leather => (L_LEATHER, L_LEATHER, 0.8, 0.8),
+        Mat::Wicker => (L_WICKER, L_WICKER, 0.65, 1.0),
+        // Свежая побелка и её подкрашенные тона — на одном фото, цвет даёт перекраска.
+        Mat::Limewash => (L_LIMEWASH, L_LIMEWASH, 0.8, 0.7),
+        Mat::PlasterOchre | Mat::PlasterRose => (L_LIMEWASH, L_LIMEWASH, 1.0, 0.7),
         Mat::Ochre => (L_PLASTER, L_PLASTER, 1.0, 0.5),
         Mat::Bedrock => (L_ROCK, L_ROCK, 0.8, 1.0),
         Mat::Limonite => (L_SOIL, L_ROCK, 0.85, 1.0),
         Mat::Soot => (L_SOIL, L_SOIL, 0.95, 0.9),
         Mat::Shingle => (L_GRAVEL, L_GRAVEL, 0.45, 0.9),
         // Дерево без швов: волокна идут вдоль бревна (по развёртке, см. шейдер).
-        Mat::Timber => (L_BEAM, L_BEAM, 0.75, 1.0),
+        Mat::Timber => (L_BEAM, L_BEAM, 0.55, 1.0),
         _ => return None,
     })
 }
 
+/// Варианты слоя: та же поверхность, но другая картинка — черепица с другими сколами и
+/// потёками, кладка с другими камнями, штукатурка с другими пятнами. Постройка берёт основной
+/// слой или один из двух вариантов по своему номеру (`level::Builder::variant`), поэтому
+/// соседние дома не повторяют друг друга. У слоя без вариантов (или если файла варианта нет)
+/// оба места занимает он сам.
+pub fn variant_layers(base: u32) -> [u32; 2] {
+    use crate::surface_layers::*;
+    let v = match base {
+        L_ROOF => [L_ROOF_B, L_ROOF_C],
+        L_RUBBLE => [L_RUBBLE_B, L_RUBBLE_C],
+        L_ASHLAR => [L_ASHLAR_B, L_ASHLAR_C],
+        L_PLASTER => [L_PLASTER_B, L_PLASTER_C],
+        L_LIMEWASH => [L_LIMEWASH_B, L_LIMEWASH_C],
+        L_WOOD => [L_WOOD_B, L_WOOD_C],
+        _ => [base, base],
+    };
+    v.map(|l| if photo_layer_ok(l) { l } else { base })
+}
+
 static SURFACE_TEXTURES: std::sync::OnceLock<Option<(Handle<Image>, Handle<Image>)>> = std::sync::OnceLock::new();
+/// Карта дорог для шейдера земли: атлас, карта плиток, параметры (см. `level::roads`).
+static ROAD_TEXTURES: std::sync::OnceLock<(Handle<Image>, Handle<Image>, [Vec4; 2])> = std::sync::OnceLock::new();
 /// Каких слоёв не нашлось (или они битые): их место в массиве пустое.
 static MISSING_LAYERS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
@@ -848,20 +1004,47 @@ pub struct Flicker {
     pub phase: f32,
 }
 
-pub fn spawn_flame(commands: &mut Commands, mesh: Handle<Mesh>, material: Handle<FlameMaterial>, pos: Vec3, out: Vec3, phase: f32) {
-    commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_translation(pos), Billboard, NotShadowCaster, NotShadowReceiver));
-    // Свет чуть отодвинут от стены, чтобы стена освещалась ровнее.
-    let intensity = 45_000.0;
+/// Настенный факел: огонь факела (torch.rs) на гнезде у верха факела; свет чуть отодвинут
+/// от стены, чтобы стена освещалась ровнее.
+/// `pos` — чаша скобы, `out` — от стены (ноль — факел на столбе). Факел в скобе чуть
+/// отклонён от стены, как его и вставляли, чтобы огонь не лизал кладку.
+pub fn spawn_flame(commands: &mut Commands, cup: Vec3, out: Vec3, phase: f32) {
+    let axis = (Vec3::Y + out * 0.22).normalize();
+    // Кулак модели — в чаше; голова (гнездо огня) — выше по древку.
+    let head = cup + axis * crate::torch::HEAD_ABOVE_GRIP;
+    let fire = crate::torch::TorchFire::new(crate::torch::FireKind::Wall, (phase * 1000.0) as u32).with_light_offset(out * 0.55 - Vec3::Y * 0.22).in_holder(axis);
+    commands.spawn((Transform::from_translation(head), Visibility::default(), fire));
+}
+
+/// Костёр: несколько языков пламени разной высоты над углями (середина выше и ярче, по краям
+/// — короткие, у каждого своя фаза), один мерцающий свет. Одна карточка читалась плоским
+/// листом; языки-билборды, разнесённые по кругу, со всех сторон дают объём живого огня.
+/// `p` — середина углей, `r` — радиус огня (под котлом ~0,2: пламя лижет дно, не выше).
+pub fn spawn_fire(commands: &mut Commands, mesh: Handle<Mesh>, material: Handle<FlameMaterial>, p: Vec3, r: f32, phase: f32) {
+    // Карточка пламени 0,42 × 0,75 м с серединой в начале координат.
+    let tongue = |commands: &mut Commands, at: Vec3, s: Vec3| {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), Transform::from_translation(at + Vec3::Y * (0.75 * 0.5 * s.y - 0.04)).with_scale(s), Billboard, NotShadowCaster, NotShadowReceiver));
+    };
+    let k = (r / 0.3).clamp(0.5, 1.6);
+    tongue(commands, p, Vec3::new(1.45 * k, 1.15 * k, 1.0));
+    let n = 7;
+    for i in 0..n {
+        let a = std::f32::consts::TAU * i as f32 / n as f32 + phase * 0.37;
+        let d = r * (0.2 + 0.32 * ((i * 7 + 3) % 5) as f32 / 4.0);
+        let h = k * (0.45 + 0.5 * ((i * 3 + 1) % 4) as f32 / 3.0);
+        tongue(commands, p + Vec3::new(a.cos() * d, 0.0, a.sin() * d), Vec3::new(0.95 * k, h, 1.0));
+    }
+    let intensity = 60_000.0 * k;
     commands.spawn((
-        PointLight { color: Color::srgb(1.0, 0.58, 0.28), intensity, range: 13.0, radius: 0.15, shadow_maps_enabled: false, ..default() },
-        Transform::from_translation(pos + out * 0.35 + Vec3::Y * 0.1),
+        PointLight { color: Color::srgb(1.0, 0.55, 0.25), intensity, range: 14.0, radius: r.max(0.15), shadow_maps_enabled: false, ..default() },
+        Transform::from_translation(p + Vec3::Y * (0.55 * k)),
         Flicker { base: intensity, phase },
     ));
 }
 
 /// Камера, которая сейчас рисует (для снимков `MRPG_CAM` камера игрока выключена — небо и
 /// факелы должны идти за камерой снимка).
-fn active_camera<'a>(cameras: &'a Query<(&GlobalTransform, &Camera), With<Camera3d>>) -> Option<&'a GlobalTransform> {
+pub fn active_camera<'a>(cameras: &'a Query<(&GlobalTransform, &Camera), With<Camera3d>>) -> Option<&'a GlobalTransform> {
     cameras.iter().find(|(_, c)| c.is_active).or_else(|| cameras.iter().next()).map(|(t, _)| t)
 }
 
@@ -955,7 +1138,7 @@ fn setup_environment(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, m
     let sun = m.sun.normalize();
     commands.spawn((
         Mesh3d(meshes.add(sky_mesh(SKY_RADIUS))),
-        MeshMaterial3d(skies.add(SkyMaterial { sky: m.sky_uniform() })),
+        MeshMaterial3d(skies.add(SkyMaterial { sky: m.sky_uniform(), clouds: images.add(Image::default()), dome: default(), mountains: images.add(Image::default()) })),
         Transform::IDENTITY,
         SkyDome,
         NotShadowCaster,
@@ -1000,6 +1183,11 @@ pub struct SunLight;
 pub struct HazeVolume;
 
 const SKY_RADIUS: f32 = 900.0;
+
+/// На каком расстоянии от камеры стоит сфера неба (м).
+pub fn sky_dome_radius(settings: &crate::settings::Settings) -> f32 {
+    crate::settings::sky_radius(settings).min(SKY_RADIUS)
+}
 
 fn follow_sky(cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>, settings: Res<crate::settings::Settings>, mut sky: Query<&mut Transform, With<SkyDome>>) {
     let Some(cam) = active_camera(&cameras) else { return };
@@ -1064,20 +1252,41 @@ pub fn distance_fog(m: &Mood, draw_distance: f32) -> DistanceFog {
         // Свечение дымки к солнцу — слабее, чем у неба: иначе город против солнца тонет в оранжевом.
         directional_light_color: Color::linear_rgba(m.horizon_sun.0.x * 0.55, m.horizon_sun.0.y * 0.55, m.horizon_sun.0.z * 0.55, 1.0),
         directional_light_exponent: m.horizon_sun.1,
-        falloff: FogFalloff::from_visibility_colors(m.visibility.min(draw_distance), m.fog_far.0, m.fog_far.1),
+        falloff: fog_falloff(m, draw_distance),
     }
+}
+
+/// Как дымка густеет с расстоянием. В ясную погоду видно дальше, чем рисует камера, и дымка
+/// нужна только затем, чтобы край прорисовки не обрывался: ближняя треть чистая (деревья и
+/// стены в сотне метров — в полную силу, без молока), дальше дымка линейно густеет до края.
+/// В дождь чистая полоса короче, в туман дымка стоит от самой камеры и до края видимости.
+fn fog_falloff(m: &Mood, draw_distance: f32) -> FogFalloff {
+    if crate::far_terrain::far_active() {
+        // За краем прорисовки — дальняя земля с настоящими горами (far_terrain.rs): прятать
+        // край в молоко больше не нужно. Дымка — по погоде: в ясный день у купола неба
+        // (900 м) она едва заметна, дальше её ведёт воздушная перспектива дальней земли.
+        let end = m.visibility * 1.3;
+        return FogFalloff::Linear { start: end * 0.12 * (0.6 + 0.4 * m.dayness), end };
+    }
+    let end = m.visibility.min(draw_distance);
+    let clear = ((m.visibility / draw_distance - 1.0) / 0.5).clamp(0.0, 1.0) * (m.visibility / 2200.0).min(1.0);
+    FogFalloff::Linear { start: end * 0.32 * clear * (0.6 + 0.4 * m.dayness), end }
 }
 
 /// Цветокоррекция: чуть больше контраста в средних тонах, насыщенные света (закатное
 /// золото), чуть приглушённые тени — как на плёнке.
 pub fn color_grading(m: &Mood) -> ColorGrading {
     let section = |saturation: f32, contrast: f32| ColorGradingSection { saturation, contrast, ..default() };
+    // Днём — глубже тени и плотнее средние тона (как на референсе); на закате и ночью
+    // цветокоррекция прежняя: закаты и так контрастные, лишний контраст топит землю в черноте.
+    let k = ((m.sun.y - 0.2) / 0.3).clamp(0.0, 1.0) * (1.0 - m.night);
+    let l = |a: f32, b: f32| a + (b - a) * k;
     ColorGrading {
         // Ночью глаз привыкает к темноте, но краски уходят (сумеречное зрение).
-        global: ColorGradingGlobal { exposure: m.exposure, post_saturation: 1.0 - 0.3 * m.night - 0.15 * m.overcast, ..default() },
-        shadows: section(0.9, 1.12),
-        midtones: section(1.02, 1.2),
-        highlights: section(1.06, 1.0),
+        global: ColorGradingGlobal { exposure: m.exposure, post_saturation: l(1.0, 0.87) - 0.3 * m.night - 0.15 * m.overcast, ..default() },
+        shadows: section(l(0.9, 0.86), l(1.0, 1.08)),
+        midtones: section(l(1.02, 0.94), l(1.14, 1.2)),
+        highlights: section(l(1.06, 1.04), l(1.0, 1.08)),
     }
 }
 
@@ -1099,6 +1308,11 @@ mod tests {
     fn terrain_layers_match_shader() {
         assert_eq!(L_SOIL, 8);
         assert_eq!(L_GRAVEL, 18);
+        // Дороги в шейдере земли — слой утоптанной земли.
+        assert_eq!(crate::surface_layers::L_EARTH, 6);
+        assert_eq!(crate::level::roads::TILE + 2, crate::level::roads::SLOT);
+        // Вариант не догоняет полуступень ранга материала (с запасом на допуск детектора мерцания).
+        assert!((crate::level::VARIANTS - 1) as f32 * super::VARIANT_STEP < super::RANK_STEP - 0.0001);
     }
 
     /// Слой без файла (или другого размера) не должен выключать фото у остальных.

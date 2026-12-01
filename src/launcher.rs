@@ -33,12 +33,23 @@ pub fn install_crash_report() {
         default(info);
         let thread = std::thread::current().name().unwrap_or("?").to_string();
         let text = format!("Игра остановилась из-за ошибки (поток «{thread}»):\n\n{info}\n\nОтправьте этот текст разработчику.");
+        crate::gpu::note(&text);
+        // Упала отрисовка до первой картинки — попробовать другой способ рисования (перезапуск).
+        crate::gpu::on_panic(info);
         if let Some(path) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("crash.txt"))) {
             let _ = std::fs::write(&path, &text);
         }
         #[cfg(windows)]
         windows::message_box("Medieval RPG — ошибка", &text);
     }));
+}
+
+/// Окно с сообщением (в Windows). В других системах — только в консоль.
+pub fn message_box(caption: &str, text: &str) {
+    #[cfg(windows)]
+    windows::message_box(caption, text);
+    #[cfg(not(windows))]
+    eprintln!("{caption}: {text}");
 }
 
 /// Привести имя к виду, годному для карты и подписей: без управляющих символов, не длиннее 20 знаков.

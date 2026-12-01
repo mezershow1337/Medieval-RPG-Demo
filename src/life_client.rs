@@ -99,7 +99,6 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     let leather = mat(Color::srgb(0.35, 0.18, 0.1), 0.7, 0.0);
     let wax = mat(Color::srgb(0.2, 0.12, 0.05), 0.5, 0.0);
     let bronze = mat(Color::srgb(0.62, 0.45, 0.24), 0.4, 0.8);
-    let flame = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.6, 0.2), emissive: LinearRgba::rgb(14.0, 6.0, 1.5), unlit: true, ..default() });
     let mut m = |mesh: Mesh| meshes.add(mesh);
     let at = |y: f32| Transform::from_xyz(0.0, y, 0.0);
     use std::collections::HashMap;
@@ -150,10 +149,7 @@ fn setup_props(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut mat
     );
     parts.insert(Prop::Basket, PropParts(vec![(m(Cylinder::new(0.16, 0.16).into()), wicker.clone(), at(-0.16)), (m(Torus::new(0.006, 0.012).into()), wicker.clone(), at(0.0))]));
     parts.insert(Prop::Cup, PropParts(vec![(m(Cylinder::new(0.04, 0.08).into()), clay.clone(), at(0.03))]));
-    parts.insert(
-        Prop::Torch,
-        PropParts(vec![(m(Cylinder::new(0.02, 0.55).into()), dark_wood.clone(), at(0.05)), (m(Sphere::new(0.07).into()), flame.clone(), at(0.36))]),
-    );
+    // Факел — модель предмета и огонь (torch.rs, вешает night_lights.rs).
     parts.insert(Prop::Book, PropParts(vec![(m(Cuboid::new(0.2, 0.05, 0.26).into()), leather.clone(), Transform::IDENTITY)]));
     parts.insert(
         Prop::Tablet,
@@ -187,6 +183,21 @@ struct Look {
     input: PoseInput,
     props: [Option<Prop>; 2],
     lying: bool,
+}
+
+/// Высота подножия у кресла комита (верх подушки над помостом), м.
+pub const FOOT_REST: f32 = 0.15;
+
+/// Комит в кресле без жеста: таз над подушкой, стопы на подножии, руки на подлокотнике и
+/// колене. Из этой позы в Blender считается, как лежит хламида сидя (морф «sit»).
+pub fn rule_seat(i: &mut PoseInput) {
+    i.sit = 0.42;
+    i.crouch = 0.64;
+    i.lean = 0.06;
+    i.foot_rest = FOOT_REST;
+    i.pitch = -0.08;
+    i.right_grip = grip(0.2, 0.74, 0.02);
+    i.left_grip = grip(-0.15, 0.7, 0.0);
 }
 
 fn grip(x: f32, y: f32, z: f32) -> Option<Vec3> {
@@ -223,7 +234,12 @@ fn look_for(me: usize, role: Role, s: &NpcState, t: f32, phase: f32, night: bool
                 i.right_axis = Some(Vec3::new(-0.4, 0.3, 0.9).normalize());
             }
             props[0] = Some(prop);
-        } else if s.patrol && role == Role::Soldier {
+        } else if role == Role::Komes {
+            // Комит ступает степенно, левой придерживает край хламиды у пояса.
+            i.left_grip = grip(-0.12, 1.02, -0.17);
+            i.left_axis = Some(Vec3::X);
+            i.twist = 0.0;
+        } else if (s.patrol && role == Role::Soldier) || role == Role::Guardsman {
             i.right_grip = grip(0.26, 1.0, -0.12);
             i.right_axis = Some(Vec3::Y);
             props[0] = Some(Prop::Spear);
@@ -409,9 +425,29 @@ fn look_for(me: usize, role: Role, s: &NpcState, t: f32, phase: f32, night: bool
             i.left_axis = Some(axis);
             props[0] = Some(Prop::Broom);
         }
+        Act::Rule => {
+            // В кресле судьи: спина прямо, левая рука на колене, правой — жест речи (как на
+            // монетах и диптихах: ладонь вперёд), потом снова на подлокотник.
+            // Стоит он у переднего края кресла; таз — над подушкой сиденья (её верх на 0,58 м
+            // выше помоста, середина — на 0,45 м позади), стопы вместе на подножии.
+            rule_seat(&mut i);
+            i.twist = 0.06 * (tt * 0.17).sin();
+            i.pitch = -0.08 + 0.06 * (tt * 0.21).sin();
+            let g = ((tt * 0.23).sin() * 1.7 - 0.5).clamp(0.0, 1.0);
+            i.right_grip = Some(Vec3::new(0.2, 0.74, 0.02).lerp(Vec3::new(0.3, 1.2, -0.28), g));
+        }
+        Act::Review => {
+            // Смотр: стоит перед строем, левой держит хламиду, правой указывает.
+            i.pitch = 0.04;
+            let g = ((tt * 0.31).sin() * 1.5 - 0.3).clamp(0.0, 1.0);
+            i.twist = 0.18 * (tt * 0.13).sin();
+            i.right_grip = if g > 0.05 { Some(Vec3::new(0.24, 1.0, -0.22).lerp(Vec3::new(0.34, 1.46, -0.44), g)) } else { None };
+            i.left_grip = grip(-0.12, 1.02, -0.17);
+            i.left_axis = Some(Vec3::X);
+        }
         Act::Guard => {
             i.pitch = 0.1 * (tt * 0.11).sin();
-            if role == Role::Soldier {
+            if matches!(role, Role::Soldier | Role::Guardsman) {
                 i.right_grip = grip(0.26, 1.02, -0.1);
                 i.right_axis = Some(Vec3::Y);
                 props[0] = Some(Prop::Spear);
@@ -544,6 +580,10 @@ fn drive_residents(
     mut slots: Query<(&mut Transform, &mut Visibility), (With<PropSlot>, Without<ResidentView>)>,
     mood: Option<Res<crate::daylight::CurrentMood>>,
     mut frame: Local<u32>,
+    (others, mut crowd): (
+        Query<&GlobalTransform, (Or<(With<crate::trade_client::MerchantNpc>, With<crate::player::LocalPlayer>, With<crate::client::RemoteActor>)>, Without<ResidentView>)>,
+        Local<Crowd>,
+    ),
 ) {
     *frame = frame.wrapping_add(1);
     let t = time.elapsed_secs();
@@ -573,6 +613,8 @@ fn drive_residents(
     if spots.0.len() != n {
         spots.0 = vec![None; n];
     }
+    // Расталкивание: соседей берём по прошлому кадру, торговцы, игрок и бойцы стоят твёрдо.
+    crowd.rebuild(n, others.iter().map(|g| g.translation()));
     for (r, mut tf, mut vis, children, mut gait, fallen) in &mut people {
         let i = r.index;
         let scale = tf.scale.y;
@@ -596,6 +638,21 @@ fn drive_residents(
         if let Some(spot) = spots.0.get_mut(i) {
             *spot = (!fallen && s.act != Act::Away).then(|| s.pos.xz());
         }
+        let in_crowd = !fallen && s.lie.is_none() && !matches!(s.act, Act::Away | Act::Sleep);
+        crowd.raw[i] = in_crowd.then_some(s.pos);
+        // Сдвиг от соседей: житель по плану мог встать в другого — разводим по кругу, плавно,
+        // и не в стену. Сервер ведёт жителя по плану, сдвиг — только на экране (до полуметра).
+        let nudge = if in_crowd {
+            let want = crowd.push(i, s.pos);
+            let want = if want.length_squared() > 1e-4 && !level.body_is_free(&crate::collision::Body::STANDING, s.pos + Vec3::new(want.x, 0.1, want.y)) { Vec2::ZERO } else { want };
+            let o = &mut crowd.offset[i];
+            *o += (want - *o) * (1.0 - (-4.0 * dt).exp());
+            *o
+        } else {
+            crowd.offset[i] = Vec2::ZERO;
+            Vec2::ZERO
+        };
+        let s = NpcState { pos: s.pos + Vec3::new(nudge.x, 0.0, nudge.y), ..s };
         if fallen {
             continue;
         }
@@ -660,6 +717,87 @@ fn drive_residents(
             }
         }
     }
+}
+
+/// Ближе этого (по горизонтали) двое людей не стоят: житель отходит в сторону.
+const PERSONAL_R: f32 = 0.7;
+/// От торговца, игрока, бойца — чуть дальше (они сами не отходят).
+const FIXED_R: f32 = 0.75;
+/// Дальше этого от своего места по плану житель не отходит.
+const NUDGE_MAX: f32 = 0.6;
+
+/// Кто где стоит в прошлом кадре — для расталкивания жителей.
+#[derive(Default)]
+pub(crate) struct Crowd {
+    /// Место по плану (без сдвига) каждого жителя в толпе.
+    raw: Vec<Option<Vec3>>,
+    /// Сглаженный сдвиг каждого жителя.
+    offset: Vec<Vec2>,
+    grid: std::collections::HashMap<(i32, i32), Vec<usize>>,
+    fixed: Vec<Vec3>,
+}
+
+fn crowd_cell(p: Vec3) -> (i32, i32) {
+    ((p.x / PERSONAL_R).floor() as i32, (p.z / PERSONAL_R).floor() as i32)
+}
+
+impl Crowd {
+    pub(crate) fn rebuild(&mut self, n: usize, fixed: impl Iterator<Item = Vec3>) {
+        self.raw.resize(n, None);
+        self.offset.resize(n, Vec2::ZERO);
+        self.grid.clear();
+        for (i, p) in self.raw.iter().enumerate() {
+            if let Some(p) = p {
+                self.grid.entry(crowd_cell(*p)).or_default().push(i);
+            }
+        }
+        self.fixed.clear();
+        self.fixed.extend(fixed);
+    }
+
+    /// Куда отойти жителю `me`, стоящему (по плану) в `p`: от соседей ближе `PERSONAL_R` —
+    /// каждому на половину нахлёста, от торговцев, игрока и бойцов — на весь.
+    pub(crate) fn push(&self, me: usize, p: Vec3) -> Vec2 {
+        let mut out = Vec2::ZERO;
+        let (cx, cz) = crowd_cell(p);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                for &j in self.grid.get(&(cx + dx, cz + dz)).into_iter().flatten() {
+                    if j == me {
+                        continue;
+                    }
+                    let Some(q) = self.raw[j] else { continue };
+                    if (q.y - p.y).abs() < 1.2 {
+                        out += apart(me, j, p.xz() - q.xz(), PERSONAL_R) * 0.5;
+                    }
+                }
+            }
+        }
+        for q in &self.fixed {
+            if (q.y - p.y).abs() < 1.2 {
+                out += apart(me, usize::MAX, p.xz() - q.xz(), FIXED_R);
+            }
+        }
+        out.clamp_length_max(NUDGE_MAX)
+    }
+}
+
+/// Насколько разойтись, если между двумя `d` (от другого ко мне) меньше `r`. Стоят точка
+/// в точку — расходятся в стороны по номерам (одинаково на всех клиентах).
+fn apart(me: usize, other: usize, d: Vec2, r: f32) -> Vec2 {
+    let len = d.length();
+    if len >= r {
+        return Vec2::ZERO;
+    }
+    let dir = if len > 1e-3 {
+        d / len
+    } else {
+        let (a, b) = (me.min(other), me.max(other));
+        let ang = (a.wrapping_mul(2654435761) ^ b.wrapping_mul(40503)) as f32 * 0.618;
+        let v = Vec2::from_angle(ang);
+        if me < other { v } else { -v }
+    };
+    dir * (r - len)
 }
 
 /// Ближе этого житель виден всегда, куда бы ни смотрела камера: его голос рядом.
@@ -1063,6 +1201,35 @@ mod tests {
         v.sees_person(feet, v.eye.distance(feet), BODY_REACH)
     }
 
+    /// Сидя в кресле хламида целиком ложится по морфу «sit», стоя и в приседе — не трогается;
+    /// стопы стоят на подножии, а не в нём.
+    #[test]
+    fn komes_seat_drives_sit_cloth() {
+        let mut i = PoseInput::default();
+        rule_seat(&mut i);
+        let s = crate::rig::solve_pose(&i);
+        assert!(crate::rig::sit_share(&s.pose) > 0.99);
+        let crouch = crate::rig::solve_pose(&PoseInput { crouch: 1.0, ..default() });
+        assert!(crate::rig::sit_share(&crouch.pose) < 0.01);
+        assert!(crate::rig::sit_share(&crate::rig::solve_pose(&PoseInput::default()).pose) < 0.01);
+    }
+
+    /// Поза комита в кресле для симуляции ткани в Blender (tools/models/blender):
+    /// `MRPG_POSE_OUT=komes_sit.json cargo test komes_seat_pose -- --ignored`.
+    #[test]
+    #[ignore]
+    fn komes_seat_pose() {
+        let mut i = PoseInput::default();
+        rule_seat(&mut i);
+        let s = crate::rig::solve_pose(&i);
+        let q: Vec<String> = s.pose.rot.iter().map(|r| format!("[{},{},{},{}]", r.x, r.y, r.z, r.w)).collect();
+        let p = s.pose.pelvis;
+        let json = format!("{{\"pelvis\":[{},{},{}],\"rot\":[{}],\"foot_rest\":{}}}", p.x, p.y, p.z, q.join(","), FOOT_REST);
+        let out = std::env::var("MRPG_POSE_OUT").unwrap_or_else(|_| "komes_sit.json".into());
+        std::fs::write(&out, json).unwrap();
+        println!("поза записана в {out}");
+    }
+
     #[test]
     fn view_cone_keeps_frame_and_drops_back() {
         let v = cone(None);
@@ -1080,6 +1247,25 @@ mod tests {
         assert!(sees(&cone(Some(Vec3::new(1.0, 0.15, 0.4).normalize())), feet), "тень тянется в кадр");
         // Высокое солнце: тень короткая, в кадр не попадает.
         assert!(!sees(&cone(Some(Vec3::new(0.2, 1.0, 0.1).normalize())), feet));
+    }
+
+    /// Двое, поставленные планом в одну точку, расходятся; соседи на нормальном расстоянии
+    /// стоят на месте; от торговца и игрока житель отходит сам.
+    #[test]
+    fn crowd_pushes_people_apart() {
+        let mut c = Crowd::default();
+        c.raw = vec![Some(Vec3::new(5.0, 0.0, 5.0)), Some(Vec3::new(5.0, 0.0, 5.0)), Some(Vec3::new(8.0, 0.0, 5.0)), Some(Vec3::new(9.0, 0.0, 5.0))];
+        c.rebuild(4, [Vec3::new(20.0, 0.0, 20.2)].into_iter());
+        let a = c.push(0, c.raw[0].unwrap());
+        let b = c.push(1, c.raw[1].unwrap());
+        assert!(a.length() > 0.3 && b.length() > 0.3, "{a} {b}");
+        assert!((a + b).length() < 1e-3, "расходятся в разные стороны: {a} {b}");
+        assert_eq!(c.push(2, c.raw[2].unwrap()), Vec2::ZERO, "в метре друг от друга — стоят");
+        // Житель у торговца (20 см) отходит на весь нахлёст.
+        let near = c.push(9, Vec3::new(20.0, 0.0, 20.0));
+        assert!(near.y < -0.5 && near.length() <= NUDGE_MAX + 1e-4, "{near}");
+        // Этажом выше — не мешает.
+        assert_eq!(c.push(9, Vec3::new(20.0, 3.0, 20.0)), Vec2::ZERO);
     }
 
     #[test]
@@ -1110,6 +1296,8 @@ mod tests {
             Act::Hoe,
             Act::Bathe,
             Act::Cower,
+            Act::Rule,
+            Act::Review,
         ];
         for act in acts {
             for t in [0.0, 0.7, 3.1] {

@@ -51,6 +51,9 @@ pub struct Settings {
     pub ambient: f32,
     /// Показывать FPS и пинг в углу экрана.
     pub show_fps: bool,
+    /// Дальние горы и земля до горизонта — настоящий рельеф (far_terrain.rs); выключено —
+    /// прежняя картинка гор на небе (дешевле для слабых видеокарт).
+    pub far_land: bool,
     /// Мини-карта в правом верхнем углу (N — показать/спрятать).
     pub minimap: bool,
     /// Масштаб мини-карты: номер в [`MINIMAP_RADII`].
@@ -65,6 +68,8 @@ pub struct Settings {
     pub look: crate::appearance::Look,
     /// Стартовый набор, выбранный в окне персонажа.
     pub kit: crate::start_kit::StartKit,
+    /// Способ рисования: auto (как выберет игра), vulkan, dx12, gl. См. `gpu.rs`.
+    pub gpu: String,
 }
 
 /// Готовые наборы графики.
@@ -117,6 +122,7 @@ impl Default for Settings {
             sfx: 0.9,
             ambient: 0.8,
             show_fps: false,
+            far_land: true,
             minimap: true,
             minimap_zoom: 1,
             show_controls: false,
@@ -125,6 +131,7 @@ impl Default for Settings {
             nickname: crate::protocol::clean_name(&std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default()),
             look: crate::appearance::Look::PLAYER_DEFAULT,
             kit: Default::default(),
+            gpu: "auto".into(),
         };
         // По умолчанию — средние: игра должна идти плавно и на обычной видеокарте.
         s.apply_preset(Preset::Medium);
@@ -147,6 +154,17 @@ impl Settings {
         self.effects = fx;
         self.textures = tx;
         self.render_scale = rs;
+    }
+
+    /// Ничего не выше набора `p` (что уже ниже — так и остаётся).
+    pub fn lower_to(&mut self, p: Preset) {
+        let (d, sh, w, fx, tx, rs) = p.values();
+        self.draw_distance = self.draw_distance.min(d);
+        self.shadows = self.shadows.min(sh);
+        self.water = self.water.min(w);
+        self.effects = self.effects.min(fx);
+        self.textures = self.textures.min(tx);
+        self.render_scale = self.render_scale.min(rs);
     }
 
     /// Какой набор совпадает с текущими значениями (если совпадает).
@@ -208,7 +226,8 @@ impl Settings {
         format!(
             "# Настройки Medieval RPG. Можно править руками; неизвестные строки пропускаются.\n\
              draw_distance = {}\nshadows = {}\nwater = {}\neffects = {}\ntextures = {}\nrender_scale = {}\n\
-             vsync = {}\nwindow_mode = {}\nfov = {}\nsensitivity = {}\nvolume = {}\nmusic = {}\nsfx = {}\nambient = {}\nshow_fps = {}\nminimap = {}\nminimap_zoom = {}\nshow_controls = {}\nlast_address = {}\nnickname = {}\nlook = {}\nkit = {}\n",
+             vsync = {}\nwindow_mode = {}\nfov = {}\nsensitivity = {}\nvolume = {}\nmusic = {}\nsfx = {}\nambient = {}\nshow_fps = {}\nfar_land = {}\nminimap = {}\nminimap_zoom = {}\nshow_controls = {}\nlast_address = {}\nnickname = {}\nlook = {}\nkit = {}\n\
+             # Способ рисования: auto, vulkan, dx12 или gl (OpenGL — для старых видеокарт).\ngpu = {}\n",
             self.draw_distance,
             self.shadows,
             self.water,
@@ -224,6 +243,7 @@ impl Settings {
             self.sfx,
             self.ambient,
             b(self.show_fps),
+            b(self.far_land),
             b(self.minimap),
             self.minimap_zoom,
             b(self.show_controls),
@@ -231,6 +251,7 @@ impl Settings {
             self.nickname,
             self.look.to_text(),
             self.kit.to_text(),
+            self.gpu,
         )
     }
 
@@ -266,6 +287,7 @@ impl Settings {
                 "sfx" => s.sfx = f(s.sfx),
                 "ambient" => s.ambient = f(s.ambient),
                 "show_fps" => s.show_fps = b(s.show_fps),
+                "far_land" => s.far_land = b(s.far_land),
                 "minimap" => s.minimap = b(s.minimap),
                 "show_controls" => s.show_controls = b(s.show_controls),
                 "minimap_zoom" => s.minimap_zoom = u(s.minimap_zoom).min(MINIMAP_RADII.len() as u8 - 1),
@@ -273,6 +295,7 @@ impl Settings {
                 "nickname" => s.nickname = crate::protocol::clean_name(v),
                 "look" => s.look = crate::appearance::Look::from_text(v).unwrap_or(s.look),
                 "kit" => s.kit = crate::start_kit::StartKit::from_text(v).unwrap_or(s.kit),
+                "gpu" => s.gpu = v.to_lowercase(),
                 _ => {}
             }
         }
@@ -312,7 +335,19 @@ impl Settings {
 static STARTUP: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
 
 pub fn startup() -> &'static Settings {
-    STARTUP.get_or_init(Settings::load)
+    STARTUP.get_or_init(|| {
+        let mut s = Settings::load();
+        // Безопасный режим (`--safe` или переход после чёрного экрана): графика не выше низкой.
+        if crate::gpu::safe_mode() {
+            let before = s.clone();
+            s.lower_to(Preset::Low);
+            if s != before {
+                crate::gpu::note("Безопасный режим: графика снижена до «Низкие» (сохранено в settings.txt)");
+                s.save();
+            }
+        }
+        s
+    })
 }
 
 pub struct SettingsPlugin;
@@ -469,6 +504,13 @@ pub struct SceneTarget {
     node: Option<Entity>,
 }
 
+impl SceneTarget {
+    /// Узел интерфейса с картинкой сцены (его нельзя прятать вместе с интерфейсом).
+    pub fn node(&self) -> Option<Entity> {
+        self.node
+    }
+}
+
 #[derive(Component)]
 struct UiCamera;
 
@@ -518,7 +560,12 @@ fn apply_render_scale(
     }
     let size = ((full.as_vec2() * scale).round().as_uvec2()).max(UVec2::splat(64));
     if target.image.is_none() || target.size != size {
-        let image = Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb));
+        // OpenGL (старые видеокарты) не умеет второй формат вида текстуры — там сразу sRGB.
+        let image = if crate::gpu::is_gl() {
+            Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8UnormSrgb, None)
+        } else {
+            Image::new_target_texture(size.x, size.y, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb))
+        };
         let handle = images.add(image);
         target.image = Some(handle.clone());
         target.size = size;
@@ -573,9 +620,27 @@ fn apply_water(settings: Res<Settings>, mut mats: ResMut<Assets<crate::sky::Wate
     }
 }
 
-/// Отмечает мелкие меши (предметы, утварь, товары), которым назначена дальность видимости.
+/// Отмечает меши, которые прошли через [`detail_ranges`]. `small` — мелочь (предметы, утварь,
+/// товары), ей назначена дальность видимости; `own` — дальность, с которой меш появился
+/// (ступени LOD растений и камней): её не затираем, а только обрезаем по дальности мелочи.
 #[derive(Component)]
-struct DetailRanged;
+struct DetailRanged {
+    small: bool,
+    own: Option<VisibilityRange>,
+}
+
+/// Дальность мелочи для меша со своей дальностью `own`: своя, но не дальше `limit`. Раньше
+/// своя затиралась целиком, и у лоз, кустов и камней все ступени LOD рисовались разом:
+/// вблизи под ягодами грозди проступал бугристый конус дальней грозди.
+fn clamp_range(own: &VisibilityRange, limit: &VisibilityRange) -> VisibilityRange {
+    let end = own.end_margin.start.min(limit.end_margin.start)..own.end_margin.end.min(limit.end_margin.end);
+    if own.start_margin.end > end.start {
+        // Ступень целиком дальше предела — не рисуется вовсе.
+        let s = own.start_margin.start;
+        return VisibilityRange { start_margin: s..s, end_margin: s..s, use_aabb: own.use_aabb };
+    }
+    VisibilityRange { start_margin: own.start_margin.clone(), end_margin: end, use_aabb: own.use_aabb }
+}
 
 /// Тело человека, которому назначена дальность видимости ([`Settings::people_distance`]).
 #[derive(Component)]
@@ -587,9 +652,9 @@ struct PeopleRanged;
 fn detail_ranges(
     mut commands: Commands,
     settings: Res<Settings>,
-    fresh: Query<(Entity, &Aabb, &GlobalTransform), (With<Mesh3d>, Without<DetailRanged>, Without<SkinnedMesh>, Without<NoDetailRange>)>,
+    fresh: Query<(Entity, &Aabb, &GlobalTransform, Option<&VisibilityRange>), (With<Mesh3d>, Without<DetailRanged>, Without<PeopleRanged>, Without<SkinnedMesh>, Without<NoDetailRange>)>,
     fresh_people: Query<Entity, (With<SkinnedMesh>, Without<PeopleRanged>, Without<NoDetailRange>)>,
-    mut ranged: Query<&mut VisibilityRange, (With<DetailRanged>, Without<PeopleRanged>)>,
+    mut ranged: Query<(&mut VisibilityRange, &DetailRanged), Without<PeopleRanged>>,
     mut people: Query<&mut VisibilityRange, (With<PeopleRanged>, Without<DetailRanged>)>,
 ) {
     let end = settings.detail_distance();
@@ -598,20 +663,28 @@ fn detail_ranges(
     // Мелочь меряем до середины рамки: у мешей уровня (утварь, инструмент, светильники)
     // своя точка в начале координат, и по ней вдали от города они пропадали вовсе.
     let detail = |end: f32| VisibilityRange { use_aabb: true, ..range(end) };
-    for (e, aabb, gt) in &fresh {
+    for (e, aabb, gt, own) in &fresh {
         let size = Vec3::from(aabb.half_extents) * 2.0 * gt.scale().abs();
-        if size.max_element() < 2.5 {
-            commands.entity(e).insert((DetailRanged, detail(end)));
-        } else {
-            commands.entity(e).insert((DetailRanged,));
-        }
+        let small = size.max_element() < 2.5;
+        let mark = DetailRanged { small, own: own.cloned() };
+        match (small, own) {
+            (true, Some(own)) => commands.entity(e).insert((clamp_range(own, &detail(end)), mark)),
+            (true, None) => commands.entity(e).insert((detail(end), mark)),
+            (false, _) => commands.entity(e).insert(mark),
+        };
     }
     for e in &fresh_people {
         commands.entity(e).insert((PeopleRanged, range(far)));
     }
     if settings.is_changed() {
-        for mut r in &mut ranged {
-            *r = detail(end);
+        for (mut r, mark) in &mut ranged {
+            if !mark.small {
+                continue;
+            }
+            *r = match &mark.own {
+                Some(own) => clamp_range(own, &detail(end)),
+                None => detail(end),
+            };
         }
         for mut r in &mut people {
             *r = range(far);
@@ -673,6 +746,23 @@ pub fn effects_name(v: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ступени LOD (лоза: ближняя гроздь до 14–22 м, дальняя с 14–22 м) сохраняют свои
+    /// дальности, а дальше предела мелочи не рисуются.
+    #[test]
+    fn detail_range_keeps_lod_steps() {
+        let r = |a: f32, b: f32, c: f32, d: f32| VisibilityRange { start_margin: a..b, end_margin: c..d, use_aabb: false };
+        let limit = VisibilityRange { use_aabb: true, ..r(0.0, 0.0, 90.0, 98.0) };
+        let near = clamp_range(&r(0.0, 0.0, 14.0, 22.0), &limit);
+        assert_eq!((near.start_margin, near.end_margin), (0.0..0.0, 14.0..22.0));
+        let far = clamp_range(&r(14.0, 22.0, 42.0, 57.0), &limit);
+        assert_eq!((far.start_margin.clone(), far.end_margin.clone()), (14.0..22.0, 42.0..57.0));
+        assert!(!far.is_visible_at_all(5.0), "дальняя ступень вблизи не рисуется");
+        let imp = clamp_range(&r(42.0, 57.0, 315.0, 345.0), &limit);
+        assert_eq!(imp.end_margin, 90.0..98.0);
+        let gone = clamp_range(&r(120.0, 135.0, 315.0, 345.0), &limit);
+        assert!((0..400).all(|d| !gone.is_visible_at_all(d as f32)));
+    }
 
     #[test]
     fn text_round_trip() {

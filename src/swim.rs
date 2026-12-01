@@ -323,7 +323,8 @@ fn underwater_view(
     let mut wall = None;
     let t = time.elapsed_secs_wrapped();
     let (light, night) = mood.as_ref().map_or((1.0, 0.0), |m| (m.0.lux / 100_000.0, m.0.night));
-    let light = light.clamp(0.02, 1.0).sqrt() * (1.0 - 0.6 * night);
+    // Ночью под водой темно, но не чернота: толща чуть светится лунным светом.
+    let light = (light.clamp(0.02, 1.0).sqrt() * (1.0 - 0.6 * night)).max(0.1);
     for (e, gt, cam, mut fog) in &mut cams {
         let p = gt.translation();
         let under = crate::water::is_water(p.x, p.z) && p.y < crate::water::surface_y(p.x, p.z, t) - 0.03;
@@ -343,7 +344,9 @@ fn underwater_view(
         let c = Vec3::new(0.05, 0.22, 0.24) * light * dim;
         *fog = DistanceFog {
             color: Color::linear_rgb(c.x, c.y, c.z),
-            directional_light_color: Color::linear_rgba(0.2 * light, 0.35 * light, 0.3 * light, 0.4),
+            // Без рассеяния солнца в дымке: Bevy гасит его по карте теней в точке, и на изнанке
+            // волн выходил круг с резким краем (вокруг направления на солнце).
+            directional_light_color: Color::NONE,
             directional_light_exponent: 8.0,
             falloff: FogFalloff::from_visibility(26.0),
         };
@@ -460,13 +463,14 @@ mod tests {
     fn climbs_out_on_quay_beach_and_pier() {
         let level = crate::level::colliders(crate::level::layout());
         let float = WATER_Y - FLOAT;
-        // Набережная Карантинной бухты: плывём на запад, к стенке.
-        let (feet, out) = swim_ashore(&level, Vec3::new(312.0, float, 20.0), std::f32::consts::FRAC_PI_2, 30.0);
+        // Набережная порта в Карантинной бухте: плывём на запад, к стенке.
+        let dz = crate::level::PORT_SHIFT.z;
+        let (feet, out) = swim_ashore(&level, Vec3::new(312.0, float, 20.0 + dz), std::f32::consts::FRAC_PI_2, 30.0);
         assert!(out && feet.x < 303.0, "не выбрались к набережной: {feet}");
         // Причал: плывём к его боку с севера и выбираемся на настил.
-        let (feet, out) = swim_ashore(&level, Vec3::new(318.0, float, 40.0), 0.0, 30.0);
-        assert!(out && feet.y > -0.3, "не выбрались на причал: {feet}");
-        // Северный пляж: плывём к берегу на юг.
+        let (feet, out) = swim_ashore(&level, Vec3::new(318.0, float, 40.0 + dz), 0.0, 30.0);
+        assert!(out && feet.y > crate::level::SHORE_Y - 0.3, "не выбрались на причал: {feet}");
+        // Полоса гальки под северным обрывом: плывём к берегу на юг.
         let (feet, out) = swim_ashore(&level, Vec3::new(-150.0, float, -215.0), std::f32::consts::PI, 60.0);
         assert!(out, "застряли у пляжа: {feet}");
         // Восточный берег бухты.

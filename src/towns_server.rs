@@ -82,6 +82,11 @@ impl Locks {
         }
     }
 
+    /// Может ли житель открыть дверь: в купленный или снятый игроком дом без ключа не войти.
+    pub fn npc_may_open(&self, door: u32) -> bool {
+        !self.frozen.contains(&door) && !self.door_estate.get(&door).is_some_and(|e| self.allowed.contains_key(e))
+    }
+
     /// Сундук стоит в доме этого игрока (купленном, снятом или где он гость).
     pub fn own_container(&self, container: u32, player: u64) -> bool {
         self.container_estate.get(&container).and_then(|e| self.allowed.get(e)).is_some_and(|who| who.contains(&player))
@@ -154,11 +159,7 @@ pub struct TownWorld {
 }
 
 fn save_path() -> Option<std::path::PathBuf> {
-    match std::env::var("MRPG_SAVE").ok().as_deref() {
-        Some("off") | Some("0") => None,
-        Some(p) if !p.is_empty() => Some(p.into()),
-        _ => Some(data_dir().join("herson-world.json")),
-    }
+    crate::saves::world_path()
 }
 
 impl TownWorld {
@@ -424,6 +425,8 @@ fn apply_switches(tw: &TownWorld, level: &LevelColliders, locks: &mut Locks) {
     for (s, doors) in cat.site_doors.iter().enumerate() {
         let built = tw.towns.sites.get(s).copied().unwrap_or(0) >= SITE_DONE;
         for d in doors {
+            // Пока дом не достроен, створок нет: проём пустой.
+            level.set_door_leafless(*d as usize, !built);
             if !built {
                 locks.frozen.insert(*d);
                 level.set_door_open(*d as usize, true);
@@ -893,25 +896,37 @@ fn save_world(time: Res<Time>, mut tw: ResMut<TownWorld>, loot: Res<LootWorld>) 
     tw.last_save = now;
     tw.dirty = false;
     let Some(path) = tw.save_path.clone() else { return };
-    let cat = estates();
-    let mut storage = Vec::new();
-    for spec in &cat.estates {
-        for c in &spec.containers {
-            let Some(inv) = loot.corpses.get(&(CONTAINER_ID_BASE + *c as u64)).map(|c| &c.inv) else { continue };
-            if inv.grid.items.is_empty() {
-                continue;
+    if let Some(json) = tw.save_text(&loot) {
+        let _ = crate::saves::write_atomic(&path, &json);
+    }
+}
+
+impl TownWorld {
+    /// Мир в файл сохранения (города, усадьбы, вещи в сундуках усадеб) — и для текущей игры,
+    /// и для слота (см. `saves.rs`).
+    pub fn save_text(&self, loot: &LootWorld) -> Option<String> {
+        let cat = estates();
+        let mut storage = Vec::new();
+        for spec in &cat.estates {
+            for c in &spec.containers {
+                let Some(inv) = loot.corpses.get(&(CONTAINER_ID_BASE + *c as u64)).map(|c| &c.inv) else { continue };
+                if inv.grid.items.is_empty() {
+                    continue;
+                }
+                storage.push((*c, inv.grid.items.iter().map(|p| SavedPlaced { name: p.item.info().name.to_string(), placed: p.clone() }).collect()));
             }
-            storage.push((*c, inv.grid.items.iter().map(|p| SavedPlaced { name: p.item.info().name.to_string(), placed: p.clone() }).collect()));
         }
+        // Сундуки ещё не разложены (сохраняют в первый же кадр) — пишем, что загрузили.
+        if storage.is_empty() && !self.pending_storage.is_empty() {
+            storage = self.pending_storage.clone();
+        }
+        let file = SaveFile { version: 1, towns: self.towns.clone(), estates: self.estates.clone(), storage };
+        serde_json::to_string(&file).ok()
     }
-    let file = SaveFile { version: 1, towns: tw.towns.clone(), estates: tw.estates.clone(), storage };
-    let Ok(json) = serde_json::to_string(&file) else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+
+    /// Дата в мире текстом («вторая неделя октября 510 г.»).
+    pub fn date(&self) -> String {
+        date_text(self.towns.week)
     }
 }
 

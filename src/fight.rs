@@ -114,7 +114,7 @@ impl Plugin for FightPlugin {
                     .chain()
                     .in_set(FightSet),
             )
-            .add_systems(Update, (refresh_view_weapon, refresh_view_arm));
+            .add_systems(Update, (refresh_view_weapon, refresh_view_arm, refresh_view_shield));
     }
 }
 
@@ -167,7 +167,70 @@ pub fn spawn_view_sword(parent: &mut ChildSpawnerCommands, assets: &CharacterAss
     for left in [false, true] {
         parent.spawn((ViewArmRoot, crate::rig::NeedsViewArm(None, left), Transform::default(), Visibility::default(), crate::self_body::Shade::NoShadow));
     }
+    // Щит в левой руке: модель появляется, когда щит надет (`refresh_view_shield`).
+    parent.spawn((ViewShield(None), Transform::default(), Visibility::Hidden, crate::self_body::Shade::NoShadow));
 }
+
+/// Щит от первого лица и какой щит в нём показан.
+#[derive(Component)]
+struct ViewShield(Option<crate::rig::ShieldKind>);
+
+/// Надел или снял щит — меняем модель в левой руке.
+fn refresh_view_shield(mut commands: Commands, local: Query<&LocalFighter>, mut shown: Query<(Entity, &mut ViewShield)>) {
+    let Ok(f) = local.single() else { return };
+    let want = crate::client::shield_of(ActorKind::Player, f.fighter.has_shield, &f.gear);
+    for (e, mut s) in &mut shown {
+        if s.0 == want {
+            continue;
+        }
+        s.0 = want;
+        commands.entity(e).despawn_related::<Children>();
+        if let Some(kind) = want {
+            commands.entity(e).insert(crate::rig::NeedsShield(kind));
+        }
+    }
+}
+
+/// Щит от первого лица в пространстве камеры (до опускания рук при взгляде под ноги).
+/// В покое щит висит на согнутой левой руке у бедра: в левом нижнем углу видна его кромка
+/// и изнанка с кулаком на ручке. В блоке щит поднят перед грудью: он закрывает левую и
+/// нижнюю часть кадра, а верхняя кромка — чуть ниже прицела, чтобы врага было видно поверх.
+/// `raise` — за сколько щит поднимается (`combat::GUARD_RAISE_SHIELD`).
+fn view_shield_pose(action: &Action, raise: f32, time: f32) -> (Vec3, Quat) {
+    let rest = (Vec3::new(-0.5, -0.64, -0.5), Quat::from_rotation_y(1.0) * Quat::from_rotation_x(-0.08));
+    let block = (SHIELD_BLOCK_POS, Quat::from_rotation_y(-0.1) * Quat::from_rotation_x(-0.06));
+    let smooth = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mix = |a: (Vec3, Quat), b: (Vec3, Quat), k: f32| (a.0.lerp(b.0, k), a.1.slerp(b.1, k));
+    match *action {
+        Action::Guard { t } => {
+            let (pos, rot) = mix(rest, block, smooth(t / raise.max(0.01)));
+            // Окно парирования: щит коротко выбрасывают навстречу удару и возвращают.
+            let punch = (((t - raise) / combat::PARRY_ACTIVE).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+            (pos + Vec3::new(0.01, 0.015, -0.05) * punch, rot)
+        }
+        Action::GuardStagger { t, dur } => {
+            // Удар в щит: его вбивает к лицу и чуть разворачивает, потом рука выравнивает.
+            let k = (1.0 - t / dur.max(0.01)).max(0.0);
+            let wobble = (time * 30.0).sin() * 0.015 * k;
+            (block.0 + Vec3::new(-0.03, 0.05 + wobble, 0.1) * k, block.1 * Quat::from_rotation_x(0.22 * k) * Quat::from_rotation_z(-0.12 * k))
+        }
+        // Пока бьёт, щит прижат к боку и не лезет под клинок.
+        Action::Windup { .. } | Action::Strike { .. } | Action::Recovery { .. } => (rest.0 + Vec3::new(-0.03, -0.02, 0.02), rest.1 * Quat::from_rotation_y(0.12)),
+        Action::Recoil { t, dur } | Action::Stagger { t, dur } => {
+            let k = (1.0 - t / dur.max(0.01)).max(0.0);
+            (rest.0 + Vec3::new(-0.04, -0.05, 0.04) * k, rest.1)
+        }
+        _ => rest,
+    }
+}
+
+/// Середина щита в блоке (пространство камеры): верхняя кромка (полвысоты щита над ней) —
+/// чуть ниже прицела.
+const SHIELD_BLOCK_POS: Vec3 = Vec3::new(-0.15, -0.515, -0.57);
+
 
 /// Какое оружие показано от первого лица.
 #[derive(Component)]
@@ -303,9 +366,59 @@ fn tick_local(time: Res<Time>, mut local: Query<(&mut LocalPlayer, &mut LocalFig
 
 /// Для снимков: `MRPG_FP_POSE=фаза:удар:доля` (см. `combat::showcase_action`) застывает своё
 /// действие от первого лица; `MRPG_FP_AIM=ur` — метка направления у прицела.
-fn fp_pose_for_shots(mut local: Query<&mut LocalFighter>, mut aim: ResMut<AttackAim>) {
-    let Ok(mut f) = local.single_mut() else { return };
-    let spec = std::env::var("MRPG_FP_POSE").unwrap_or_default();
+///
+/// Несколько поз через `;` (`MRPG_FP_POSE="idle;guard:x:0.9@-0.5"`, после `@` — наклон взгляда)
+/// — серия снимков за один запуск: после `MRPG_FP_WARM` кадров (по умолчанию 170, пока
+/// собираются шейдеры) каждая поза держится `MRPG_FP_HOLD` кадров (12) и снимается в
+/// `MRPG_TOUR_DIR/fp_<номер>.png`, после последней игра закрывается.
+/// Снимки предметов в руке (`MRPG_FP_POSE` с `#Предмет`): оружие задаёт сам снимок, сервер его не перебивает.
+static SHOT_WEAPON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn fp_pose_for_shots(
+    mut commands: Commands,
+    mut local: Query<(&mut LocalFighter, &mut LocalPlayer)>,
+    mut aim: ResMut<AttackAim>,
+    mut frames: Local<u32>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Ok((mut f, mut p)) = local.single_mut() else { return };
+    let all = std::env::var("MRPG_FP_POSE").unwrap_or_default();
+    let mut spec = all.clone();
+    if all.contains(';') {
+        let list: Vec<&str> = all.split(';').filter(|s| !s.is_empty()).collect();
+        let num = |k: &str, d: u32| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+        let (warm, hold) = (num("MRPG_FP_WARM", 170), num("MRPG_FP_HOLD", 12).max(2));
+        *frames += 1;
+        let n = frames.saturating_sub(warm) / hold;
+        let i = (n as usize).min(list.len() - 1);
+        // Последний снимок пишется на диск через кадр-другой: выходим на целую выдержку позже.
+        if n as usize > list.len() {
+            exit.write(AppExit::Success);
+            return;
+        }
+        // `поза@наклон#Предмет` — для снимков всех предметов в руке за один запуск.
+        let (entry, item) = list[i].split_once('#').unwrap_or((list[i], ""));
+        if let Some(base) = crate::items::ItemBaseId::find(item.trim()) {
+            SHOT_WEAPON.store(true, std::sync::atomic::Ordering::Relaxed);
+            f.fighter.weapon = combat::WeaponKind::from_item_name(item.trim());
+            f.gear.main_hand = Some(base.0);
+            f.gear.holstered = false;
+        } else if item.trim() == "кулаки" {
+            SHOT_WEAPON.store(true, std::sync::atomic::Ordering::Relaxed);
+            f.fighter.weapon = combat::WeaponKind::Fists;
+            f.gear.main_hand = None;
+        }
+        let (pose, pitch) = entry.split_once('@').unwrap_or((entry, ""));
+        spec = pose.to_string();
+        // Без `@` — взгляд прямо, а не наклон, оставшийся от прошлой позы.
+        p.pitch = pitch.parse::<f32>().unwrap_or(0.0);
+        if (n as usize) < list.len() && *frames >= warm && (*frames - warm) % hold == hold - 1 {
+            let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
+            let path = format!("{dir}/fp_{i:02}.png");
+            info!("снимок позы {spec}: {path}");
+            commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(path));
+        }
+    }
     if let Some(a) = combat::showcase_action(&spec, f.fighter.weapon) {
         f.fighter.action = a;
         if spec.starts_with("guard") {
@@ -332,11 +445,12 @@ pub fn reconcile(local: &mut LocalFighter, snap: &ActorSnapshot) {
     }
     local.fighter.action_speed = snap.action_speed;
     local.finish = snap.finish;
-    if let Some(gear) = snap.gear {
+    let shot = SHOT_WEAPON.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(gear) = snap.gear.filter(|_| !shot) {
         local.gear = gear;
     }
     // Оружие меняем только вне удара, чтобы не сбить анимацию.
-    if snap.weapon != local.fighter.weapon && matches!(local.fighter.action, Action::Idle | Action::Guard { .. }) {
+    if !shot && snap.weapon != local.fighter.weapon && matches!(local.fighter.action, Action::Idle | Action::Guard { .. }) {
         local.fighter.weapon = snap.weapon;
     }
     let forced = matches!(snap.action, Action::Stagger { .. } | Action::Recoil { .. } | Action::Flinch { .. } | Action::GuardStagger { .. } | Action::Dead);
@@ -354,17 +468,26 @@ fn animate_view_sword(
     shake: Res<Shake>,
     local: Query<(&LocalPlayer, &LocalFighter, Has<crate::swim::Swimming>)>,
     mut camera: Query<&mut Transform, (With<PlayerCamera>, Without<ViewSword>)>,
-    mut sword: Query<(&mut Transform, &mut Visibility, &Children), (With<ViewSword>, Without<PlayerCamera>)>,
+    // Без `Children`: у кулаков модели оружия нет, и без детей сущность иначе выпадала из
+    // запроса — вся рука от первого лица переставала двигаться (кулаков было не видно).
+    mut sword: Query<(&mut Transform, &mut Visibility, Option<&Children>), (With<ViewSword>, Without<PlayerCamera>)>,
     mut blades: Query<(&Blade, &mut MeshMaterial3d<StandardMaterial>)>,
     mut tints: ResMut<crate::rig::BladeTints>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut arm: Query<(&crate::rig::ViewArm, &mut Visibility), (With<ViewArmRoot>, Without<ViewSword>)>,
-    mut joints: Query<&mut Transform, (Without<ViewSword>, Without<PlayerCamera>, Without<ViewArmRoot>, Without<ViewGlow>)>,
-    mut glow: Query<(&mut Transform, &mut Visibility), (With<ViewGlow>, Without<ViewSword>, Without<PlayerCamera>, Without<ViewArmRoot>)>,
+    mut joints: Query<&mut Transform, (Without<ViewSword>, Without<PlayerCamera>, Without<ViewArmRoot>, Without<ViewGlow>, Without<ViewShield>)>,
+    mut glow: Query<(&mut Transform, &mut Visibility), (With<ViewGlow>, Without<ViewSword>, Without<PlayerCamera>, Without<ViewArmRoot>, Without<ViewShield>)>,
     hints: Res<CombatHints>,
     mut cam_motion: Local<CamMotion>,
     mut smoothed: Local<Option<(Vec3, Quat)>>,
-    (work, fishing, mut rod_view): (Option<Res<crate::work_client::MyWork>>, Option<Res<crate::fishing_client::FishingHands>>, Option<ResMut<crate::fishing_client::RodView>>),
+    (work, fishing, mut rod_view, mut shield, mut shield_smoothed, torch): (
+        Option<Res<crate::work_client::MyWork>>,
+        Option<Res<crate::fishing_client::FishingHands>>,
+        Option<ResMut<crate::fishing_client::RodView>>,
+        Query<(&ViewShield, &mut Transform, &mut Visibility), (Without<ViewSword>, Without<PlayerCamera>, Without<ViewArmRoot>, Without<ViewGlow>)>,
+        Local<Option<(Vec3, Quat)>>,
+        Option<Res<crate::torch::ViewTorchGrip>>,
+    ),
 ) {
     let Ok((p, f, swimming)) = local.single() else { return };
     let dt = time.delta_secs();
@@ -380,7 +503,16 @@ fn animate_view_sword(
     let Ok((mut st, mut vis, children)) = sword.single_mut() else { return };
     // Вплавь руки гребут — оружия в кадре нет.
     *vis = if f.fighter.is_dead() || swimming || crate::work_client::hands_busy(work.as_deref()) { Visibility::Hidden } else { Visibility::Inherited };
-    let (hilt, dir) = combat::view_weapon_pose(&f.fighter.action, f.fighter.weapon, time.elapsed_secs());
+    // Щит в левой руке: с копьём и луком левая рука занята древком, щит тогда не в руке.
+    let shield_kind = shield.single().ok().and_then(|(s, _, _)| s.0);
+    let fishing_now = fishing.as_ref().is_some_and(|h| h.0);
+    let shield_in_hand = shield_kind.is_some() && !matches!(f.fighter.weapon, combat::WeaponKind::Spear | combat::WeaponKind::Bow) && !fishing_now;
+    let shield_up = shield_in_hand && matches!(f.fighter.action, Action::Guard { .. } | Action::GuardStagger { .. });
+    let (hilt, dir) = if shield_up {
+        combat::shown_weapon_pose(&f.fighter.action, f.fighter.weapon, true, time.elapsed_secs())
+    } else {
+        combat::view_weapon_pose(&f.fighter.action, f.fighter.weapon, time.elapsed_secs())
+    };
     // Удар в мире наклонён на 0.6 от взгляда, а камера — на весь взгляд; компенсируем разницу.
     let fix = Quat::from_rotation_x(-p.pitch * 0.4);
     // Меч от первого лица чуть приподнят, чтобы в кадре была рука с рукоятью.
@@ -394,6 +526,26 @@ fn animate_view_sword(
     let mut want_rot = lift * Quat::from_rotation_arc(Vec3::Y, dir);
     // Удочка: держим перед собой, вершиной к воде; наклон задаёт рыбалка.
     let fishing = fishing.filter(|h| h.0).and(rod_view.as_deref_mut());
+    // Щит: своя поза, тот же наклон вниз, что и у оружия, сглаживание помягче (щит тяжёлый).
+    let mut shield_tf = None;
+    if let Ok((_, mut t, mut v)) = shield.single_mut() {
+        *v = if shield_in_hand { *vis } else { Visibility::Hidden };
+        if shield_in_hand {
+            let (pos, rot) = view_shield_pose(&f.fighter.action, combat::GUARD_RAISE_SHIELD, time.elapsed_secs());
+            let (pos, rot) = (lifted(pos), lift * rot);
+            let k = 1.0 - (-20.0 * dt).exp();
+            let (pos, rot) = match *shield_smoothed {
+                Some((p0, r0)) if p0.distance(pos) < 0.8 => (p0.lerp(pos, k), r0.slerp(rot, k)),
+                _ => (pos, rot),
+            };
+            *shield_smoothed = Some((pos, rot));
+            t.translation = pos;
+            t.rotation = rot;
+            shield_tf = Some(*t);
+        } else {
+            *shield_smoothed = None;
+        }
+    }
     if let Some(rv) = &fishing {
         let elev = (16.0 + 22.0 * rv.raise).to_radians();
         let level = Vec3::new(0.05 + 0.35 * rv.side, elev.sin(), -elev.cos()).normalize();
@@ -427,7 +579,7 @@ fn animate_view_sword(
             *gt = g;
         }
     }
-    for c in children.iter() {
+    for &c in children.into_iter().flatten() {
         if let Ok((b, mut m)) = blades.get_mut(c) {
             m.0 = if riposte && hints.0 { assets.blade_red.clone() } else { tints.get(&mut materials, &b.0, f.finish) };
         }
@@ -442,6 +594,12 @@ fn animate_view_sword(
             Some((st.transform_point(right_grip), axis))
         } else if let Some(l) = left_grip {
             Some((st.transform_point(l), axis))
+        } else if let Some(s) = shield_tf {
+            // Кулак на ручке щита (ремни на изнанке, ручка поперёк).
+            Some((s.transform_point(crate::client::SHIELD_GRIP), s.rotation * Vec3::NEG_X))
+        } else if let Some((g, a)) = torch.as_ref().and_then(|t| t.0) {
+            // Факел в левой руке (torch.rs ставит его и считает хват).
+            Some((g, a))
         } else if fists {
             let guard = matches!(f.fighter.action, Action::Windup { .. } | Action::Strike { .. } | Action::Recovery { .. });
             let fist = if guard { Vec3::new(-0.16, -0.08, -0.28) } else { Vec3::new(-0.2, -0.18, -0.3) };
@@ -714,4 +872,26 @@ fn decay_effects(time: Res<Time>, mut banner: ResMut<Banner>, mut flash: ResMut<
     banner.time_left = (banner.time_left - dt).max(0.0);
     flash.0 = (flash.0 - dt * 1.5).max(0.0);
     shake.0 = (shake.0 - dt * 3.0).max(0.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Где на экране (NDC, −1..1) кулак в покое и в стойке от первого лица.
+    fn fist_on_screen(action: &Action) -> Vec2 {
+        let (hilt, dir) = combat::view_weapon_pose(action, combat::WeaponKind::Fists, 0.0);
+        let (hilt, _) = view_framing(hilt, dir);
+        let p = Vec3::new(-0.06, -0.25 + VIEW_LIFT, -0.04) + hilt;
+        let t = 40f32.to_radians().tan();
+        Vec2::new(p.x / (-p.z * t * 16.0 / 9.0), p.y / (-p.z * t))
+    }
+
+    #[test]
+    fn fists_are_in_frame() {
+        for a in [Action::Idle, Action::Guard { t: 1.0 }] {
+            let p = fist_on_screen(&a);
+            assert!(p.x.abs() < 0.9 && p.y.abs() < 0.9, "{a:?}: кулак за краем кадра {p:?}");
+        }
+    }
 }

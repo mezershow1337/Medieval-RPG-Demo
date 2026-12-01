@@ -594,6 +594,63 @@ def door_close(rng):
     return x
 
 
+def gate_creak(rng):
+    """Тяжёлая дубовая створка ворот на кованом штыре: низкий стон петли, треск и гул полотна."""
+    dur = rng.u(3.0, 3.5)
+    n = secs(dur + 0.3)
+    x = np.zeros(n)
+    t = t_axis(n)
+    # Стон штыря в проушине: трение со «ступеньками» низкой частоты, высота плавает.
+    rate = rng.u(9, 15) * (1 + 0.45 * smooth_random(rng, n, 1.5, -1, 1))
+    ph = np.cumsum(rate) / SR
+    pulses = (np.diff(np.floor(ph), prepend=0) > 0).astype(float) * (0.5 + 0.5 * rng.noise(n))
+    body = np.zeros(n)
+    for f, q in [(rng.u(110, 150), 14), (rng.u(230, 300), 12), (rng.u(480, 620), 9), (rng.u(900, 1200), 6)]:
+        body += peak(pulses, f, q)
+    shape = np.clip(t / 0.25, 0, 1) * np.clip((dur - t) / 0.5, 0, 1)
+    x += body * shape * 0.9
+    # Пара скрипов досок посередине хода.
+    for k in range(rng.i(2, 4)):
+        place(x, _creak(rng, secs(0.5), rng.u(0.25, 0.45), rng.u(20, 45), 0.35), secs(rng.u(0.4, dur - 0.8)))
+    # Гул тяжёлого полотна (низкий шум) и шорох по камню порога.
+    x += lp(rng.noise(n), 140) * shape * 0.5 * (0.7 + 0.3 * smooth_random(rng, n, 3, -1, 1))
+    x += bp(rng.noise(n), 600, 2500) * shape * 0.05
+    return x
+
+
+def gate_boom(rng):
+    """Створки сомкнулись: глухой удар дуба о дуб, гул в арке, звяк железа."""
+    n = secs(2.2)
+    x = np.zeros(n)
+    f = rng.u(45, 60)
+    thud = strike(rng, secs(1.6), [f, f * 1.9, f * 3.1, f * 4.7], [0.35, 0.2, 0.1, 0.05], [1, 0.6, 0.35, 0.15], click=1.0, click_lp=1200)
+    place(x, thud, 0)
+    # Второй, ответный удар второй створки — чуть позже и тише.
+    place(x, strike(rng, secs(1.0), [f * 1.1, f * 2.2], [0.2, 0.1], [1, 0.5], click=0.7, click_lp=1500), secs(rng.u(0.05, 0.09)), 0.5)
+    # Отзвук свода арки.
+    tail = lp(rng.noise(n), 300) * env_exp(n, 0.6) * 0.25
+    x += tail
+    fi = rng.u(1800, 2400)
+    place(x, strike(rng, secs(0.4), [fi, fi * 2.7, fi * 4.1], [0.08, 0.05, 0.03], [1, 0.5, 0.3], click=0.4), secs(0.03), 0.18)
+    return x
+
+
+def gate_bar(rng):
+    """Засов: дубовый брус ползёт по кованым скобам (скрежет дерева о железо), в конце — стук."""
+    dur = rng.u(1.0, 1.15)
+    n = secs(dur + 0.5)
+    x = np.zeros(n)
+    t = t_axis(n)
+    shape = np.clip(t / 0.08, 0, 1) * np.clip((dur - t) / 0.1, 0, 1)
+    grind = bp(rng.noise(n), 250, 1600) * (0.6 + 0.4 * smooth_random(rng, n, 18, -1, 1))
+    x += grind * shape * 0.5
+    x += lp(rng.noise(n), 160) * shape * 0.35
+    place(x, _creak(rng, secs(0.6), dur * 0.8, rng.u(30, 60), 0.25), secs(0.1))
+    f = rng.u(90, 130)
+    place(x, strike(rng, secs(0.5), [f, f * 2.3, f * 3.6], [0.12, 0.07, 0.04], [1, 0.5, 0.3], click=0.9, click_lp=2500), secs(dur - 0.02), 0.9)
+    return x
+
+
 def ui_click(rng):
     n = secs(0.08)
     f = rng.u(900, 1200)
@@ -790,6 +847,9 @@ SFX = {
     "flame_burst": (flame_burst, 2),
     "door_open": (door_open, 3),
     "door_close": (door_close, 3),
+    "gate_creak": (gate_creak, 2),
+    "gate_boom": (gate_boom, 2),
+    "gate_bar": (gate_bar, 2),
     "ui_click": (ui_click, 3),
     "ui_open": (ui_open, 2),
     "learn": (learn, 1),

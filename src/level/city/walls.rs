@@ -30,9 +30,10 @@ pub fn fortifications(b: &mut Builder) {
         let a = Vec2::from(ring[i]);
         let c = Vec2::from(ring[(i + 1) % n]);
         b.at((a.x + c.x) / 2.0, (a.y + c.y) / 2.0);
-        if i == 8 {
+        b.vary(i * 4);
+        if a.x == EAST_WALL_X && c.x == EAST_WALL_X {
             east_wall(b, a, c);
-        } else if i == 9 {
+        } else if a.y == SOUTH_WALL_Z && c.y == SOUTH_WALL_Z {
             south_wall(b, a, c);
         } else {
             diagonal_curtain(b, a, c);
@@ -41,14 +42,32 @@ pub fn fortifications(b: &mut Builder) {
     // Круглые башни на углах (кроме юго-восточного — там башня Зенона).
     for (i, &(x, z)) in ring.iter().enumerate() {
         b.at(x, z);
-        if i == 9 {
+        b.vary(i * 2 + 1);
+        if (x, z) == (EAST_WALL_X, SOUTH_WALL_Z) {
             zeno_tower(b, Vec2::new(x, z));
         } else {
             round_tower(b, Vec2::new(x, z), 5.5, TOWER_H);
         }
     }
+    b.variant = 0;
     proteichisma(b);
     stairs_to_walls(b);
+}
+
+/// Отрезки стены между башнями: башня (шириной [`TOWER_ALONG`], середина в `towers`) сама
+/// закрывает свой кусок, так что прясла по обе стороны от неё не налегают друг на друга и
+/// могут быть из разных вариантов кладки.
+fn spans(s0: f32, s1: f32, towers: &[f32]) -> Vec<(f32, f32)> {
+    let mut t: Vec<f32> = towers.iter().copied().filter(|t| *t - TOWER_ALONG / 2.0 > s0 + 0.5 && *t + TOWER_ALONG / 2.0 < s1 - 0.5).collect();
+    t.sort_by(|a, b| a.total_cmp(b));
+    let mut out = Vec::new();
+    let mut from = s0;
+    for t in t {
+        out.push((from, t - TOWER_ALONG / 2.0));
+        from = t + TOWER_ALONG / 2.0;
+    }
+    out.push((from, s1));
+    out
 }
 
 fn outward(a: Vec2, c: Vec2) -> Vec2 {
@@ -78,7 +97,7 @@ fn oriented_solid(b: &mut Builder, a: Vec2, c: Vec2, d0: f32, d1: f32, y0: f32, 
 }
 
 /// Зубцы по наружному краю и пояс-карниз.
-fn battlements(b: &mut Builder, a: Vec2, c: Vec2, top: f32, half_t: f32) {
+pub(super) fn battlements(b: &mut Builder, a: Vec2, c: Vec2, top: f32, half_t: f32) {
     let dir = (c - a).normalize();
     let nrm = Vec2::new(dir.y, -dir.x);
     let len = a.distance(c);
@@ -106,21 +125,27 @@ fn oriented_solid_invisible(b: &mut Builder, a: Vec2, c: Vec2, d0: f32, d1: f32,
 
 fn diagonal_curtain(b: &mut Builder, a: Vec2, c: Vec2) {
     let h = WALL_T / 2.0;
-    oriented_solid(b, a, c, -h, h, 0.0, WALL_H, Mat::Limestone);
-    battlements(b, a, c, WALL_H, h);
-    // Башни через ~45 м.
+    // Башни через ~45 м; у каждого прясла между ними и у каждой башни свой вариант кладки.
     let len = a.distance(c);
     let n = (len / 45.0).round() as usize;
     let dir = (c - a).normalize();
     let out = outward(a, c);
-    for k in 1..n {
-        let p = a + dir * (len * k as f32 / n as f32);
-        rect_tower(b, p, dir, out);
+    let towers: Vec<f32> = (1..n).map(|k| len * k as f32 / n as f32).collect();
+    let v0 = b.variant as usize;
+    for (k, (t0, t1)) in spans(0.0, len, &towers).into_iter().enumerate() {
+        b.vary(v0 + k * 2);
+        let (pa, pc) = (a + dir * t0, a + dir * t1);
+        oriented_solid(b, pa, pc, -h, h, 0.0, WALL_H, Mat::Limestone);
+        battlements(b, pa, pc, WALL_H, h);
+    }
+    for (k, t) in towers.into_iter().enumerate() {
+        b.vary(v0 + k * 2 + 1);
+        rect_tower(b, a + dir * t, dir, out);
     }
 }
 
 /// Прямоугольная башня, выступающая наружу.
-fn rect_tower(b: &mut Builder, p: Vec2, _dir: Vec2, out: Vec2) {
+pub(super) fn rect_tower(b: &mut Builder, p: Vec2, _dir: Vec2, out: Vec2) {
     // Вдоль стены — так, чтобы нормаль `oriented_solid` смотрела наружу.
     let dir = Vec2::new(-out.y, out.x);
     let a = p - dir * TOWER_ALONG / 2.0;
@@ -149,7 +174,7 @@ fn rect_tower(b: &mut Builder, p: Vec2, _dir: Vec2, out: Vec2) {
     }
 }
 
-fn round_tower(b: &mut Builder, p: Vec2, r: f32, h: f32) {
+pub(super) fn round_tower(b: &mut Builder, p: Vec2, r: f32, h: f32) {
     let base = Vec3::new(p.x, 0.0, p.y);
     b.mesh(Mat::Limestone).lathe(base, &[(r + 0.4, 0.0), (r + 0.2, 1.2), (r, 1.4), (r, h - 0.4), (r + 0.2, h - 0.3), (r + 0.2, h), (0.0, h)], 20);
     for k in 0..10 {
@@ -185,37 +210,35 @@ fn straight_wall(b: &mut Builder, a: Vec2, c: Vec2, gates: &[f32], towers: &[f32
     let line = if along_x { a.y } else { a.x };
     let f = if along_x { kit::fx() } else { kit::fz() };
     let ops: Vec<Op> = gates.iter().map(|&s| Op::Arch { s, w: GATE_W, spring: 3.6 }).collect();
-    kit::wall(b, f, s0, s1, line - WALL_T / 2.0, line + WALL_T / 2.0, 0.0, WALL_H, &ops, Mat::Limestone, Mat::Limestone);
-    let o = if along_x { out.y } else { out.x };
     let p2 = |s: f32| if along_x { Vec2::new(s, line) } else { Vec2::new(line, s) };
-    // Зубцы участками между башнями ворот.
-    let mut cuts: Vec<(f32, f32)> = gates.iter().map(|&g| (g - GATE_W / 2.0 - 0.2, g + GATE_W / 2.0 + 0.2)).collect();
-    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let mut cur = s0;
-    for (l, r) in cuts.iter().copied().chain(std::iter::once((s1, s1))) {
-        if l > cur + 1.0 {
-            let (pa, pc) = (p2(cur), p2(l));
-            // Порядок концов такой, чтобы «наружу» указывало туда же, куда `out`.
-            let (pa, pc) = if outward(pa, pc).dot(out) > 0.0 { (pa, pc) } else { (pc, pa) };
-            battlements(b, pa, pc, WALL_H, WALL_T / 2.0);
-        }
-        cur = r;
-    }
-    // Над воротами — площадка с зубцами и ворота: створки открыты внутрь.
-    for &g in gates {
-        let d_in = -o;
-        for s in [-1.0f32, 1.0] {
-            let hinge = p2(g + s * (GATE_W / 2.0 - 0.1));
-            let hinge = Vec3::new(hinge.x, 0.0, hinge.y) + Vec3::new(out.x, 0.0, out.y) * (-WALL_T / 2.0 + 0.1);
-            let leaf_dir = if along_x { Vec3::new(0.0, 0.0, d_in) } else { Vec3::new(d_in, 0.0, 0.0) };
-            let leaf_side = if along_x { Vec3::new(s, 0.0, 0.0) } else { Vec3::new(0.0, 0.0, s) };
-            let c = hinge + leaf_dir * 1.1 - leaf_side * 0.06 + Vec3::Y * 2.3;
-            let yaw = if along_x { std::f32::consts::FRAC_PI_2 } else { 0.0 };
-            b.mesh(Mat::Wood).obox(c, Vec3::new(1.1, 2.3, 0.07), yaw);
-            for y in [0.6, 2.3, 4.0] {
-                b.mesh(Mat::Iron).obox(c + Vec3::new(0.0, y - 2.3, 0.0) - leaf_side * 0.02, Vec3::new(1.05, 0.06, 0.08), yaw);
+    // Середины всех башен на этой стене: простых и воротных.
+    let gate_tower = |g: f32, s: f32| g + s * (GATE_W / 2.0 + TOWER_ALONG / 2.0 + 0.3);
+    let mut all_towers: Vec<f32> = towers.to_vec();
+    all_towers.extend(gates.iter().flat_map(|&g| [gate_tower(g, -1.0), gate_tower(g, 1.0)]));
+    let v0 = b.variant as usize;
+    // Прясла между башнями — каждое своим вариантом кладки; зубцы — над пряслом, кроме ворот.
+    for (k, (t0, t1)) in spans(s0, s1, &all_towers).into_iter().enumerate() {
+        b.vary(v0 + k * 2);
+        kit::wall(b, f, t0, t1, line - WALL_T / 2.0, line + WALL_T / 2.0, 0.0, WALL_H, &ops, Mat::Limestone, Mat::Limestone);
+        let mut cuts: Vec<(f32, f32)> = gates.iter().filter(|&&g| g > t0 && g < t1).map(|&g| (g - GATE_W / 2.0 - 0.2, g + GATE_W / 2.0 + 0.2)).collect();
+        cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut cur = t0;
+        for (l, r) in cuts.iter().copied().chain(std::iter::once((t1, t1))) {
+            if l > cur + 1.0 {
+                let (pa, pc) = (p2(cur), p2(l));
+                // Порядок концов такой, чтобы «наружу» указывало туда же, куда `out`.
+                let (pa, pc) = if outward(pa, pc).dot(out) > 0.0 { (pa, pc) } else { (pc, pa) };
+                battlements(b, pa, pc, WALL_H, WALL_T / 2.0);
             }
+            cur = r;
         }
+    }
+    // Над воротами — площадка с зубцами; в арке — дубовые ворота у наружной грани стены,
+    // распахнуты внутрь, в город (городские ворота не запирают: их закрыли бы только при осаде).
+    for &g in gates {
+        let out3 = Vec3::new(out.x, 0.0, out.y).normalize();
+        let at = p2(g);
+        gate(b, Vec3::new(at.x, 0.0, at.y) + out3 * (WALL_T / 2.0 - 0.75), along_x, GATE_W, 3.6, -out3, false);
         // Факелы снаружи и внутри.
         for side in [1.0f32, -1.0] {
             let p = p2(g + 3.2) + out * side * (WALL_T / 2.0 + 0.3);
@@ -223,21 +246,24 @@ fn straight_wall(b: &mut Builder, a: Vec2, c: Vec2, gates: &[f32], towers: &[f32
         }
         // Воротные башни.
         for s in [-1.0f32, 1.0] {
-            let p = p2(g + s * (GATE_W / 2.0 + TOWER_ALONG / 2.0 + 0.3));
+            let p = p2(gate_tower(g, s));
             let dir = if along_x { Vec2::X } else { Vec2::Y };
+            b.vary(v0 + 4 + (s > 0.0) as usize);
             rect_tower(b, p, dir, out);
         }
     }
-    for &t in towers {
+    for (k, &t) in towers.iter().enumerate() {
         let dir = if along_x { Vec2::X } else { Vec2::Y };
+        b.vary(v0 + k * 2 + 1);
         rect_tower(b, p2(t), dir, out);
     }
+    b.variant = v0 as u8;
 }
 
 fn east_wall(b: &mut Builder, a: Vec2, c: Vec2) {
     let towers = [-95.0, -50.0, 45.0, 90.0, 130.0];
-    straight_wall(b, a, c, &[0.0], &towers);
-    // Калитка из цитадели к бухте не делаем: в цитадель входят из города.
+    // Ворот тут нет: под стеной обрыв к бухте. В город входят только с суши, с юга.
+    straight_wall(b, a, c, &[], &towers);
 }
 
 fn south_wall(b: &mut Builder, a: Vec2, c: Vec2) {
@@ -278,7 +304,7 @@ fn stairs_to_walls(b: &mut Builder) {
     let (s, _) = gate_stairs_start();
     b.at(s.x, s.z);
     kit::stairs(b, Vec3::new(s.x - 0.3 + 0.3, 0.0, s.z), Vec3::X, 1.6, WALL_H, Mat::Limestone);
-    // У портовых ворот — вдоль восточной стены.
+    // У восточной стены, над бухтой.
     let x = EAST_WALL_X - WALL_T / 2.0 - 0.8;
     b.at(x, 12.0);
     kit::stairs(b, Vec3::new(x, 0.0, 12.0), Vec3::Z, 1.6, WALL_H, Mat::Limestone);
@@ -288,4 +314,65 @@ fn stairs_to_walls(b: &mut Builder) {
     let z = -162.75;
     b.at(r.cx(), z);
     kit::stairs(b, Vec3::new(r.x0, 0.0, z), Vec3::X, 1.6, WALL_H, Mat::Limestone);
+}
+
+/// Насколько каменные откосы арки (`kit::wall`, `Op::Arch`) выступают в проём.
+const ARCH_JAMB: f32 = 0.14;
+
+/// Ворота в арке толстой стены: дубовая рама (колоды у откосов, перемычка у пят арки, над ней —
+/// глухой дощатый тимпан до свода), гнёзда засова в откосах и проём под две створки
+/// (`DoorSpec` с [`GateSpec`]: створки, засов и анимацию рисует клиент, `doors.rs`/`gates.rs`).
+/// `c` — середина порога на той глубине, где встанут створки; `width`, `spring` — как у арки.
+/// Створки ниже пят арки: распахнутые, они ложатся вдоль стен прохода, где свод уже низкий.
+pub fn gate(b: &mut Builder, c: Vec3, along_x: bool, width: f32, spring: f32, inward: Vec3, curfew: bool) {
+    use crate::level::{DoorSpec, GATE_BAR_OUT, GATE_BAR_Y, GATE_PLANK, GATE_POST, GateSpec};
+    let along = if along_x { Vec3::X } else { Vec3::Z };
+    let e = width / 2.0 - ARCH_JAMB;
+    let lintel = spring - 0.25;
+    let r = width / 2.0;
+    let boxed = |a: Vec3, b: Vec3| (a.min(b), a.max(b));
+    for s in [-1.0f32, 1.0] {
+        // Колода у откоса — на ней петли; заходит в каменный откос (без щели, где светит).
+        let (lo, hi) = boxed(c + along * s * (e - GATE_POST) - inward * 0.09, c + along * s * (r + 0.04) + inward * 0.09 + Vec3::Y * lintel);
+        b.solid_v((lo, hi), Mat::GateOak);
+        // Гнездо засова в откосе: тёмный квадрат на камне.
+        let bar = c + inward * (GATE_PLANK / 2.0 + GATE_BAR_OUT) + Vec3::Y * GATE_BAR_Y;
+        let (lo, hi) = boxed(bar + along * s * (e - 0.004) - inward * 0.11 - Vec3::Y * 0.125, bar + along * s * (e + 0.01) + inward * 0.11 + Vec3::Y * 0.125);
+        b.mesh(Mat::Soot).cuboid(lo, hi);
+    }
+    // Перемычка над створками (концы — в кладке под импостами).
+    let (lo, hi) = boxed(c - along * (r - 0.02) - inward * 0.1 + Vec3::Y * lintel, c + along * (r - 0.02) + inward * 0.1 + Vec3::Y * (lintel + 0.26));
+    b.solid_v((lo, hi), Mat::GateOak);
+    // Притвор снаружи под перемычкой: сомкнутые створки упираются в него верхом (створки ходят
+    // внутрь, распахнуть он не мешает), и над ними не светится щель.
+    let (lo, hi) = boxed(c - along * e - inward * (GATE_PLANK / 2.0 + 0.09) + Vec3::Y * (lintel - 0.12), c + along * e - inward * (GATE_PLANK / 2.0 + 0.003) + Vec3::Y * lintel);
+    b.mesh(Mat::GateOak).cuboid(lo, hi);
+    // Тимпан: глухой щит под сводом (полукруг арки на этой глубине) в два слоя досок,
+    // толщиной с перемычку. Тонкая доска пропускала в тень свода полоску солнца: смещение
+    // теней по нормали больше её толщины. Низ заходит в перемычку.
+    let base = lintel + 0.26;
+    let foot = base - 0.06;
+    let steps = 18;
+    let mut pts = vec![c + along * (r - 0.01) + Vec3::Y * foot];
+    for k in 0..=steps {
+        let a = std::f32::consts::PI * k as f32 / steps as f32;
+        let (u, y) = ((r - 0.01) * a.cos(), spring + (r - 0.01) * a.sin());
+        if y > base {
+            pts.push(c + along * u + Vec3::Y * y);
+        }
+    }
+    pts.push(c - along * (r - 0.01) + Vec3::Y * foot);
+    let m = b.mesh(Mat::GateOak);
+    for side in [-1.0f32, 1.0] {
+        let face: Vec<Vec3> = pts.iter().map(|p| *p + inward * side * 0.1).collect();
+        let uvs: Vec<Vec2> = face.iter().map(|p| Vec2::new(p.dot(along), p.y)).collect();
+        m.polygon(&face, &uvs, inward * side);
+    }
+    // Торец по дуге (прижат к своду).
+    for w in pts.windows(2) {
+        let n = ((w[0] + w[1]) / 2.0 - (c + Vec3::Y * spring)).normalize_or_zero();
+        m.quad([w[0] - inward * 0.1, w[1] - inward * 0.1, w[1] + inward * 0.1, w[0] + inward * 0.1], n);
+    }
+    kit::hidden(b, (c - along * r - inward * 0.05).min(c + along * r + inward * 0.05).with_y(base), (c - along * r - inward * 0.05).max(c + along * r + inward * 0.05).with_y(spring + r));
+    b.door(DoorSpec { center: c, along_x, width: 2.0 * e, height: lintel, wall_t: WALL_T, double: true, open: true, gate: Some(GateSpec { inward, curfew }), flip: false });
 }

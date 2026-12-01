@@ -46,7 +46,19 @@ pub const WAVES: [[f32; 4]; 6] = [
 ];
 /// Половина стороны карты глубин (как `MAP_HALF` в шейдере) — весь мир.
 const MAP_HALF: f32 = 900.0;
-const MAP_SIZE: u32 = 1024;
+/// Докуда карта глубин идёт за край карты (как `OUTER_HALF` в шейдере): море за краем —
+/// с настоящими мелями у берега, а не сплошь непрозрачное (у края карты была прямая граница).
+const OUTER_HALF: f32 = 3600.0;
+/// Доля карты глубин (от центра к краю), которую занимает сама карта; дальше — грубее.
+const INNER_FRAC: f32 = 0.72;
+const MAP_SIZE: u32 = 1536;
+
+/// Координата мира по координате карты глубин −1..1 (обратное к `map_warp` в шейдере).
+fn map_unwarp(u: f32) -> f32 {
+    let a = u.abs();
+    let w = if a <= INNER_FRAC { a / INNER_FRAC * MAP_HALF } else { MAP_HALF + (a - INNER_FRAC) / (1.0 - INNER_FRAC) * (OUTER_HALF - MAP_HALF) };
+    w.copysign(u)
+}
 /// Западный край набережной Карантинной бухты (`terrain::QUAY_EDGE`).
 const QUAY_EDGE: f32 = 300.0;
 
@@ -145,18 +157,46 @@ fn sea_mesh() -> Mesh {
 }
 
 /// Карта для шейдера на весь мир: r — глубина/16 м, g — сила волн, b — близость берега.
+/// Сама карта — в середине подробно, море за её краем — по краям карты грубее (шаг ~12 м,
+/// считается через четыре точки и в промежутках по билинейной: дальняя земля дорогая).
 fn water_map() -> Image {
     let n = MAP_SIZE as usize;
+    let texel = |x: f32, z: f32| -> [f32; 3] {
+        let depth = (WATER_Y - crate::level::ground_y(x, z)).max(0.0);
+        [(depth / 16.0).clamp(0.0, 1.0), wave_scale(x, z).clamp(0.0, 1.0), (1.0 - depth / 3.0).clamp(0.0, 1.0)]
+    };
+    let at = |i: usize| map_unwarp(-1.0 + (i as f32 + 0.5) / n as f32 * 2.0);
+    let inner = |i: usize| at(i).abs() <= MAP_HALF;
+    // Грубая сетка для моря за краем.
+    let step = 4usize;
+    let m = n / step + 1;
+    let mut coarse = vec![[0.0f32; 3]; m * m];
+    for cz in 0..m {
+        for cx in 0..m {
+            coarse[cz * m + cx] = texel(at((cx * step).min(n - 1)), at((cz * step).min(n - 1)));
+        }
+    }
     let mut data = vec![0u8; n * n * 4];
     for iz in 0..n {
         for ix in 0..n {
-            let x = -MAP_HALF + (ix as f32 + 0.5) / n as f32 * 2.0 * MAP_HALF;
-            let z = -MAP_HALF + (iz as f32 + 0.5) / n as f32 * 2.0 * MAP_HALF;
-            let depth = (WATER_Y - crate::level::ground_y(x, z)).max(0.0);
+            let v = if inner(ix) && inner(iz) {
+                texel(at(ix), at(iz))
+            } else {
+                let (fx, fz) = (ix as f32 / step as f32, iz as f32 / step as f32);
+                let (cx, cz) = ((fx as usize).min(m - 2), (fz as usize).min(m - 2));
+                let (tx, tz) = (fx - cx as f32, fz - cz as f32);
+                let mut o = [0.0; 3];
+                for (k, ok) in o.iter_mut().enumerate() {
+                    let a = coarse[cz * m + cx][k] * (1.0 - tx) + coarse[cz * m + cx + 1][k] * tx;
+                    let b = coarse[(cz + 1) * m + cx][k] * (1.0 - tx) + coarse[(cz + 1) * m + cx + 1][k] * tx;
+                    *ok = a * (1.0 - tz) + b * tz;
+                }
+                o
+            };
             let i = (iz * n + ix) * 4;
-            data[i] = ((depth / 16.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-            data[i + 1] = (wave_scale(x, z).clamp(0.0, 1.0) * 255.0).round() as u8;
-            data[i + 2] = ((1.0 - depth / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            data[i] = (v[0] * 255.0).round() as u8;
+            data[i + 1] = (v[1] * 255.0).round() as u8;
+            data[i + 2] = (v[2] * 255.0).round() as u8;
             data[i + 3] = 255;
         }
     }
@@ -196,20 +236,30 @@ fn spawn_sea(mut commands: Commands, sea: Res<SeaLevel>, settings: Option<Res<cr
 /// Участок дна (сторона, м).
 const SEABED_CHUNK: f32 = 120.0;
 
+/// Шаг сетки дна — как у рельефа уровня.
+const SEABED_CELL: f32 = 6.0;
+
+/// Высота узла сетки дна: ровно высота узла рельефа уровня.
+fn seabed_node(ix: usize, iz: usize) -> f32 {
+    crate::level::plain_y(-MAP_HALF + ix as f32 * SEABED_CELL, -MAP_HALF + iz as f32 * SEABED_CELL)
+}
+
 /// Меши дна по участкам: клетки карты высот, которые пропускает рельеф уровня (все углы
 /// глубже двух метров, см. `terrain::terrain_meshes`), — стык без щелей и без наложения.
 fn seabed_meshes(sea: f32) -> Vec<(Vec2, Mesh)> {
-    // Узлы той же сетки, что у рельефа (шаг 6 м, весь мир): `ground_y` в узле — ровно его высота.
-    const CELL: f32 = 6.0;
-    let n = (MAP_HALF * 2.0 / CELL) as usize + 1;
-    let node = |ix: usize, iz: usize| crate::level::ground_y(-MAP_HALF + ix as f32 * CELL, -MAP_HALF + iz as f32 * CELL);
-    let pos = |ix: usize, iz: usize| Vec3::new(-MAP_HALF + ix as f32 * CELL, node(ix, iz), -MAP_HALF + iz as f32 * CELL);
+    // Узлы той же сетки, что у рельефа (шаг 6 м, весь мир), и та же высота узла, что у
+    // него (`plain_y`, без скругления изломов). По `ground_y` (со скруглением) узел у кромки
+    // глубины выходил на дециметры выше: рельеф клетку уже пропускал, а дно ещё не брало —
+    // в мелководье зияли чёрные квадратные дыры.
+    let n = (MAP_HALF * 2.0 / SEABED_CELL) as usize + 1;
+    let node = |ix: usize, iz: usize| seabed_node(ix, iz);
+    let pos = |ix: usize, iz: usize| Vec3::new(-MAP_HALF + ix as f32 * SEABED_CELL, node(ix, iz), -MAP_HALF + iz as f32 * SEABED_CELL);
     let normal = |ix: usize, iz: usize| {
         let l = node(ix.saturating_sub(1), iz);
         let r = node((ix + 1).min(n - 1), iz);
         let d = node(ix, iz.saturating_sub(1));
         let u = node(ix, (iz + 1).min(n - 1));
-        Vec3::new(l - r, 2.0 * CELL, d - u).normalize()
+        Vec3::new(l - r, 2.0 * SEABED_CELL, d - u).normalize()
     };
     let mut chunks: std::collections::HashMap<(i32, i32), (crate::level::MeshBuilder, std::collections::HashMap<usize, u32>)> = default();
     for iz in 0..n - 1 {
@@ -279,6 +329,31 @@ fn camera_transmission(event: On<Add<Camera3d>>, mut commands: Commands) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seabed_closes_every_cell_the_terrain_skips() {
+        // Рельеф уровня пропускает клетки, у которых все углы глубже двух метров, а дно берёт
+        // ровно их: ни одной клетки без земли (чёрная дыра сквозь воду) и ни одной двойной.
+        let hf = crate::level::shared().ground.as_ref().expect("у уровня есть рельеф");
+        assert_eq!((hf.origin.x, hf.origin.y, hf.cell), (-MAP_HALF, -MAP_HALF, SEABED_CELL));
+        let deep = crate::level::WATER_Y - 2.0;
+        let (mut gaps, mut twice) = (Vec::new(), 0);
+        for iz in 0..hf.nz - 1 {
+            for ix in 0..hf.nx - 1 {
+                let cs = [(ix, iz), (ix + 1, iz), (ix + 1, iz + 1), (ix, iz + 1)];
+                let terrain = !cs.iter().all(|&(a, b)| hf.node(a, b) < deep);
+                let seabed = cs.iter().all(|&(a, b)| seabed_node(a, b) < deep);
+                let (x, z) = (hf.origin.x + (ix as f32 + 0.5) * hf.cell, hf.origin.y + (iz as f32 + 0.5) * hf.cell);
+                if !terrain && !seabed {
+                    gaps.push((x, z));
+                } else if terrain && seabed && !hf.in_hole(x, z) {
+                    twice += 1;
+                }
+            }
+        }
+        assert!(gaps.is_empty(), "клетки без земли и без дна: {} шт., первые {:?}", gaps.len(), &gaps[..gaps.len().min(8)]);
+        assert_eq!(twice, 0, "клетки и с рельефом, и с дном");
+    }
 
     #[test]
     fn waves_stay_small_in_the_bay() {

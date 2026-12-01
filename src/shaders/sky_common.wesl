@@ -61,6 +61,50 @@ fn fbm3(p: vec2<f32>) -> f32 {
     return vnoise(p) * 0.57 + vnoise(p * 2.03 + 3.1) * 0.29 + vnoise(p * 4.1 + 7.7) * 0.14;
 }
 
+// Ячеистый шум (Ворли): расстояние до ближайшей точки, 0..~1. Его «обратная» сторона даёт
+// круглые клубы — как у кучевых облаков (приём из облаков Horizon Zero Dawn: Перлин + Ворли).
+fn worley(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    var d = 1.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let g = vec2<f32>(f32(x), f32(y));
+            let o = vec2<f32>(hash21(i + g), hash21(i + g + 17.3));
+            let r = g + o - f;
+            d = min(d, dot(r, r));
+        }
+    }
+    return sqrt(d);
+}
+
+// Плотность кучевого облака в точке плоскости: крупная форма, выеденная клубами.
+fn cloud_density(q: vec2<f32>) -> f32 {
+    let base = fbm(q * 1.3);
+    let puffs = 1.0 - worley(q * 3.4);
+    let fine = 1.0 - worley(q * 8.3 + 4.0);
+    return base * 0.7 + puffs * 0.26 + fine * 0.09 - 0.115;
+}
+
+// Карта облаков (cloud_map.wesl) — круг «рыбий глаз» вверх: в центре зенит, по краю горизонт.
+const DOME_R: f32 = 0.985;
+
+// Куда в карте облаков смотрит направление `dir` (выше горизонта).
+fn dome_uv(dir: vec3<f32>) -> vec2<f32> {
+    let e = asin(clamp(dir.y, 0.0, 1.0));
+    let r = (1.0 - e / 1.5707963) * DOME_R;
+    return 0.5 + 0.5 * r * dir.xz / max(length(dir.xz), 1e-5);
+}
+
+// Обратно: направление для точки карты; w — 1 внутри круга неба.
+fn dome_dir(uv: vec2<f32>) -> vec4<f32> {
+    let q = (uv - 0.5) * 2.0 / DOME_R;
+    let r = length(q);
+    let e = (1.0 - min(r, 1.0)) * 1.5707963;
+    let h = q / max(r, 1e-5);
+    return vec4<f32>(cos(e) * h.x, sin(e), cos(e) * h.y, step(r, 1.0));
+}
+
 // Цвет горизонта (и дымки) в направлении `dir`: та же формула, что у тумана Bevy,
 // поэтому дальние стены и море уходят в дымку ровно того цвета, что и небо за ними.
 fn horizon_color(dir: vec3<f32>, s: SkyParams) -> vec3<f32> {
@@ -91,7 +135,8 @@ fn twilight_light(dir: vec3<f32>, sun: vec3<f32>, e: f32, reach: f32) -> vec4<f3
 const DECK_ROT: vec2<f32> = vec2<f32>(0.17, -0.985);
 
 // Облака: x — плотность покрытия 0..1, yzw — цвет.
-fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>) -> vec4<f32> {
+// `cum_k` — доля плоских кучевых (0 — их рисует объёмный слой купола, см. sky.wesl).
+fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>, cum_k: f32) -> vec4<f32> {
     let e = dir.y;
     if e <= 0.0 {
         return vec4<f32>(0.0);
@@ -109,15 +154,44 @@ fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>) -> vec4<f32
     let p = dir.xz / (e + 0.07) * 0.75 + drift * t;
     // Искривление пространства — рваные, «живые» края.
     let w = vec2<f32>(fbm3(p * 0.6 + 3.1), fbm3(p * 0.6 + 7.7));
-    let q = p + (w - 0.5) * 1.1;
-    let dn = fbm(q * 1.3);
+    let q = p + (w - 0.5) * 0.55;
+    let dn = cloud_density(q);
     let thr = mix(0.66, 0.44, min(cover_k, 1.0)) - 0.22 * smoothstep(0.7, 1.0, cover_k) - 0.3 * oc;
+    // Толща облака: четыре слоя по высоте (луч проходит сквозь пласт — у слоёв параллакс),
+    // днище плоское, макушка круглая; свет гаснет в толще по закону Бера — освещённые бока и
+    // серые днища получаются сами, как у настоящих кучевых.
+    var trans = 1.0;
+    var lit_acc = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let h = (f32(i) + 0.5) / 4.0;
+        let qh = q * (1.0 + h * 0.07);
+        let thr_h = thr + h * h * 0.17;
+        let dh = cloud_density(qh);
+        let a = smoothstep(thr_h, thr_h + 0.05, dh) * 0.7;
+        // Сколько облака между этой точкой и солнцем (выше и в его сторону).
+        let ds = cloud_density(qh + s2 * 0.11) - (thr + (h + 0.3) * (h + 0.3) * 0.17);
+        let shade = exp(-max(ds, 0.0) * 9.0) * mix(0.55, 1.0, h);
+        lit_acc += trans * a * shade;
+        trans *= 1.0 - a;
+    }
+    let body = 1.0 - trans;
     // В ненастье тучи сливаются в сплошную пелену без просветов.
-    let cover = max(smoothstep(thr, thr + 0.16, dn), oc * 0.93) * smoothstep(0.0, 0.07, e);
-    // Самозатенение: насколько облако гуще в сторону солнца.
-    let d_sun = fbm((q + s2 * 0.16) * 1.3);
-    let lit = clamp((dn - d_sun) * 5.0 + 0.45, 0.0, 1.0);
-    let thin = 1.0 - smoothstep(thr + 0.05, thr + 0.3, dn);
+    var cover = max(body, oc * 0.93) * smoothstep(0.0, 0.07, e);
+    var lit = clamp(lit_acc / max(body, 1e-3), 0.0, 1.0);
+    var thin = 1.0 - smoothstep(0.25, 0.85, body);
+    // На закате и ночью облака прежние (мягкие, с золотой кромкой) — закаты не трогаем;
+    // объёмные кучевые проявляются с высотой солнца.
+    if d < 0.999 {
+        let q0 = p + (w - 0.5) * 1.1;
+        let dn0 = fbm(q0 * 1.3);
+        let cover0 = max(smoothstep(thr, thr + 0.16, dn0), oc * 0.93) * smoothstep(0.0, 0.07, e);
+        let lit0 = clamp((dn0 - fbm((q0 + s2 * 0.16) * 1.3)) * 5.0 + 0.45, 0.0, 1.0);
+        let thin0 = 1.0 - smoothstep(thr + 0.05, thr + 0.3, dn0);
+        cover = mix(cover0, cover, d);
+        lit = mix(lit0, lit, d);
+        thin = mix(thin0, thin, d);
+    }
+    cover *= cum_k;
     // Солнце над горизонтом (для золотой кромки у солнца).
     let up = smoothstep(-0.03, 0.04, sun.y);
     // Тени облаков в сумерки освещены сиреневым небом.
@@ -129,7 +203,7 @@ fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>) -> vec4<f32
 
     // ---- Кучевые ----
     // День: белые кучевые с серыми днищами.
-    var day_c = mix(vec3<f32>(0.62, 0.66, 0.76), vec3<f32>(1.32, 1.3, 1.26), lit * 0.7 + thin * 0.3);
+    var day_c = mix(vec3<f32>(0.5, 0.55, 0.68), vec3<f32>(1.38, 1.36, 1.32), clamp(lit * 0.85 + thin * 0.25, 0.0, 1.0));
     day_c += vec3<f32>(0.8, 0.7, 0.5) * pow(sd, 10.0) * thin;
     // Закат: снизу облака подсвечены низким солнцем, сердцевины темнее, у солнца — золотая кромка.
     let low_sun = twilight_light(dir, sun, e, 0.001);
@@ -176,8 +250,10 @@ fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>) -> vec4<f32
     // Перистые облака — тонкие штрихи высоко в небе (в ненастье их не видно за тучами).
     let pc = dir.xz / (e + 0.3) * 0.55 + vec2<f32>(t * 0.002, 0.0) + s.extra.zw * (t * 0.0004);
     let rp = vec2<f32>(pc.x * 0.8 + pc.y * 0.6, -pc.x * 0.6 + pc.y * 0.8);
-    let streak = fbm(vec2<f32>(rp.x * 0.45, rp.y * 5.0) + w * 0.6);
-    let cirrus = smoothstep(0.56, 0.78, streak) * smoothstep(0.04, 0.25, e) * 0.55 * (1.0 - cover) * (1.0 - deck) * (1.0 - oc);
+    // Днём перистые — короткие пряди, а не длинные полосы через всё небо (на закате — прежние).
+    let sf = mix(vec2<f32>(0.45, 5.0), vec2<f32>(1.0, 2.6), d);
+    let streak = fbm(rp * sf + w * 0.6);
+    let cirrus = smoothstep(0.56, 0.78, streak) * smoothstep(0.04, 0.25, e) * 0.35 * (1.0 - cover) * (1.0 - deck) * (1.0 - oc);
     var cc = mix(mix(vec3<f32>(1.0, 0.55, 0.6), vec3<f32>(2.3, 1.2, 0.6), pow(toward, 1.5)), vec3<f32>(1.1, 1.12, 1.15), d);
     cc = mix(cc, vec3<f32>(0.04, 0.045, 0.06) * (0.6 + moon_up), n);
     // Кучевые впереди пелены, перистые — в просветах.
@@ -196,6 +272,223 @@ fn sky_radiance(dir_in: vec3<f32>, s: SkyParams, t: f32, disc: bool) -> vec3<f32
 
 // То же, и сколько неба закрыто облаками (купол прячет за ними звёзды — облака не считаем дважды).
 fn sky_radiance_cover(dir_in: vec3<f32>, s: SkyParams, t: f32, disc: bool, cover: ptr<function, f32>) -> vec3<f32> {
+    return sky_radiance_cover_k(dir_in, s, t, disc, cover, 1.0);
+}
+
+// Горы Таврики на юге и юго-востоке (+Z — суша). Это настоящий рельеф: луч взгляда идёт над
+// картой высот (гребневой шум) до 42 км и ищет, где упрётся в склон. Ближние предгорья есть и в
+// игре — по ним ходят (`level/mountains.rs` считает ту же карту высот, теми же числами); луч
+// панорамы начинается от игрока там, где кончается нарисованная земля (край прорисовки или
+// край карты), и горы на небе продолжают склоны под ногами.
+// Поэтому гряды сами заслоняют друг друга, у склонов есть освещённая и теневая сторона, а
+// дальние тонут в голубой дымке. Ближе — лесистые предгорья, за ними главная гряда: лес
+// понизу, выше тёмные скальные стены, на полках и макушках снег. На закате горы розовеют,
+// ночью — тёмный силуэт на чуть светлом небе.
+//
+// Купол неба и море читают горы из готовой панорамы (mountain_map.wesl рисует её этой же
+// `mountain_shade`, понемногу); `sky_mountains` — упрощённый расчёт на месте для редких случаев
+// (карта окружения, вид из-под воды).
+const MOUNT_L: vec2<f32> = vec2<f32>(0.2873, 0.9578);
+// Высота главных вершин, м.
+const MOUNT_H: f32 = 4600.0;
+// Панорама гор: половина охвата по азимуту (рад) и высота над горизонтом у нижнего и
+// верхнего края (рад).
+const MOUNT_AZ: f32 = 1.62;
+// Из предгорий главная гряда ближе и выше над горизонтом, а с гривы видно и вниз.
+const MOUNT_EL0: f32 = -0.06;
+const MOUNT_EL1: f32 = 0.8;
+// Предгорья: начинаются в стольких метрах от города (по MOUNT_L), полную высоту гребней FOOT_H
+// набирают к FOOT_U1. Те же числа — в mountains.rs.
+const FOOT_U0: f32 = 1100.0;
+const FOOT_U1: f32 = 2300.0;
+const FOOT_H: f32 = 600.0;
+// Плато, на котором стоят предгорья (средняя высота земли на юге карты), м.
+const MOUNT_BASE: f32 = 43.0;
+
+// Направление для точки панорамы гор.
+fn mountain_map_dir(uv: vec2<f32>) -> vec3<f32> {
+    let az = (uv.x * 2.0 - 1.0) * MOUNT_AZ;
+    let el = mix(MOUNT_EL1, MOUNT_EL0, uv.y);
+    let c = cos(az);
+    let sn = sin(az);
+    let h = vec2<f32>(MOUNT_L.x * c - MOUNT_L.y * sn, MOUNT_L.x * sn + MOUNT_L.y * c);
+    return vec3<f32>(h.x * cos(el), sin(el), h.y * cos(el));
+}
+
+// Обратно: точка панорамы для направления (xy) и попадает ли оно в панораму (z).
+fn mountain_map_uv(dir: vec3<f32>) -> vec3<f32> {
+    let hd = dir.xz / max(length(dir.xz), 1e-5);
+    let az = atan2(MOUNT_L.x * hd.y - MOUNT_L.y * hd.x, dot(MOUNT_L, hd));
+    let el = asin(clamp(dir.y, -1.0, 1.0));
+    let uv = vec2<f32>(az / MOUNT_AZ * 0.5 + 0.5, (MOUNT_EL1 - el) / (MOUNT_EL1 - MOUNT_EL0));
+    let inside = step(abs(az), MOUNT_AZ) * step(el, MOUNT_EL1) * step(MOUNT_EL0, el);
+    return vec3<f32>(uv, inside);
+}
+
+fn mountain_ridged(p0: vec2<f32>, octs: i32) -> f32 {
+    var h = 0.0;
+    var a = 0.5;
+    var sum = 0.0;
+    var p = p0;
+    for (var i = 0; i < octs; i++) {
+        let r = 1.0 - abs(2.0 * vnoise(p + vec2<f32>(17.1, 9.3) * f32(i)) - 1.0);
+        h += a * r * r;
+        sum += a;
+        // Каждый слой повёрнут: иначе гребни ложатся по осям сетки шума (вблизи — прямые валы).
+        p = vec2<f32>(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y) * 2.07 + vec2<f32>(3.1, 1.7);
+        a *= 0.5;
+    }
+    return h / sum;
+}
+
+fn mountain_height(p: vec2<f32>, octs: i32) -> f32 {
+    let u = dot(p, MOUNT_L);
+    let q = p / 9000.0;
+    let warp = (vec2<f32>(vnoise(q + vec2<f32>(3.3, 0.0)), vnoise(q + vec2<f32>(0.0, 7.1))) - 0.5) * 0.875;
+    let r = mountain_ridged(p / 3600.0 + warp, octs);
+    let env = MOUNT_H * smoothstep(3600.0, 8200.0, u) * (1.0 - 0.35 * smoothstep(15000.0, 30000.0, u)) + FOOT_H * smoothstep(FOOT_U0, FOOT_U1, u);
+    return env * (0.32 + 0.68 * pow(r, 1.1));
+}
+
+// Высота земли под горами над уровнем моря: горы плюс плато под ними.
+fn mountain_ground(p: vec2<f32>, octs: i32) -> f32 {
+    return mountain_height(p, octs) + MOUNT_BASE * smoothstep(FOOT_U0 - 300.0, FOOT_U0 + 300.0, dot(p, MOUNT_L));
+}
+
+// Откуда смотреть на горы. eye.xyz — глаз (в мире), eye.w — с какого расстояния начинать луч
+// (дальше края прорисовки: ближе горы — настоящая земля). edge — прямоугольник нарисованной
+// земли (xmin, xmax, zmin, zmax): за ним луч начинается сразу. fade.xy — где дымка у ближних
+// гор (полная до x, сходит к y): склон сразу за краем прорисовки тонет в той же дымке, что
+// и земля перед ним, а не стоит чёткой стеной.
+struct MountainView {
+    eye: vec4<f32>,
+    edge: vec4<f32>,
+    fade: vec4<f32>,
+}
+
+// Вид из середины города, как раньше: луч от 2,5 км.
+fn mountain_view_origin() -> MountainView {
+    return MountainView(vec4<f32>(0.0, 0.0, 0.0, 2500.0), vec4<f32>(-1e6, 1e6, -1e6, 1e6), vec4<f32>(0.0));
+}
+
+// Гора в направлении `dir`: rgb — её цвет (со светом и дымкой), a — 1, если луч упёрся в склон.
+// `steps` — шагов луча, `octs` — слоёв шума в форме гребней, `nocts` — в мелком рельефе склона.
+fn mountain_shade_q(dir_in: vec3<f32>, s: SkyParams, steps: i32, octs: i32, nocts: i32) -> vec4<f32> {
+    return mountain_shade_view(dir_in, s, mountain_view_origin(), steps, octs, nocts);
+}
+
+fn mountain_shade_view(dir_in: vec3<f32>, s: SkyParams, v: MountainView, steps: i32, octs: i32, nocts: i32) -> vec4<f32> {
+    let dir = normalize(dir_in);
+    let e = dir.y;
+    let flat_len = length(dir.xz);
+    let hd = dir.xz / max(flat_len, 1e-5);
+    // Выше панорамы гор нет; в сторону моря — тоже.
+    if e < MOUNT_EL0 || e > MOUNT_EL1 - 0.02 || dot(hd, MOUNT_L) < 0.05 {
+        return vec4<f32>(0.0);
+    }
+    let te = e / max(flat_len, 1e-5);
+    let o = v.eye.xz;
+    let oy = v.eye.y;
+    // Где луч выходит за край нарисованной земли.
+    let inv = vec2<f32>(1.0) / select(hd, vec2<f32>(1e-6), abs(hd) < vec2<f32>(1e-6));
+    let tx = max((v.edge.x - o.x) * inv.x, (v.edge.y - o.x) * inv.x);
+    let tz = max((v.edge.z - o.y) * inv.y, (v.edge.w - o.y) * inv.y);
+    let t0 = clamp(min(v.eye.w, min(tx, tz)), 20.0, v.eye.w);
+    let t_far = 42000.0;
+    var t_prev = t0;
+    var t_hit = -1.0;
+    for (var i = 0; i < steps; i++) {
+        let t = t0 * pow(t_far / t0, f32(i + 1) / f32(steps));
+        if oy + te * t < mountain_ground(o + hd * t, octs) {
+            t_hit = t;
+            break;
+        }
+        t_prev = t;
+    }
+    if t_hit < 0.0 {
+        return vec4<f32>(0.0);
+    }
+    for (var i = 0; i < 6; i++) {
+        let mid = 0.5 * (t_prev + t_hit);
+        if oy + te * mid < mountain_ground(o + hd * mid, octs) {
+            t_hit = mid;
+        } else {
+            t_prev = mid;
+        }
+    }
+    let t = t_hit;
+    let p = o + hd * t;
+    // Склон: нормаль по соседним высотам (с мелким рельефом — он даёт скальные грани).
+    let st = 25.0 + t * 0.004;
+    let h0 = mountain_height(p, nocts);
+    let nrm = normalize(vec3<f32>(mountain_height(p - vec2<f32>(st, 0.0), nocts) - mountain_height(p + vec2<f32>(st, 0.0), nocts), 2.0 * st, mountain_height(p - vec2<f32>(0.0, st), nocts) - mountain_height(p + vec2<f32>(0.0, st), nocts)));
+    let sun = normalize(s.sun.xyz);
+    let d = clamp(s.sun.w, 0.0, 1.0);
+    let n = clamp(s.extra.x, 0.0, 1.0);
+    let oc = clamp(s.extra.y, 0.0, 1.0);
+    let hor = horizon_color(dir, s);
+    let ndl = max(dot(nrm, sun), 0.0);
+    let slope = 1.0 - nrm.y;
+    let hn = h0 / MOUNT_H;
+    let fold = vnoise(p / 700.0);
+    // Лес понизу, выше — луга на пологом и тёмная скала на крутом, на полках и макушках снег.
+    let rock = smoothstep(0.16, 0.34, slope + (fold - 0.5) * 0.12) * smoothstep(0.2, 0.5, hn + (fold - 0.5) * 0.2);
+    let forest = vec3<f32>(0.045, 0.075, 0.04) + vec3<f32>(0.03, 0.035, 0.01) * fold;
+    let meadow = vec3<f32>(0.17, 0.19, 0.09);
+    var alb = mix(forest, meadow, smoothstep(0.34, 0.5, hn + (fold - 0.5) * 0.25) * (1.0 - smoothstep(0.05, 0.16, slope)));
+    // Скала неровная по тону: трещины и уступы.
+    let crag = vnoise(p / 130.0 + vec2<f32>(0.0, h0 / 60.0));
+    alb = mix(alb, vec3<f32>(0.24, 0.235, 0.226) * (1.0 - 0.5 * crag), rock);
+    let snow = smoothstep(0.28, 0.43, hn + (fold - 0.5) * 0.2) * (1.0 - smoothstep(0.3, 0.5, slope));
+    alb = mix(alb, vec3<f32>(0.9, 0.92, 0.95), snow);
+    let sun_h = smoothstep(-0.06, 0.12, sun.y) * (1.0 - n) * (1.0 - 0.85 * oc);
+    let sun_l = mix(vec3<f32>(1.25, 0.5, 0.3), vec3<f32>(1.15, 1.1, 1.0), d) * sun_h * 1.5;
+    let amb_l = (mix(mix(s.tint.rgb * 0.55, hor * 0.5, 0.5), vec3<f32>(0.22, 0.29, 0.42), d) * (1.0 - 0.9 * n) + hor * 0.25 * n) * 1.2;
+    var mc = alb * (sun_l * ndl + amb_l);
+    // Клочья низких облаков на склонах: белые мягкие пятна между лесом и снегом.
+    // Края рваные (мелкий шум), сплошной белой стеной клок не встаёт.
+    let wn = vnoise(p / 2300.0 + vec2<f32>(3.1, 7.7)) * 0.46 + vnoise(p / 900.0) * 0.32 + vnoise(p / 310.0) * 0.22;
+    let wisp = smoothstep(0.47, 0.82, wn) * smoothstep(0.07, 0.18, hn) * (1.0 - smoothstep(0.26, 0.46, hn)) * 0.7 * (1.0 - n);
+    mc = mix(mc, vec3<f32>(0.85) * (sun_l * 0.55 + amb_l), wisp);
+    // Дымка: ясным днём голубее и темнее неба у горизонта (дальние горы синие), в ненастье гуще.
+    let tr = exp(-t / mix(45000.0, 11000.0, oc));
+    let haze_c = hor * mix(vec3<f32>(1.0), vec3<f32>(0.8, 0.875, 1.0), d * (1.0 - oc));
+    mc = mix(haze_c, mc, tr);
+    // У подножий стоит дымка: горы отделяются от ближнего леса.
+    mc = mix(mc, hor, (1.0 - smoothstep(0.05, 0.3, hn)) * 0.35 * (1.0 - n));
+    // Воздух у земли: чем ниже над горизонтом, тем длиннее луч идёт сквозь приземную дымку.
+    // Подножия тонут в том же цвете, в который уходят дальние деревья и стены, — иначе те
+    // светлели на фоне тёмных предгорий, как вырезанные из бумаги.
+    // Ближние предгорья (пара километров) этой дымкой не заливаем: иначе за краем прорисовки
+    // встаёт белая стена вместо зелёных склонов.
+    let low = (1.0 - smoothstep(0.0, 0.2, e)) * (0.35 + 0.65 * smoothstep(1500.0, 6000.0, t));
+    mc = mix(mc, hor, low * sqrt(low) * 0.9);
+    // Ближние склоны сразу за краем прорисовки — в той же дымке, что земля перед ними, но
+    // быстро проступают из неё.
+    if v.fade.y > v.fade.x {
+        mc = mix(mc, hor, (1.0 - smoothstep(v.fade.x, v.fade.y, t)) * 0.75);
+    }
+    return vec4<f32>(mc, 1.0);
+}
+
+fn mountain_shade(dir: vec3<f32>, s: SkyParams, v: MountainView) -> vec4<f32> {
+    return mountain_shade_view(dir, s, v, 40, 5, 8);
+}
+
+// Горы поверх неба `col_in`, расчётом на месте (упрощённым).
+fn sky_mountains(col_in: vec3<f32>, dir_in: vec3<f32>, s: SkyParams) -> vec3<f32> {
+    let m = mountain_shade_q(dir_in, s, 22, 4, 5);
+    return mix(col_in, m.rgb, m.a);
+}
+
+// То же, с долей плоских кучевых облаков `cum_k` (купол днём рисует их объёмными сам).
+fn sky_radiance_cover_k(dir_in: vec3<f32>, s: SkyParams, t: f32, disc: bool, cover: ptr<function, f32>, cum_k: f32) -> vec3<f32> {
+    return sky_radiance_parts(dir_in, s, t, disc, cover, cum_k, true);
+}
+
+// То же; `mountains` — рисовать ли горы (купол кладёт их сам, поверх объёмных облаков: горы
+// ближе облаков у горизонта).
+fn sky_radiance_parts(dir_in: vec3<f32>, s: SkyParams, t: f32, disc: bool, cover: ptr<function, f32>, cum_k: f32, mountains: bool) -> vec3<f32> {
     let dir = normalize(dir_in);
     let sun = normalize(s.sun.xyz);
     let d = clamp(s.sun.w, 0.0, 1.0);
@@ -242,23 +535,12 @@ fn sky_radiance_cover(dir_in: vec3<f32>, s: SkyParams, t: f32, disc: bool, cover
     }
 
     // Облака.
-    let cl = cloud_layer(dir, s, s.zenith.w, hor);
+    let cl = cloud_layer(dir, s, s.zenith.w, hor, cum_k);
     col = mix(col, cl.yzw, cl.x);
     *cover = cl.x;
 
-    // Горы Таврики на юго-востоке (+X, +Z): голубые в дымке, на закате — с розовым отсветом,
-    // ночью — чёрный силуэт на чуть светлом небе.
-    // Гребни не выше 0,085 рад — выше горы не считаем.
-    if e < 0.09 {
-        let az = atan2(dir.z, dir.x);
-        let land = smoothstep(-0.2, 0.5, dot(normalize(vec2<f32>(dir.x, dir.z) + 1e-5), normalize(vec2<f32>(0.45, 1.0))));
-        let ridge = (0.012 + 0.05 * fbm(vec2<f32>(az * 3.0, 1.0)) + 0.02 * fbm(vec2<f32>(az * 12.0, 5.0))) * land;
-        let near_ridge = (0.004 + 0.022 * fbm(vec2<f32>(az * 6.0 + 9.0, 2.0))) * land;
-        var far_c = mix(mix(hor * 0.8, vec3<f32>(0.62, 0.44, 0.50), 0.5), vec3<f32>(0.52, 0.60, 0.72), d);
-        far_c = mix(far_c, hor * 0.92, oc * 0.5);
-        far_c = mix(far_c, hor * 0.55, n);
-        col = mix(col, far_c, (1.0 - smoothstep(ridge - 0.002, ridge + 0.002, e)) * 0.9);
-        col = mix(col, far_c * 0.72, (1.0 - smoothstep(near_ridge - 0.002, near_ridge + 0.002, e)) * 0.9);
+    if mountains {
+        col = sky_mountains(col, dir, s);
     }
     if e < 0.0 {
         // Ниже горизонта — дымка (туман Bevy того же цвета закрывает здесь землю и море).
