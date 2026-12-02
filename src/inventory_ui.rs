@@ -924,7 +924,9 @@ fn update_tooltip(
         if crate::archery::is_bow(info.name) {
             t.spawn(text(&fonts, "Стреляет стрелами из сумки (первой стопкой).".to_string(), 13.0, Color::srgb(0.78, 0.74, 0.64), false));
         }
-        if let Some(m) = item.make.as_ref() {
+        if crate::torch_server::is_torch(&item) {
+            t.spawn(text(&fonts, crate::torch::fuel_line(crate::torch_server::fuel_left(&item)), 13.0, Color::srgb(0.95, 0.75, 0.4), false));
+        } else if let Some(m) = item.make.as_ref() {
             for (line, color) in make_lines(&item, m) {
                 t.spawn(text(&fonts, line, 13.0, color, false));
             }
@@ -954,7 +956,7 @@ fn move_ghost(held: Res<Held>, window: Single<&Window, With<PrimaryWindow>>, mut
 /// Иконка грубой или сбитой вещи темнее и рыжее (окалина, ржа), полированной — как есть.
 pub fn icon_tint(item: &crate::items::Item) -> Color {
     let Some(m) = item.make.as_ref() else { return Color::WHITE };
-    if m.dur_max <= 0.0 && m.smith.is_empty() {
+    if (m.dur_max <= 0.0 && m.smith.is_empty()) || crate::torch_server::is_torch(item) {
         return Color::WHITE;
     }
     let l = item.look();

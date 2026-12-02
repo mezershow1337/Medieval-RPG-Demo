@@ -3,33 +3,55 @@
 //! другого игрока). Горит около двух игровых часов, потом в руке остаётся головня —
 //! «Догоревший факел» уходит в сумку (или падает под ноги, если сумка полна).
 //!
-//! Сколько горел каждый факел, помним по его номеру: убрал недогоревший — потом догорит
-//! остаток. Игроки с огнём видны стражникам и свидетелям издалека (`CivilWorld::torch_bearers`).
+//! Сколько огня осталось, хранится в самом факеле (`Make::dur`/`dur_max` = секунды горения):
+//! убрал недогоревший, продал, сохранился и вышел — потом догорит остаток. Клиент узнаёт
+//! остаток из сумки (сервер присылает её каждые [`SYNC_STEP`] с горения) и сам ведёт его
+//! между присылками: пламя и свет сникают по мере прогорания, а не только в последние секунды.
+//! Игроки с огнём видны стражникам и свидетелям издалека (`CivilWorld::torch_bearers`).
 
 use crate::inventory::Target;
-use crate::items::{EquipSlot, Item, ItemBaseId, ItemUid, Quality};
+use crate::items::{EquipSlot, Item, ItemBaseId, ItemUid, Make, Quality};
 use crate::loot_net::Owner;
 use crate::loot_server::LootWorld;
 use bevy::prelude::*;
 use bevy_renet::RenetServer;
-use std::collections::HashMap;
 
 /// Сколько горит факел, реальных секунд: два игровых часа (`world_clock::TIME_SCALE` = 20).
 pub const BURN_SECS: f32 = 2.0 * 3600.0 / 20.0;
 /// От огня ближе этого факел можно зажечь, м.
 const LIGHT_REACH: f32 = 2.5;
+/// Как часто (секунд горения) присылать игроку сумку с остатком огня.
+pub const SYNC_STEP: f32 = 15.0;
 
 pub struct TorchServerPlugin;
 
 impl Plugin for TorchServerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TorchBurn>().add_systems(Update, burn_torches);
+        app.add_systems(Update, burn_torches);
     }
 }
 
-/// Сколько секунд уже горел каждый факел.
-#[derive(Resource, Default)]
-pub struct TorchBurn(pub HashMap<ItemUid, f32>);
+/// Сколько секунд ещё гореть факелу. Новый (без отметки) — полный: [`BURN_SECS`].
+pub fn fuel_left(item: &Item) -> f32 {
+    match &item.make {
+        Some(m) if is_fuel(m) => m.dur.clamp(0.0, BURN_SECS),
+        _ => BURN_SECS,
+    }
+}
+
+/// Отметка горения: `dur_max` = [`BURN_SECS`] (у старых факелов из лавки там была прочность).
+fn is_fuel(m: &Make) -> bool {
+    (m.dur_max - BURN_SECS).abs() < 0.5
+}
+
+/// Записать в факел, сколько ему ещё гореть.
+pub fn set_fuel(item: &mut Item, left: f32) {
+    let left = left.clamp(0.0, BURN_SECS);
+    match &mut item.make {
+        Some(m) if is_fuel(m) => m.dur = left,
+        _ => item.make = Some(Box::new(Make { smith: String::new(), finish: 0.5, edge: 0.0, balance: 0.0, flaws: Vec::new(), dur: left, dur_max: BURN_SECS, carbon: 0.0 })),
+    }
+}
 
 /// Неподвижный огонь уровня: очаги, горны, факелы в скобах, светильники.
 fn level_fires() -> &'static [Vec3] {
@@ -45,7 +67,7 @@ fn level_fires() -> &'static [Vec3] {
     })
 }
 
-fn is_torch(item: &Item) -> bool {
+pub fn is_torch(item: &Item) -> bool {
     crate::torch::torch_base() == Some(item.base)
 }
 
@@ -81,12 +103,10 @@ pub fn cannot_light(world: &LootWorld, player: u64, from: Owner, uid: ItemUid, f
 
 fn burn_torches(
     time: Res<Time>,
-    mut burn: ResMut<TorchBurn>,
     world: Option<ResMut<LootWorld>>,
     server: Option<ResMut<RenetServer>>,
     game: Option<Res<crate::server::GameWorld>>,
     civil: Option<ResMut<crate::civil_server::CivilWorld>>,
-    mut tidy: Local<f32>,
 ) {
     let (Some(mut world), Some(mut server)) = (world, server) else { return };
     let dt = time.delta_secs();
@@ -116,16 +136,20 @@ fn burn_torches(
         }
     }
     let mut burnt_out = Vec::new();
+    let mut resync = Vec::new();
     let mut bearers = Vec::new();
-    for (pid, inv) in world.inventories.iter() {
-        let Some(t) = inv.equipped(EquipSlot::OffHand).filter(|i| is_torch(i)) else { continue };
-        let b = burn.0.entry(t.uid).or_insert(0.0);
+    for (pid, inv) in world.inventories.iter_mut() {
+        let Some(t) = inv.equipped_mut(EquipSlot::OffHand).filter(|i| is_torch(i)) else { continue };
+        let before = fuel_left(t);
         // Для снимков факел не прогорает.
-        if !demo {
-            *b += dt;
+        let left = if demo { before } else { (before - dt).max(0.0) };
+        if left != before || t.make.is_none() {
+            set_fuel(t, left);
         }
-        if *b >= BURN_SECS {
+        if left <= 0.0 {
             burnt_out.push((*pid, t.uid));
+        } else if (before / SYNC_STEP).ceil() != (left / SYNC_STEP).ceil() {
+            resync.push(*pid);
         }
         if let Some(p) = world.positions.get(pid) {
             bearers.push(*p + Vec3::Y * 1.3);
@@ -134,8 +158,10 @@ fn burn_torches(
     if let Some(mut civil) = civil {
         civil.torch_bearers = bearers;
     }
+    for pid in resync {
+        world.sync(&mut server, pid, &[Owner::Me], &[]);
+    }
     for (pid, uid) in burnt_out {
-        burn.0.remove(&uid);
         let Some(inv) = world.inventories.get_mut(&pid) else { continue };
         inv.take(uid);
         let Some(base) = ItemBaseId::find(crate::torch::BURNT) else { continue };
@@ -149,13 +175,6 @@ fn burn_torches(
         crate::loot_server::notice(&mut server, pid, "Факел догорел — осталась головня");
         world.sync(&mut server, pid, &[Owner::Me], &[]);
     }
-    // Забытые номера (факел продан, украден, сгнил с телом) — раз в минуту.
-    *tidy += dt;
-    if *tidy > 60.0 {
-        *tidy = 0.0;
-        let alive: std::collections::HashSet<ItemUid> = world.inventories.values().flat_map(|i| i.all_items().map(|it| it.uid)).chain(world.corpses.values().flat_map(|c| c.inv.all_items().map(|it| it.uid))).collect();
-        burn.0.retain(|uid, _| alive.contains(uid));
-    }
 }
 
 #[cfg(test)]
@@ -165,5 +184,22 @@ mod tests {
     #[test]
     fn torch_burns_two_game_hours() {
         assert!((BURN_SECS as f64 * crate::world_clock::TIME_SCALE - 7200.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn fuel_is_kept_in_the_torch() {
+        let base = crate::torch::torch_base().expect("факел");
+        let mut uids = crate::items::UidGen::default();
+        let mut t = crate::items::plain_item(base, Quality::Common, 1, &mut uids);
+        t.make = Some(Box::new(Make::stock(base.base(), Quality::Common)));
+        // Из лавки: прочность от формы, а не огонь — считается полным.
+        assert_eq!(fuel_left(&t), BURN_SECS);
+        set_fuel(&mut t, 100.0);
+        assert_eq!(fuel_left(&t), 100.0);
+        // Остаток переживает сохранение (вещь сохраняется целиком, номер новый).
+        let copy = t.clone();
+        assert_eq!(fuel_left(&copy), 100.0);
+        set_fuel(&mut t, -5.0);
+        assert_eq!(fuel_left(&t), 0.0);
     }
 }

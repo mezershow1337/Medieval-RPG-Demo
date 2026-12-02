@@ -894,7 +894,7 @@ fn repair_offers(def: &MerchantDef, loot: &LootWorld, player: u64) -> Vec<Repair
     };
     inv.all_items()
         .filter_map(|i| {
-            let m = i.make.as_ref()?;
+            let m = i.make.as_ref().filter(|_| !crate::torch_server::is_torch(i))?;
             let c = m.condition();
             (m.dur_max > 0.0 && c < 0.98).then(|| RepairOffer {
                 uid: i.uid,

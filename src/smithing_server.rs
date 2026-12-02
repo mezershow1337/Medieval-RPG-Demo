@@ -412,7 +412,7 @@ fn begin(world: &mut SmithWorld, loot: &mut LootWorld, k: &Knowledge, pid: u64, 
                 return Err("Чинят у кузнечного горна".into());
             }
             let Some((_, it)) = inv.find(uid) else { return Err("Нет вещи".into()) };
-            let Some(m) = it.make.as_ref().filter(|m| m.dur_max > 0.0) else { return Err("Это не нужно чинить".into()) };
+            let Some(m) = it.make.as_ref().filter(|m| m.dur_max > 0.0 && !crate::torch_server::is_torch(it)) else { return Err("Это не нужно чинить".into()) };
             if m.condition() > 0.97 {
                 return Err("Вещь цела".into());
             }
@@ -1302,6 +1302,10 @@ pub enum Wear {
 }
 
 fn wear_item(item: &mut Item, amount: f32) -> Option<bool> {
+    // У факела в `Make` — сколько ему гореть, не прочность.
+    if crate::torch_server::is_torch(item) {
+        return None;
+    }
     let m = item.make.as_mut()?;
     if m.dur_max <= 0.0 || m.dur <= 0.0 {
         return None;

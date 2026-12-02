@@ -682,6 +682,29 @@ fn update_embers(
 #[derive(Resource, Default)]
 pub struct ViewTorchGrip(pub Option<(Vec3, Vec3)>);
 
+/// Как сильно горит факел, которому осталось гореть `left` секунд (1 — новый, полная сила):
+/// пламя мельчает по мере прогорания, последние полминуты чадит и сникает.
+pub fn fuel_look(left: f32) -> f32 {
+    let frac = (left / crate::torch_server::BURN_SECS).clamp(0.0, 1.0);
+    let body = 0.3 + 0.7 * frac.powf(0.6);
+    let end = (left / 30.0).clamp(0.0, 1.0);
+    (body * (0.4 + 0.6 * end)).clamp(0.12, 1.0)
+}
+
+/// Строка подсказки: на сколько игрового времени хватит огня.
+pub fn fuel_line(left: f32) -> String {
+    let game_min = (left as f64 * crate::world_clock::TIME_SCALE / 60.0).round() as u32;
+    if left >= crate::torch_server::BURN_SECS - 1.0 {
+        return "Новый: горит около двух часов".to_string();
+    }
+    match (game_min / 60, game_min % 60) {
+        (0, 0) => "Вот-вот догорит".to_string(),
+        (0, m) => format!("Огня хватит ещё минут на {m}"),
+        (h, 0) => format!("Огня хватит ещё на {h} ч"),
+        (h, m) => format!("Огня хватит ещё на {h} ч {m} мин"),
+    }
+}
+
 /// Состояние своего факела от первого лица.
 #[derive(Resource, Default)]
 pub struct ViewTorchState {
@@ -706,6 +729,10 @@ pub struct ViewTorchState {
     pub held: f32,
     /// Для снимков: держать поднятым.
     shot_high: bool,
+    /// Сколько огня осталось у факела в руке (с сервера, между присылками — по часам):
+    /// номер факела, ревизия сумки, секунды.
+    fuel_of: Option<(crate::items::ItemUid, u64)>,
+    pub fuel_left: f32,
 }
 
 /// Свой факел (под камерой).
@@ -801,6 +828,20 @@ fn animate_view_torch(
         debug!("свой факел: в руке {held}, поднят {up} (плавание {swimming}, занят {busy}, двуручное {two_hands}, {:?})", f.fighter.weapon);
     }
     state.held = if held { state.held + dt } else { 0.0 };
+    // Остаток огня: сервер присылает сумку раз в `SYNC_STEP` с горения; между ними ведём сами.
+    let torch_item = loot.as_ref().and_then(|l| l.inventory.as_ref().map(|i| (i, l.rev))).and_then(|(i, rev)| i.equipped(crate::items::EquipSlot::OffHand).filter(|t| crate::torch_server::is_torch(t)).map(|t| (t, rev)));
+    if let Some((item, rev)) = torch_item {
+        let key = (item.uid, rev);
+        if state.fuel_of != Some(key) {
+            state.fuel_of = Some(key);
+            state.fuel_left = crate::torch_server::fuel_left(item);
+        } else if held && !swimming && std::env::var_os("MRPG_TORCH_DEMO").is_none() {
+            state.fuel_left = (state.fuel_left - dt).max(0.0);
+        }
+    } else {
+        state.fuel_of = None;
+        state.fuel_left = crate::torch_server::BURN_SECS;
+    }
     // Поднять: 0.55 с, убрать: 0.4 с.
     let target = if up { 1.0 } else { 0.0 };
     let rate = if up { 1.0 / 0.55 } else { 1.0 / 0.4 };
@@ -867,9 +908,8 @@ fn animate_view_torch(
             fire.lit = 0.0;
         }
         fire.burning = burning;
-        // Под конец факел сникает: оценка по времени в руке (точное время горения — на сервере).
-        let left = (crate::torch_server::BURN_SECS - state.held).max(0.0);
-        fire.fuel = (left / 40.0).clamp(0.15, 1.0);
+        // Прогорая, факел сникает: пламя ниже, свет слабее; в последние полминуты чадит.
+        fire.fuel = fuel_look(state.fuel_left);
     }
     grip_out.0 = (shown > 0.05).then_some((grip, axis));
 }
@@ -1234,6 +1274,19 @@ mod tests {
         s.shown = 0.0;
         let (g, _) = view_pose(&s, 0.0);
         assert!(g.y < -0.6);
+    }
+
+    #[test]
+    fn torch_dims_as_it_burns() {
+        let full = fuel_look(crate::torch_server::BURN_SECS);
+        let half = fuel_look(crate::torch_server::BURN_SECS * 0.5);
+        let end = fuel_look(5.0);
+        assert!((full - 1.0).abs() < 1e-4, "{full}");
+        assert!(half < full - 0.1 && half > 0.6, "{half}");
+        assert!(end < half && end >= 0.12, "{end}");
+        assert_eq!(fuel_line(crate::torch_server::BURN_SECS), "Новый: горит около двух часов");
+        assert_eq!(fuel_line(180.0), "Огня хватит ещё на 1 ч");
+        assert_eq!(fuel_line(30.0), "Огня хватит ещё минут на 10");
     }
 
     #[test]
