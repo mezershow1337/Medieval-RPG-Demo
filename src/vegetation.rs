@@ -749,14 +749,22 @@ fn cull_plant_cells(time: Res<Time>, mut next: Local<f32>, cameras: Query<(&Glob
         return;
     }
     *next = now + 0.25;
+    // `MRPG_PLANT_CELLS=0` — не прятать (сравнить картинку и скорость).
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var("MRPG_PLANT_CELLS").is_ok_and(|v| v == "0")) {
+        return;
+    }
     let Some(cam) = crate::graphics::active_camera(&cameras) else { return };
     let c = cam.translation().xz();
+    let mut hidden = 0;
     for (cell, mut vis) in &mut cells {
         // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка видна дольше).
         let d = (c.clamp(cell.min, cell.max) - c).length();
         let want = if d > cell.reach + 15.0 { Visibility::Hidden } else { Visibility::Inherited };
+        hidden += (want == Visibility::Hidden) as usize;
         vis.set_if_neq(want);
     }
+    debug!("ячейки растений: камера ({:.0}, {:.0}), спрятано {hidden} из {}", c.x, c.y, cells.iter().len());
 }
 
 /// Дальность, до которой видна трава (низкие травы пропадают раньше, высокие девясил и
