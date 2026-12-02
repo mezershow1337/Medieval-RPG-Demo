@@ -196,7 +196,7 @@ fn load_vegetation(mut commands: Commands, server: Res<AssetServer>, mut images:
         return;
     }
     let started = std::time::Instant::now();
-    let mut trees = Vec::new();
+    let mut trees: Vec<(PlantKind, String, Handle<Gltf>)> = Vec::new();
     let mut impostors = HashMap::new();
     for &(kind, name, n) in TREES {
         for v in 0..n {
@@ -208,12 +208,19 @@ fn load_vegetation(mut commands: Commands, server: Res<AssetServer>, mut images:
             }
         }
     }
-    let rocks = ROCKS.iter().map(|r| (r.to_string(), server.load(format!("models/rocks/{r}.glb")))).collect();
+    let rocks: Vec<(String, Handle<Gltf>)> = ROCKS.iter().map(|r| (r.to_string(), server.load(format!("models/rocks/{r}.glb")))).collect();
     let mut atlases = HashMap::new();
     for a in ATLASES {
         atlases.insert(a, load_image(&mut images, &format!("textures/vegetation/{a}_atlas.png"), true, true));
     }
-    let herbs = server.load("models/vegetation/herbs.glb");
+    let herbs: Handle<Gltf> = server.load("models/vegetation/herbs.glb");
+    crate::loading::track(&herbs);
+    for (_, _, h) in &trees {
+        crate::loading::track(h);
+    }
+    for (_, h) in &rocks {
+        crate::loading::track(h);
+    }
     let bark = (
         load_image(&mut images, "textures/vegetation/bark_albedo.jpg", true, false),
         load_image(&mut images, "textures/vegetation/bark_nrm.jpg", false, false),

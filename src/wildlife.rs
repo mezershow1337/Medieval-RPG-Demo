@@ -229,7 +229,9 @@ struct FaunaModels(HashMap<Kind, Model>);
 struct Spawned;
 
 fn load_models(mut commands: Commands, server: Res<AssetServer>) {
-    commands.insert_resource(ModelHandle(server.load(MODEL_PATH)));
+    let h = server.load(MODEL_PATH);
+    crate::loading::track(&h);
+    commands.insert_resource(ModelHandle(h));
 }
 
 #[allow(clippy::too_many_arguments)]

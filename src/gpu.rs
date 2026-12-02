@@ -16,7 +16,9 @@
 //! Руками: `MedievalRPG.exe --safe` (низкая графика), `--gpu=vulkan|dx12|gl|auto`,
 //! строка `gpu = gl` в settings.txt; переменная `WGPU_BACKEND` тоже работает.
 
+use bevy::camera::CameraOutputMode;
 use bevy::log::tracing_subscriber;
+use bevy::render::render_resource::BlendState;
 use bevy::prelude::*;
 use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
@@ -111,6 +113,23 @@ static SOFTWARE: AtomicBool = AtomicBool::new(false);
 static BOOTED: AtomicBool = AtomicBool::new(false);
 /// Шейдеры (конвейеры видеокарты): готовы / ещё собираются / с ошибкой.
 static PIPES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// Считать шейдеры каждый кадр и после запуска (пока идёт экран загрузки, см. `loading.rs`).
+static WATCH: AtomicBool = AtomicBool::new(false);
+
+/// Запуск окончен: 3D-сцена включена, интерфейс рисует обычная камера.
+pub fn booted() -> bool {
+    BOOTED.load(Ordering::Relaxed)
+}
+
+/// Шейдеры: готово, собирается, с ошибкой (свежие, пока включён [`watch_pipelines`] или идёт запуск).
+pub fn pipeline_counts() -> [u64; 3] {
+    PIPES.each_ref().map(|a| a.load(Ordering::Relaxed))
+}
+
+/// Экран загрузки ждёт очередь шейдеров — считать её каждый кадр.
+pub fn watch_pipelines(on: bool) {
+    WATCH.store(on, Ordering::Relaxed);
+}
 
 /// Что выбрали при запуске.
 #[derive(Clone, Debug)]
@@ -448,7 +467,7 @@ impl Plugin for GpuWatchPlugin {
 fn count_pipelines(cache: Res<bevy::render::render_resource::PipelineCache>, mut frame: Local<u32>) {
     use bevy::render::render_resource::CachedPipelineState as S;
     *frame += 1;
-    if BOOTED.load(Ordering::Relaxed) && *frame % 600 != 0 {
+    if BOOTED.load(Ordering::Relaxed) && !WATCH.load(Ordering::Relaxed) && *frame % 600 != 0 {
         return;
     }
     use bevy::render::render_resource::PipelineDescriptor as D;
@@ -665,8 +684,13 @@ fn boot(
                     }
                 }
                 for (_, mut cam) in &mut boot_cam {
-                    // Дальше интерфейс ложится поверх 3D-сцены.
-                    cam.clear_color = ClearColorConfig::None;
+                    // Дальше интерфейс ложится поверх 3D-сцены. У этой камеры своя картинка (3D-камера
+                    // рисует в HDR, эта — нет), поэтому её надо каждый кадр очищать до прозрачной и
+                    // накладывать на окно с прозрачностью. Раньше здесь было `clear_color = None`:
+                    // картинка камеры не очищалась (в ней копились старые окна — настройки, «Отмена»),
+                    // и целиком, без прозрачности, закрывала 3D-сцену — чёрный экран со звуком.
+                    cam.clear_color = ClearColorConfig::Custom(Color::NONE);
+                    cam.output_mode = CameraOutputMode::Write { blend_state: Some(BlendState::ALPHA_BLENDING), clear_color: ClearColorConfig::None };
                 }
                 note(&format!("Запуск: включаем 3D-сцену ({:.0} с, {})", t - *since, pipes()));
                 *phase = BootPhase::Scene;

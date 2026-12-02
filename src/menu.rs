@@ -8,6 +8,7 @@
 use crate::appearance::{Folk, Look, LookField};
 use crate::start_kit::{KitField, StartKit};
 use crate::client::NetState;
+use crate::loading::{Loading, LoadingAct, Stage};
 use crate::inventory_ui::UiFonts;
 use crate::ui_theme::{Appear, Skin, ink, theme};
 use crate::protocol::{DEFAULT_PORT, PROTOCOL_ID, connection_config};
@@ -78,7 +79,15 @@ pub struct MenuState {
     confirm_new: bool,
     /// Когда сохранены слоты (чтобы окно слотов обновилось, как только сервер запишет слот).
     slots_seen: Vec<u64>,
+    /// Подключение ждёт экрана загрузки (адрес, ник, облик): к серверу — когда мир готов.
+    deferred: Option<(SocketAddr, String, (Look, StartKit))>,
+    /// Мир уже загружен (повторное подключение после ошибки не ждёт его снова).
+    world_ready: bool,
 }
+
+/// Системы меню (экран загрузки идёт после них).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MenuSet;
 
 impl MenuState {
     pub fn is_open(&self) -> bool {
@@ -103,10 +112,12 @@ impl Plugin for MenuPlugin {
             kit_tab: std::env::var("MRPG_KIT").is_ok(),
             confirm_new: false,
             slots_seen: Vec::new(),
+            deferred: None,
+            world_ready: false,
         })
         .add_systems(Startup, begin.after(crate::inventory_ui::setup_fonts))
         .add_systems(PreUpdate, (escape_key, quick_save_key).after(bevy::input::InputSystems))
-        .add_systems(Update, (sync_name, highlight_focused_field, handle_buttons, submit_on_enter, poll_resolve, watch_connection, watch_slots, rebuild, orbit_camera, hud_visibility, cursor_in_menu).chain())
+        .add_systems(Update, (sync_name, highlight_focused_field, handle_buttons, loading_buttons, submit_on_enter, poll_resolve, release_world, watch_connection, watch_slots, rebuild, orbit_camera, hud_visibility, cursor_in_menu).chain().in_set(MenuSet))
         .add_systems(Update, look_preview.in_set(crate::rig::PoseSet));
     }
 }
@@ -115,7 +126,7 @@ impl Plugin for MenuPlugin {
 // Подключение
 // ---------------------------------------------------------------------------
 
-fn begin(mut commands: Commands, start: Res<Start>, mut menu: ResMut<MenuState>, mut net: ResMut<NetState>, time: Res<Time>, settings: Res<Settings>) {
+fn begin(mut commands: Commands, start: Res<Start>, mut menu: ResMut<MenuState>, mut net: ResMut<NetState>, time: Res<Time>, settings: Res<Settings>, mut loading: ResMut<Loading>) {
     let name = settings.nickname.clone();
     match *start {
         // MRPG_MENU=settings|join — открыть экран сразу (для снимков меню в облаке).
@@ -128,11 +139,11 @@ fn begin(mut commands: Commands, start: Res<Start>, mut menu: ResMut<MenuState>,
                 _ => Screen::Main,
             }
         }
-        Start::Host(port) => host(&mut commands, &mut menu, &mut net, &time, port, &name, (settings.look, settings.kit), None),
-        Start::Load(port, slot) => host(&mut commands, &mut menu, &mut net, &time, port, &name, (settings.look, settings.kit), Some(slot)),
+        Start::Host(port) => host(&mut commands, &mut menu, &mut net, &time, &mut loading, port, &name, (settings.look, settings.kit), None),
+        Start::Load(port, slot) => host(&mut commands, &mut menu, &mut net, &time, &mut loading, port, &name, (settings.look, settings.kit), Some(slot)),
         Start::Join(addr) => {
             menu.screen = Screen::Join;
-            connect(&mut commands, &mut menu, &mut net, &time, addr, &name, (settings.look, settings.kit));
+            connect(&mut commands, &mut menu, &mut net, &time, &mut loading, addr, &name, (settings.look, settings.kit));
         }
     }
 }
@@ -140,7 +151,7 @@ fn begin(mut commands: Commands, start: Res<Start>, mut menu: ResMut<MenuState>,
 /// Запустить сервер в этом процессе и подключиться к нему. `load` — сначала положить на место
 /// текущей игры файлы этого слота сохранения (см. `saves.rs`).
 #[allow(clippy::too_many_arguments)]
-fn host(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, time: &Time, port: u16, name: &str, look: (Look, StartKit), load: Option<u8>) {
+fn host(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, time: &Time, loading: &mut Loading, port: u16, name: &str, look: (Look, StartKit), load: Option<u8>) {
     if !menu.hosting {
         // После «Загрузить игру» прежнее окно ещё закрывается и держит порт — ждём его.
         let mut bound = crate::server::bind_socket(port);
@@ -176,7 +187,7 @@ fn host(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, time:
         }
     }
     menu.back = Screen::Main;
-    connect(commands, menu, net, time, SocketAddr::from(([127, 0, 0, 1], port)), name, look);
+    connect(commands, menu, net, time, loading, SocketAddr::from(([127, 0, 0, 1], port)), name, look);
 }
 
 /// Сколько секунд тишины от другой стороны терпим, прежде чем считать связь потерянной.
@@ -204,7 +215,24 @@ fn profile_with_name(name: &str, look: (Look, StartKit)) -> crate::estates::Prof
     p
 }
 
-fn connect(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, time: &Time, addr: SocketAddr, name: &str, look: (Look, StartKit)) {
+/// Подключиться к серверу. С экраном загрузки сначала грузится мир (модели, текстуры, шейдеры),
+/// и только потом уходит билет — см. `loading.rs` и [`release_world`].
+#[allow(clippy::too_many_arguments)]
+fn connect(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, time: &Time, loading: &mut Loading, addr: SocketAddr, name: &str, look: (Look, StartKit)) {
+    if crate::loading::gate_enabled() && !menu.in_game {
+        if !menu.world_ready {
+            menu.deferred = Some((addr, name.to_string(), look));
+            net.server_addr = Some(addr);
+            net.error = None;
+            menu.error = None;
+            menu.screen = Screen::Connecting;
+            if loading.stage != Stage::World {
+                loading.begin();
+            }
+            return;
+        }
+        loading.set_stage(Stage::Joining);
+    }
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
     let client_id = now.as_nanos() as u64;
     let transport = UdpSocket::bind(if crate::server::local_only() { "127.0.0.1:0" } else { "0.0.0.0:0" }).map_err(|e| e.to_string()).and_then(|socket| {
@@ -236,7 +264,10 @@ fn connect(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, ti
             menu.screen = Screen::Connecting;
             menu.connect_started = time.elapsed_secs();
         }
-        Err(e) => menu.error = Some(format!("Не удалось открыть соединение: {e}")),
+        Err(e) => {
+            loading.finish();
+            menu.error = Some(format!("Не удалось открыть соединение: {e}"));
+        }
     }
 }
 
@@ -261,7 +292,7 @@ fn start_resolve(menu: &mut MenuState, address: String) {
     menu.error = None;
 }
 
-fn poll_resolve(mut commands: Commands, mut menu: ResMut<MenuState>, mut net: ResMut<NetState>, mut settings: ResMut<Settings>, time: Res<Time>) {
+fn poll_resolve(mut commands: Commands, mut menu: ResMut<MenuState>, mut net: ResMut<NetState>, mut settings: ResMut<Settings>, time: Res<Time>, mut loading: ResMut<Loading>) {
     let Some(slot) = menu.resolving.clone() else { return };
     let Some(result) = slot.lock().ok().and_then(|mut s| s.take()) else { return };
     menu.resolving = None;
@@ -273,10 +304,47 @@ fn poll_resolve(mut commands: Commands, mut menu: ResMut<MenuState>, mut net: Re
             }
             menu.back = Screen::Join;
             let name = settings.nickname.clone();
-            connect(&mut commands, &mut menu, &mut net, &time, addr, &name, (settings.look, settings.kit));
+            connect(&mut commands, &mut menu, &mut net, &time, &mut loading, addr, &name, (settings.look, settings.kit));
         }
         Err(e) => menu.error = Some(format!("Не получилось: {e}. Проверьте адрес.")),
     }
+}
+
+/// Экран загрузки: мир готов — подключаемся к серверу.
+fn release_world(mut commands: Commands, mut menu: ResMut<MenuState>, mut net: ResMut<NetState>, time: Res<Time>, mut loading: ResMut<Loading>) {
+    if loading.stage != Stage::World || !loading.ready {
+        return;
+    }
+    let Some((addr, name, look)) = menu.deferred.take() else { return };
+    menu.world_ready = true;
+    connect(&mut commands, &mut menu, &mut net, &time, &mut loading, addr, &name, look);
+}
+
+/// Кнопки экрана загрузки.
+fn loading_buttons(mut commands: Commands, buttons: Query<(&Interaction, &LoadingAct), Changed<Interaction>>, mut menu: ResMut<MenuState>, mut net: ResMut<NetState>, mut loading: ResMut<Loading>) {
+    for (i, act) in &buttons {
+        if *i != Interaction::Pressed {
+            continue;
+        }
+        match act {
+            LoadingAct::Skip => loading.skip(),
+            LoadingAct::Cancel => {
+                if menu.in_game {
+                    continue;
+                }
+                cancel_connect(&mut commands, &mut menu, &mut net, &mut loading);
+            }
+        }
+    }
+}
+
+/// Бросить подключение (и загрузку перед ним) и вернуться в меню.
+fn cancel_connect(commands: &mut Commands, menu: &mut MenuState, net: &mut NetState, loading: &mut Loading) {
+    reset_connection(commands);
+    net.server_addr = None;
+    menu.deferred = None;
+    loading.finish();
+    menu.screen = if menu.back == Screen::Join { Screen::Join } else { Screen::Main };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,9 +356,33 @@ fn watch_connection(
     transport: Option<Res<NetcodeClientTransport>>,
     time: Res<Time>,
     mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
+    mut loading: ResMut<Loading>,
 ) {
     if menu.screen == Screen::Connecting {
+        // Ещё грузим мир — к серверу не подключались.
+        if menu.deferred.is_some() {
+            return;
+        }
         if net.my_id.is_some() {
+            // Сервер принял: камера уже у игрока, но заставку держим, пока не догрузятся люди,
+            // вещи и шейдеры вида от первого лица.
+            if loading.active() {
+                if loading.stage != Stage::Arrival {
+                    loading.set_stage(Stage::Arrival);
+                    menu.in_game = true;
+                    menu.back = Screen::Pause;
+                    return;
+                }
+                if client.as_ref().is_some_and(|c| c.is_disconnected()) {
+                    loading.finish();
+                    menu.screen = Screen::Lost;
+                    return;
+                }
+                if !loading.ready {
+                    return;
+                }
+                loading.finish();
+            }
             // MRPG_MENU=pause|save|reload — сразу открыть паузу или слоты (снимки меню в облаке).
             menu.screen = match std::env::var("MRPG_MENU").as_deref() {
                 Ok("pause") => Screen::Pause,
@@ -317,6 +409,7 @@ fn watch_connection(
             ));
             net.error = None;
             reset_connection(&mut commands);
+            loading.finish();
             menu.screen = if menu.back == Screen::Join { Screen::Join } else { Screen::Main };
         }
     } else if menu.in_game && menu.screen != Screen::Lost && client.as_ref().is_some_and(|c| c.is_disconnected()) {
@@ -503,6 +596,7 @@ fn handle_buttons(
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
     mut client: Option<ResMut<RenetClient>>,
+    mut loading: ResMut<Loading>,
 ) {
     for (i, act) in &buttons {
         if *i != Interaction::Pressed {
@@ -512,7 +606,7 @@ fn handle_buttons(
             Act::Host => {
                 settings.save();
                 let name = settings.nickname.clone();
-                host(&mut commands, &mut menu, &mut net, &time, DEFAULT_PORT, &name, (settings.look, settings.kit), None);
+                host(&mut commands, &mut menu, &mut net, &time, &mut loading, DEFAULT_PORT, &name, (settings.look, settings.kit), None);
             }
             Act::OpenSave => {
                 menu.back = menu.screen;
@@ -540,7 +634,7 @@ fn handle_buttons(
                     }
                 } else {
                     let name = settings.nickname.clone();
-                    host(&mut commands, &mut menu, &mut net, &time, DEFAULT_PORT, &name, (settings.look, settings.kit), Some(slot));
+                    host(&mut commands, &mut menu, &mut net, &time, &mut loading, DEFAULT_PORT, &name, (settings.look, settings.kit), Some(slot));
                 }
             }
             Act::NewWorld => {
@@ -557,7 +651,7 @@ fn handle_buttons(
                     continue;
                 }
                 let name = settings.nickname.clone();
-                host(&mut commands, &mut menu, &mut net, &time, DEFAULT_PORT, &name, (settings.look, settings.kit), None);
+                host(&mut commands, &mut menu, &mut net, &time, &mut loading, DEFAULT_PORT, &name, (settings.look, settings.kit), None);
             }
             Act::OpenJoin => {
                 settings.save();
@@ -586,11 +680,7 @@ fn handle_buttons(
                 };
             }
             Act::Resume => menu.screen = Screen::None,
-            Act::CancelConnect => {
-                reset_connection(&mut commands);
-                net.server_addr = None;
-                menu.screen = if menu.back == Screen::Join { Screen::Join } else { Screen::Main };
-            }
+            Act::CancelConnect => cancel_connect(&mut commands, &mut menu, &mut net, &mut loading),
             Act::MainMenu => {
                 // Самый надёжный способ всё сбросить — перезапустить игру с главным меню.
                 if let Ok(exe) = std::env::current_exe() {
@@ -761,10 +851,11 @@ fn rebuild(
     net: Res<NetState>,
     fonts: Option<Res<UiFonts>>,
     roots: Query<Entity, With<MenuRoot>>,
-    mut built: Local<Option<(Screen, Option<String>, bool, bool, bool, bool, Vec<u64>)>>,
+    loading: Res<Loading>,
+    mut built: Local<Option<(Screen, Option<String>, bool, bool, bool, bool, Vec<u64>, bool)>>,
 ) {
     let Some(fonts) = fonts else { return };
-    let key = (menu.screen, menu.error.clone(), menu.resolving.is_some(), menu.look_zoom, menu.kit_tab, menu.confirm_new, menu.slots_seen.clone());
+    let key = (menu.screen, menu.error.clone(), menu.resolving.is_some(), menu.look_zoom, menu.kit_tab, menu.confirm_new, menu.slots_seen.clone(), loading.active());
     let settings_changed = matches!(menu.screen, Screen::Settings | Screen::Look) && settings.is_changed();
     if built.as_ref() == Some(&key) && !settings_changed {
         return;
@@ -837,6 +928,8 @@ fn rebuild(
             button(p, &fonts, "Подключиться", Act::Connect);
             button(p, &fonts, "Назад", Act::Back);
         }),
+        // Окно подключения закрыто заставкой загрузки (у неё своя «Отмена»).
+        Screen::Connecting if loading.active() => {}
         Screen::Connecting => side_panel(&mut commands, &fonts, |p| {
             let addr = net.server_addr.map(|a| a.to_string()).unwrap_or_default();
             let what = if menu.hosting && menu.back == Screen::Main { "Создаём игру…".to_string() } else { format!("Подключение к {addr}…") };

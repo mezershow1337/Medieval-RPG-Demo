@@ -444,7 +444,9 @@ fn setup_vine_assets(
         });
         tool_mats.insert(*key, mat);
     }
-    commands.insert_resource(VineToolModel { gltf: server.load(TOOLS_PATH), mats: tool_mats, done: false });
+    let gltf = server.load(TOOLS_PATH);
+    crate::loading::track(&gltf);
+    commands.insert_resource(VineToolModel { gltf, mats: tool_mats, done: false });
     let tools = HashMap::new();
 
     // Ягоды — горка на корзине; та же форма — груды в тарапане (меш с ветром: шейдер листвы).
