@@ -821,6 +821,10 @@ pub struct Make {
 
 /// Сколько ударов выдерживает вещь обычного качества.
 pub fn base_durability(base: &ItemBase) -> f32 {
+    // У факела вместо прочности — сколько ему гореть (`torch_server::fuel_left`).
+    if base.name == crate::torch::TORCH || base.name == crate::torch::BURNT {
+        return 0.0;
+    }
     match (base.shape, base.slot) {
         (ItemShape::Blade, _) => 140.0,
         (ItemShape::Blunt, _) => 180.0,

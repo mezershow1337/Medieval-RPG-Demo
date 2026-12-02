@@ -121,6 +121,10 @@ impl Inventory {
         self.equipment[slot.index()].as_ref()
     }
 
+    pub fn equipped_mut(&mut self, slot: EquipSlot) -> Option<&mut Item> {
+        self.equipment[slot.index()].as_mut()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.grid.items.is_empty() && self.equipment.iter().all(Option::is_none)
     }
