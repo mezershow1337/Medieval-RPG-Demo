@@ -33,7 +33,7 @@ impl Plugin for VegetationPlugin {
         app.add_plugins(MaterialPlugin::<FoliageMaterial>::default())
             .init_resource::<Grass>()
             .add_systems(Startup, load_vegetation)
-            .add_systems(Update, (spawn_plants, dress_plant_slots, update_wind, update_grass, cull_plant_cells));
+            .add_systems(Update, (spawn_plants, dress_plant_slots, update_wind, update_grass, stream_plant_cells));
     }
 }
 
@@ -622,38 +622,23 @@ fn spawn_plants(
     let trees = models.iter().map(|(k, list)| (*k, list.iter().map(|m| (m.lod0.clone(), m.bark.clone(), m.leaf.clone(), m.height)).collect())).collect();
     let lib = PlantModels { models, rocks, fruit_mats };
     let mut counts: HashMap<PlantKind, usize> = HashMap::new();
-    let mut cells: HashMap<(i32, i32, u8), CellFill> = HashMap::new();
+    let mut cells: HashMap<(i32, i32, u8), PlantCell> = HashMap::new();
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
         let (bucket, reach) = reach_bucket(plant_reach(plant));
         let key = ((plant.pos.x / CELL).floor() as i32, (plant.pos.z / CELL).floor() as i32, bucket);
-        let cell = cells.entry(key).or_insert_with(|| CellFill { ents: Vec::new(), min: Vec2::splat(f32::MAX), max: Vec2::splat(f32::MIN), reach });
+        let cell = cells.entry(key).or_insert_with(|| PlantCell { min: Vec2::splat(f32::MAX), max: Vec2::splat(f32::MIN), reach, plants: Vec::new(), live: false });
         let xz = plant.pos.xz();
         cell.min = cell.min.min(xz);
         cell.max = cell.max.max(xz);
-        if plant.kind == PlantKind::Herb {
-            if let Some((mesh, mat, s)) = herbs.pick(plant.variant, plant.height) {
-                let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::splat(s));
-                let mut e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), t, herb_range(plant.height)));
-                // Чабрец и подорожник у самой земли: их тень не видна, а теней в зарослях тысячи.
-                if plant.height < 0.35 {
-                    e.insert(NotShadowCaster);
-                }
-                cell.ents.push(e.id());
-            }
-            continue;
-        }
-        spawn_plant(&mut commands, &lib, plant, None, &mut |e| cell.ents.push(e));
+        cell.plants.push(plant.clone());
     }
-    // Ячейки: растения одной клетки карты с похожей дальностью — дети одной сущности. Дальше
-    // своей дальности ячейка прячется целиком (`cull_plant_cells`), и видимость, тени солнца и
-    // факелов не перебирают её растения каждый кадр.
+    // Ячейки: растения одной клетки карты с похожей дальностью. Сущности растений есть только
+    // у ячеек в пределах своей дальности (`stream_plant_cells`): дальние не перебираются
+    // каждый кадр проверками видимости, дальностей LOD и теней солнца и факелов.
     let n_cells = cells.len();
     for (_, cell) in cells {
-        if cell.ents.is_empty() {
-            continue;
-        }
-        commands.spawn((Transform::IDENTITY, Visibility::Visible, PlantCell { min: cell.min, max: cell.max, reach: cell.reach })).add_children(&cell.ents);
+        commands.spawn((Transform::IDENTITY, Visibility::Visible, cell));
     }
     debug!("растительность: {n_cells} ячеек по {CELL} м");
     commands.insert_resource(lib);
@@ -702,19 +687,15 @@ struct Dressed;
 /// Сторона клетки, по которой растения собираются в ячейки, м.
 const CELL: f32 = 96.0;
 
-/// Ячейка растительности: прямоугольник растений (по корням) и докуда видно самое дальнее.
+/// Ячейка растительности: прямоугольник растений (по корням), докуда видно самое дальнее,
+/// сами растения и есть ли сейчас их сущности.
 #[derive(Component)]
 struct PlantCell {
     min: Vec2,
     max: Vec2,
     reach: f32,
-}
-
-struct CellFill {
-    ents: Vec<Entity>,
-    min: Vec2,
-    max: Vec2,
-    reach: f32,
+    plants: Vec<Plant>,
+    live: bool,
 }
 
 /// Докуда (м от камеры) видно хоть один LOD растения — те же дальности, что в `spawn_plant`
@@ -742,29 +723,61 @@ fn reach_bucket(reach: f32) -> (u8, f32) {
     (i as u8, B[i].max(reach))
 }
 
-/// Прятать ячейки растений дальше их дальности (раз в 0,25 с).
-fn cull_plant_cells(time: Res<Time>, mut next: Local<f32>, cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>, mut cells: Query<(&PlantCell, &mut Visibility)>) {
+/// Ячейки растений: ближе своей дальности — создать растения, дальше (с запасом) — убрать.
+/// На границе растения и так не видны (дальше конца их LOD), так что подмены не заметно.
+fn stream_plant_cells(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut next: Local<f32>,
+    lib: Option<Res<PlantModels>>,
+    meshes: Option<Res<PlantMeshes>>,
+    cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
+    mut cells: Query<(Entity, &mut PlantCell)>,
+) {
+    let (Some(lib), Some(meshes)) = (lib, meshes) else { return };
     let now = time.elapsed_secs();
     if now < *next {
         return;
     }
     *next = now + 0.25;
-    // `MRPG_PLANT_CELLS=0` — не прятать (сравнить картинку и скорость).
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *OFF.get_or_init(|| std::env::var("MRPG_PLANT_CELLS").is_ok_and(|v| v == "0")) {
-        return;
-    }
     let Some(cam) = crate::graphics::active_camera(&cameras) else { return };
+    // `MRPG_PLANT_CELLS=0` — все растения всегда (сравнить картинку и скорость).
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| std::env::var("MRPG_PLANT_CELLS").is_ok_and(|v| v == "0"));
     let c = cam.translation().xz();
-    let mut hidden = 0;
-    for (cell, mut vis) in &mut cells {
-        // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка видна дольше).
+    let (mut live, mut made, mut gone) = (0, 0, 0);
+    for (e, mut cell) in &mut cells {
+        // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка живёт дольше).
         let d = (c.clamp(cell.min, cell.max) - c).length();
-        let want = if d > cell.reach + 15.0 { Visibility::Hidden } else { Visibility::Inherited };
-        hidden += (want == Visibility::Hidden) as usize;
-        vis.set_if_neq(want);
+        if !cell.live && (all || d < cell.reach + 15.0) {
+            let mut ents = Vec::with_capacity(cell.plants.len() * 4);
+            for plant in &cell.plants {
+                if plant.kind == PlantKind::Herb {
+                    let Some((mesh, mat, s)) = meshes.herbs.pick(plant.variant, plant.height) else { continue };
+                    let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::splat(s));
+                    let mut h = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), t, herb_range(plant.height)));
+                    // Чабрец и подорожник у самой земли: их тень не видна, а теней в зарослях тысячи.
+                    if plant.height < 0.35 {
+                        h.insert(NotShadowCaster);
+                    }
+                    ents.push(h.id());
+                    continue;
+                }
+                spawn_plant(&mut commands, &lib, plant, None, &mut |p| ents.push(p));
+            }
+            commands.entity(e).add_children(&ents);
+            cell.live = true;
+            made += 1;
+        } else if cell.live && !all && d > cell.reach + 45.0 {
+            commands.entity(e).despawn_related::<Children>();
+            cell.live = false;
+            gone += 1;
+        }
+        live += cell.live as usize;
     }
-    debug!("ячейки растений: камера ({:.0}, {:.0}), спрятано {hidden} из {}", c.x, c.y, cells.iter().len());
+    if made + gone > 0 {
+        debug!("ячейки растений: камера ({:.0}, {:.0}), живых {live}, создано {made}, убрано {gone}", c.x, c.y);
+    }
 }
 
 /// Дальность, до которой видна трава (низкие травы пропадают раньше, высокие девясил и
