@@ -33,7 +33,7 @@ impl Plugin for VegetationPlugin {
         app.add_plugins(MaterialPlugin::<FoliageMaterial>::default())
             .init_resource::<Grass>()
             .add_systems(Startup, load_vegetation)
-            .add_systems(Update, (spawn_plants, dress_plant_slots, update_wind, update_grass));
+            .add_systems(Update, (spawn_plants, dress_plant_slots, update_wind, update_grass, cull_plant_cells));
     }
 }
 
@@ -622,8 +622,15 @@ fn spawn_plants(
     let trees = models.iter().map(|(k, list)| (*k, list.iter().map(|m| (m.lod0.clone(), m.bark.clone(), m.leaf.clone(), m.height)).collect())).collect();
     let lib = PlantModels { models, rocks, fruit_mats };
     let mut counts: HashMap<PlantKind, usize> = HashMap::new();
+    let mut cells: HashMap<(i32, i32, u8), CellFill> = HashMap::new();
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
+        let (bucket, reach) = reach_bucket(plant_reach(plant));
+        let key = ((plant.pos.x / CELL).floor() as i32, (plant.pos.z / CELL).floor() as i32, bucket);
+        let cell = cells.entry(key).or_insert_with(|| CellFill { ents: Vec::new(), min: Vec2::splat(f32::MAX), max: Vec2::splat(f32::MIN), reach });
+        let xz = plant.pos.xz();
+        cell.min = cell.min.min(xz);
+        cell.max = cell.max.max(xz);
         if plant.kind == PlantKind::Herb {
             if let Some((mesh, mat, s)) = herbs.pick(plant.variant, plant.height) {
                 let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::splat(s));
@@ -632,11 +639,23 @@ fn spawn_plants(
                 if plant.height < 0.35 {
                     e.insert(NotShadowCaster);
                 }
+                cell.ents.push(e.id());
             }
             continue;
         }
-        spawn_plant(&mut commands, &lib, plant, None, &mut |_| {});
+        spawn_plant(&mut commands, &lib, plant, None, &mut |e| cell.ents.push(e));
     }
+    // Ячейки: растения одной клетки карты с похожей дальностью — дети одной сущности. Дальше
+    // своей дальности ячейка прячется целиком (`cull_plant_cells`), и видимость, тени солнца и
+    // факелов не перебирают её растения каждый кадр.
+    let n_cells = cells.len();
+    for (_, cell) in cells {
+        if cell.ents.is_empty() {
+            continue;
+        }
+        commands.spawn((Transform::IDENTITY, Visibility::Visible, PlantCell { min: cell.min, max: cell.max, reach: cell.reach })).add_children(&cell.ents);
+    }
+    debug!("растительность: {n_cells} ячеек по {CELL} м");
     commands.insert_resource(lib);
     info!("Растительность: {:?} за {:.2} с", counts, started.elapsed().as_secs_f32());
     commands.insert_resource(PlantMeshes { herbs, trees });
@@ -679,6 +698,66 @@ pub struct PlantSlot {
 
 #[derive(Component)]
 struct Dressed;
+
+/// Сторона клетки, по которой растения собираются в ячейки, м.
+const CELL: f32 = 96.0;
+
+/// Ячейка растительности: прямоугольник растений (по корням) и докуда видно самое дальнее.
+#[derive(Component)]
+struct PlantCell {
+    min: Vec2,
+    max: Vec2,
+    reach: f32,
+}
+
+struct CellFill {
+    ents: Vec<Entity>,
+    min: Vec2,
+    max: Vec2,
+    reach: f32,
+}
+
+/// Докуда (м от камеры) видно хоть один LOD растения — те же дальности, что в `spawn_plant`
+/// и `herb_range`, с запасом на край растворения.
+fn plant_reach(plant: &Plant) -> f32 {
+    match plant.kind {
+        PlantKind::Herb => (34.0 + plant.height * 32.0).min(90.0) + 12.0,
+        PlantKind::Rock => {
+            if plant.pos.y + plant.height * 0.3 < crate::level::WATER_Y - 0.3 {
+                170.0
+            } else {
+                (120.0 + plant.height * 150.0).min(500.0) + 20.0
+            }
+        }
+        // У лозы `height` — масштаб модели, а не рост: берём самую большую дальность.
+        PlantKind::Vine => 900.0 + 30.0,
+        _ => 900.0 * (plant.height / 8.0).clamp(0.35, 1.0) + 30.0,
+    }
+}
+
+/// Корзина дальности (чтобы в одной ячейке трава не держала видимыми далёкие деревья и наоборот).
+fn reach_bucket(reach: f32) -> (u8, f32) {
+    const B: [f32; 5] = [110.0, 220.0, 360.0, 560.0, 960.0];
+    let i = B.iter().position(|b| reach <= *b).unwrap_or(B.len() - 1);
+    (i as u8, B[i].max(reach))
+}
+
+/// Прятать ячейки растений дальше их дальности (раз в 0,25 с).
+fn cull_plant_cells(time: Res<Time>, mut next: Local<f32>, cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>, mut cells: Query<(&PlantCell, &mut Visibility)>) {
+    let now = time.elapsed_secs();
+    if now < *next {
+        return;
+    }
+    *next = now + 0.25;
+    let Some(cam) = crate::graphics::active_camera(&cameras) else { return };
+    let c = cam.translation().xz();
+    for (cell, mut vis) in &mut cells {
+        // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка видна дольше).
+        let d = (c.clamp(cell.min, cell.max) - c).length();
+        let want = if d > cell.reach + 15.0 { Visibility::Hidden } else { Visibility::Inherited };
+        vis.set_if_neq(want);
+    }
+}
 
 /// Дальность, до которой видна трава (низкие травы пропадают раньше, высокие девясил и
 /// шиповник видны дальше); край растворяется дизерингом.

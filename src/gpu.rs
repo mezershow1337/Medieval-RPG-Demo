@@ -91,6 +91,8 @@ struct Flags {
     safe: bool,
     api: Option<Api>,
     retry: u32,
+    /// `--perf`: писать замер FPS в perf.txt (`perf_log.rs`).
+    perf: bool,
 }
 
 static FLAGS: OnceLock<Flags> = OnceLock::new();
@@ -159,6 +161,8 @@ pub fn take_flags(args: Vec<String>) -> Vec<String> {
         let lower = a.to_lowercase();
         if lower == "--safe" || lower == "--low" {
             flags.safe = true;
+        } else if lower == "--perf" {
+            flags.perf = true;
         } else if let Some(v) = lower.strip_prefix("--gpu=") {
             flags.api = Api::parse(v);
         } else if lower == "--gpu" {
@@ -175,6 +179,11 @@ pub fn take_flags(args: Vec<String>) -> Vec<String> {
 
 fn flags() -> &'static Flags {
     FLAGS.get_or_init(Flags::default)
+}
+
+/// Запущено с `--perf` (замер FPS в perf.txt).
+pub fn perf_flag() -> bool {
+    flags().perf
 }
 
 /// Рисуем через OpenGL (у него меньше возможностей: например, нет второго формата вида текстуры).

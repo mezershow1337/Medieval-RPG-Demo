@@ -148,6 +148,7 @@ mod daylight;
 mod life_client;
 mod night_lights;
 mod torch;
+mod perf_log;
 mod torch_server;
 
 use protocol::DEFAULT_PORT;
