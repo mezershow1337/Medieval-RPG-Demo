@@ -1,0 +1,232 @@
+//! Замер, где теряются кадры: `perf.txt` рядом с exe. Включается флагом `--perf`
+//! («Замер FPS.bat» в папке игры) или `MRPG_PERF=1`. Раз в 5 с пишет строку:
+//!
+//! - FPS и время кадра (среднее и худшее);
+//! - процессор, основной мир: сколько мс заняли PreUpdate, Update и PostUpdate (видимость,
+//!   трансформы), остальное кадра — выгрузка в мир отрисовки и ожидание;
+//! - процессор, мир отрисовки: подготовка, сортировка, запись команд;
+//! - видеокарта: самые дорогие проходы (тени, основной, SSAO, вода, пост-обработка) —
+//!   время по меткам видеокарты (`RenderDiagnosticsPlugin`, Vulkan и DX12);
+//! - сколько сущностей и мешей, сколько из них видно, сколько точечных светов с тенью.
+//!
+//! Так по файлу от игрока видно, что тормозит именно у него: процессор или видеокарта,
+//! и какой проход.
+
+use bevy::app::MainScheduleOrder;
+use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
+use bevy::ecs::schedule::ScheduleLabel;
+use bevy::prelude::*;
+use bevy::render::{Render, RenderApp, RenderSystems};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// Включён ли замер.
+pub fn enabled() -> bool {
+    crate::gpu::perf_flag() || std::env::var_os("MRPG_PERF").is_some_and(|v| v != "0")
+}
+
+pub struct PerfLogPlugin;
+
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct AfterPreUpdate;
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct AfterUpdate;
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct AfterPostUpdate;
+
+/// Отметки времени (мкс от запуска) внутри кадра: основной мир и мир отрисовки.
+static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static MAIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static RENDER: [AtomicU64; RENDER_MARKS] = [const { AtomicU64::new(0) }; RENDER_MARKS];
+const RENDER_MARKS: usize = 6;
+const RENDER_NAMES: [&str; RENDER_MARKS - 1] = ["меши/виды", "очередь", "сортировка+подготовка", "запись команд", "уборка"];
+
+fn now_us() -> u64 {
+    T0.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn mark_main(i: usize) -> impl FnMut() {
+    move || MAIN[i].store(now_us(), Ordering::Relaxed)
+}
+
+fn mark_render(i: usize) -> impl FnMut() {
+    move || RENDER[i].store(now_us(), Ordering::Relaxed)
+}
+
+impl Plugin for PerfLogPlugin {
+    fn build(&self, app: &mut App) {
+        if !enabled() {
+            return;
+        }
+        if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
+            app.add_plugins(FrameTimeDiagnosticsPlugin::default());
+        }
+        app.add_plugins((bevy::render::diagnostic::RenderDiagnosticsPlugin, EntityCountDiagnosticsPlugin::default()));
+        app.init_schedule(AfterPreUpdate);
+        app.init_schedule(AfterUpdate);
+        app.init_schedule(AfterPostUpdate);
+        {
+            let mut order = app.world_mut().resource_mut::<MainScheduleOrder>();
+            order.insert_after(PreUpdate, AfterPreUpdate);
+            order.insert_after(Update, AfterUpdate);
+            order.insert_after(PostUpdate, AfterPostUpdate);
+        }
+        app.add_systems(First, mark_main(0))
+            .add_systems(AfterPreUpdate, mark_main(1))
+            .add_systems(AfterUpdate, mark_main(2))
+            .add_systems(AfterPostUpdate, mark_main(3))
+            .add_systems(Last, write_report);
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(
+                Render,
+                (
+                    mark_render(0).in_set(RenderSystems::ExtractCommands),
+                    mark_render(1).in_set(RenderSystems::Queue),
+                    mark_render(2).in_set(RenderSystems::PhaseSort),
+                    mark_render(3).in_set(RenderSystems::Render),
+                    mark_render(4).in_set(RenderSystems::Cleanup),
+                    mark_render(5).in_set(RenderSystems::PostCleanup),
+                ),
+            );
+        }
+    }
+}
+
+/// Накопленное за 5 с.
+#[derive(Default)]
+struct Acc {
+    secs: f32,
+    frames: u32,
+    worst: f32,
+    main: [f32; 3],
+    render: [f32; RENDER_MARKS - 1],
+    header: bool,
+    dumped: bool,
+}
+
+fn path() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("perf.txt"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_report(
+    time: Res<Time<Real>>,
+    store: Res<DiagnosticsStore>,
+    settings: Option<Res<crate::settings::Settings>>,
+    clock: Option<Res<crate::world_clock::WorldClock>>,
+    meshes: Query<&ViewVisibility, With<Mesh3d>>,
+    kinds: Query<(&Mesh3d, Option<&Name>, Option<&ChildOf>, Has<bevy::camera::visibility::VisibilityRange>, Has<bevy::light::NotShadowCaster>)>,
+    names: Query<&Name>,
+    lights: Query<(&PointLight, &ViewVisibility)>,
+    cams: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
+    mut acc: Local<Acc>,
+) {
+    let dt = time.delta_secs();
+    acc.secs += dt;
+    acc.frames += 1;
+    acc.worst = acc.worst.max(dt);
+    let m: Vec<u64> = MAIN.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let ms = |a: u64, b: u64| if b >= a { (b - a) as f32 / 1000.0 } else { 0.0 };
+    acc.main[0] += ms(m[0], m[1]);
+    acc.main[1] += ms(m[1], m[2]);
+    acc.main[2] += ms(m[2], m[3]);
+    let r: Vec<u64> = RENDER.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    for i in 0..RENDER_MARKS - 1 {
+        acc.render[i] += ms(r[i], r[i + 1]);
+    }
+    if acc.secs < 5.0 {
+        return;
+    }
+    let n = acc.frames.max(1) as f32;
+    let mut out = String::new();
+    if !acc.header {
+        acc.header = true;
+        let s = settings.as_deref().map_or_else(String::new, |s| format!("тени {}, эффекты {}, дальность {}, вода {}, текстуры {}, масштаб {}%", s.shadows, s.effects, s.draw_distance, s.water, s.textures, s.render_scale));
+        out += &format!("=== Замер FPS — {s}\n");
+    }
+    if !acc.dumped && time.elapsed_secs() > 60.0 {
+        acc.dumped = true;
+        // Один раз, когда мир загружен: из чего состоят меши мира (самые частые: меш, имя своё или родителя).
+        let mut by: std::collections::HashMap<(AssetId<Mesh>, String), (usize, usize, usize)> = default();
+        for (m, name, parent, ranged, no_shadow) in &kinds {
+            let label = name.map(|n| n.as_str().to_string()).or_else(|| parent.and_then(|p| names.get(p.parent()).ok()).map(|n| format!("^{}", n.as_str()))).unwrap_or_default();
+            let e = by.entry((m.0.id(), label)).or_default();
+            e.0 += 1;
+            e.1 += ranged as usize;
+            e.2 += no_shadow as usize;
+        }
+        let mut top: Vec<_> = by.into_iter().collect();
+        top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let mut dump = format!("=== Меши мира: {} разных, всего {}\n", top.len(), kinds.iter().count());
+        for ((id, label), (n, ranged, no_shadow)) in top.iter().take(40) {
+            dump += &format!("  {n:>7}  {label} {id:?}  (с дальностью {ranged}, без тени {no_shadow})\n");
+        }
+        out += &dump;
+    }
+    let (vis_meshes, all_meshes) = (meshes.iter().filter(|v| v.get()).count(), meshes.iter().count());
+    let lit: Vec<_> = lights.iter().filter(|(_, v)| v.get()).collect();
+    let shadowed = lit.iter().filter(|(l, _)| l.shadow_maps_enabled).count();
+    let entities = store.get(&EntityCountDiagnosticsPlugin::ENTITY_COUNT).and_then(|d| d.value()).unwrap_or(0.0);
+    let hour = clock.map_or(0.0, |c| c.hour());
+    let at = crate::graphics::active_camera(&cams).map(|t| t.translation()).unwrap_or_default();
+    out += &format!(
+        "t {:.0} с  FPS {:.1}  кадр {:.1} мс (худший {:.0})  час {:.1}  место ({:.0}, {:.0}, {:.0})\n",
+        time.elapsed_secs(),
+        n / acc.secs,
+        acc.secs * 1000.0 / n,
+        acc.worst * 1000.0,
+        hour,
+        at.x,
+        at.y,
+        at.z
+    );
+    out += &format!("  ЦП мир: PreUpdate {:.1}  Update {:.1}  PostUpdate {:.1} мс\n", acc.main[0] / n, acc.main[1] / n, acc.main[2] / n);
+    out += "  ЦП отрисовка:";
+    for (name, v) in RENDER_NAMES.iter().zip(acc.render) {
+        out += &format!("  {name} {:.1}", v / n);
+    }
+    out += " мс\n";
+    // Проходы видеокарты: верхний уровень (без вложенных), дорогие первыми.
+    let mut gpu: Vec<(String, f64)> = store
+        .iter()
+        .filter_map(|d| {
+            let p = d.path().as_str();
+            let name = p.strip_prefix("render/")?.strip_suffix("/elapsed_gpu")?;
+            Some((name.to_string(), d.average()?))
+        })
+        .collect();
+    gpu.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let total: f64 = gpu.iter().filter(|(n, _)| !n.contains('/')).map(|(_, v)| *v).sum();
+    out += &format!("  Видеокарта всего ≈ {total:.1} мс:");
+    for (name, v) in gpu.iter().take(12) {
+        out += &format!("  {name} {v:.2}");
+    }
+    out += "\n";
+    let mut cpu: Vec<(String, f64)> = store
+        .iter()
+        .filter_map(|d| {
+            let p = d.path().as_str();
+            let name = p.strip_prefix("render/")?.strip_suffix("/elapsed_cpu")?;
+            Some((name.to_string(), d.average()?))
+        })
+        .collect();
+    cpu.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out += "  Запись проходов (ЦП):";
+    for (name, v) in cpu.iter().take(8) {
+        out += &format!("  {name} {v:.2}");
+    }
+    out += "\n";
+    out += &format!("  Сущностей {entities:.0}, мешей {all_meshes} (видно {vis_meshes}), светов-точек видно {} (с тенью {shadowed})\n", lit.len());
+    if let Some(p) = path() {
+        use std::io::Write;
+        // Не больше ~2 МБ: старое уходит в perf-prev.txt.
+        if std::fs::metadata(&p).is_ok_and(|m| m.len() > 2_000_000) {
+            let _ = std::fs::rename(&p, p.with_file_name("perf-prev.txt"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+            let _ = f.write_all(out.as_bytes());
+        }
+    }
+    let (header, dumped) = (acc.header, acc.dumped);
+    *acc = Acc { header, dumped, ..default() };
+}

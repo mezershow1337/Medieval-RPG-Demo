@@ -501,6 +501,7 @@ fn flicker_torch_lights(
 fn budget_torch_lights(
     time: Res<Time>,
     settings: Res<crate::settings::Settings>,
+    mood: Option<Res<CurrentMood>>,
     mut next: Local<f32>,
     cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
     mut lights: Query<(&GlobalTransform, &mut PointLight, &mut Visibility, &TorchLight, &ChildOf)>,
@@ -518,6 +519,9 @@ fn budget_torch_lights(
         2 => 2,
         _ => 3,
     };
+    // Днём тени от факелов под солнцем не видны, а каждая — шесть проходов по сцене:
+    // оставляем одну (ближний огонь — в доме или под аркой она ещё заметна).
+    let shadowed = if mood.as_ref().is_some_and(|m| m.0.night < 0.2) { shadowed.min(1) } else { shadowed };
     let mut order: Vec<f32> = Vec::new();
     for (t, light, mut vis, l, _) in &mut lights {
         if l.fill {
