@@ -936,8 +936,19 @@ def build():
     skin_part_all = bld.extract("body")
     skin_tex = bld.bake(skin_part_all, TEX_HI, skin_shader)
     skin_mat = bld.material("skin", skin_tex, normal_strength=2.0, metallic=0.0)
-    for name, keep in (("body.head", is_head), ("body.hands", is_hand), ("body.trunk", lambda c: not is_head(c) and not is_hand(c))):
-        bld.emit(name, [(bld.extract("body", keep), skin_mat)])
+    bld.emit("body.trunk", [(bld.extract("body", lambda c: not is_head(c) and not is_hand(c)), skin_mat)])
+    # Лицо и кисти видны всегда и крупно, а в общей развёртке тела занимают четверть и
+    # двадцатую долю листа. У них своя текстура с плотно уложенными островами: лицо в 1,5,
+    # кисти в 2,7 раза чётче по стороне (имена «skin.*» игра красит как кожу). Шейдер тот же
+    # и считается по 3D-точке, поэтому на шее и запястье шва по цвету нет.
+    for name, keep, mat_name in (("body.head", is_head, "skin.head"), ("body.hands", is_hand, "skin.hands")):
+        part = bld.extract("body", keep)
+        part.uv, k = bake.repack_uv(part.uv, part.tris)
+        print(f"  {name}: своя развёртка, масштаб x{k:.2f}")
+        # Карта нормалей считается по разнице высот соседних текселей: тексель стал в k раз
+        # мельче — во столько же раз поднимаем силу, чтобы рельеф кожи остался прежним.
+        mat = bld.material(mat_name, bld.bake(part, TEX_HI, skin_shader), normal_strength=2.0 * k, metallic=0.0)
+        bld.emit(name, [(part, mat)])
 
     # --- Глаза.
     eye_mat = None
@@ -958,14 +969,28 @@ def build():
         pupil = smooth(0.965, 0.975, cosang)
         sclera = srgb(0.86, 0.83, 0.78)
         irc = srgb(0.3, 0.2, 0.1) * (0.6 + 0.6 * fbm(P, 3000.0, 2, 71))[..., None]
+        # Радужка: радиальные волокна, светлый венчик у зрачка и тёмный ободок по краю —
+        # на текстуре 1024 их видно вблизи (раньше 256 давали ровное пятно).
+        theta = np.arctan2(N[..., 1], N[..., 0])
+        fib = 0.5 + 0.5 * np.sin(theta * 70.0 + 9.0 * fbm(P, 1800.0, 2, 72))
+        irc = irc * (0.82 + 0.3 * fib)[..., None]
+        collar = np.exp(-(((cosang - 0.958) / 0.006) ** 2))
+        irc = irc * (1 - 0.35 * collar[..., None]) + srgb(0.55, 0.42, 0.24) * 0.35 * collar[..., None]
+        limbus = smooth(0.875, 0.865, cosang) * iris
+        irc = irc * (1 - 0.55 * limbus)[..., None]
+        # Белок к уголкам чуть темнее и теплее.
+        sclera = sclera * (1 - 0.1 * smooth(0.6, 0.2, cosang))[..., None] + srgb(0.1, 0.0, 0.0) * 0.08 * smooth(0.5, 0.1, cosang)[..., None]
         col = sclera * (1 - iris[..., None]) + irc * iris[..., None]
         col *= (1 - pupil * 0.95)[..., None]
         return {"color": col, "rough": np.full_like(cosang, 0.08), "height": iris * 0.0}
 
-    eye_mat = bld.rigid_bake(eye_mesh, 256, eye_shader, "eyes", metallic=0.0)
+    eye_mat = bld.rigid_bake(eye_mesh, TEX, eye_shader, "eyes", metallic=0.0)
     bld.emit_rigid("eyes", [(eye_mesh, eye_mat)], bone="head", follow=True)
 
     # --- Волосы и борода (оболочки над кожей головы).
+    # Внешние слои и усы раньше пеклись в TEX // 2: при том же рельефе на вдвое меньшем
+    # текселе карте нормалей нужна вдвое большая сила (см. skin.head выше).
+    HALF_WAS = 2.0
     def is_ear(c):
         # Ушная раковина торчит вбок от черепа: оболочка волос не должна её облегать
         # (иначе на ухе тёмные «волоски»).
@@ -993,8 +1018,8 @@ def build():
             # Своя развёртка на всю текстуру: в общей развёртке тела голова занимает малую
             # долю — пряди выходят крупными пятнами.
             part = head_shell(keep, lambda r, k=k: thick(r) * k, 2, uv_box=True)
-            tex = TEX if layer == 0 else TEX // 2
-            mat = bld.material(f"hair_{style}" if layer == 0 else f"hair_{style}.l{layer}", bld.bake(part, tex, hair_shader(style, color, layer, len(layers))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
+            tex = TEX
+            mat = bld.material(f"hair_{style}" if layer == 0 else f"hair_{style}.l{layer}", bld.bake(part, tex, hair_shader(style, color, layer, len(layers))), normal_strength=3.0 * (1 if layer == 0 else HALF_WAS), alpha_cutoff=0.5, double=True, metallic=0.0)
             prims.append((part, mat))
         bld.emit(f"hair.{style}", prims)
 
@@ -1003,7 +1028,7 @@ def build():
         prims = []
         for layer, k in enumerate(HAIR_LAYERS):
             part = head_shell(keep, lambda r, k=k: (thick * (0.4 + 0.6 * smooth(1.6, 1.53, r[:, 1]))) * k + 0.0015, 2, uv_box=True)
-            mat = bld.material(f"beard_{style}" if layer == 0 else f"beard_{style}.l{layer}", bld.bake(part, TEX if layer == 0 else TEX // 2, hair_shader("beard" if style == "full" else "beard_short", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
+            mat = bld.material(f"beard_{style}" if layer == 0 else f"beard_{style}.l{layer}", bld.bake(part, TEX, hair_shader("beard" if style == "full" else "beard_short", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0 * (1 if layer == 0 else HALF_WAS), alpha_cutoff=0.5, double=True, metallic=0.0)
             prims.append((part, mat))
         bld.emit(f"beard.{style}", prims)
 
@@ -1012,7 +1037,7 @@ def build():
     prims = []
     for layer, k in enumerate(HAIR_LAYERS):
         part = head_shell(face_keep, lambda r, k=k: 0.0045 * k * (0.6 + 0.4 * smooth(1.55, 1.585, r[:, 1])) + 0.0012, 2, uv_box=True)
-        mat = bld.material("beard_moustache" if layer == 0 else f"beard_moustache.l{layer}", bld.bake(part, TEX // 2, hair_shader("moustache", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0, alpha_cutoff=0.5, double=True, metallic=0.0)
+        mat = bld.material("beard_moustache" if layer == 0 else f"beard_moustache.l{layer}", bld.bake(part, TEX, hair_shader("moustache", (1.0, 0.97, 0.93), layer, len(HAIR_LAYERS))), normal_strength=3.0 * HALF_WAS, alpha_cutoff=0.5, double=True, metallic=0.0)
         prims.append((part, mat))
     bld.emit("beard.moustache", prims)
     part = head_shell(face_keep, 0.0009, 2, uv_box=True)
@@ -1020,7 +1045,7 @@ def build():
     bld.emit("beard.stubble", [(part, mat)])
     # Брови — цвета волос (у светловолосых светлые, у седых седые).
     part = head_shell(lambda c: 1.64 < c[1] < 1.69 and c[2] < -0.07 and abs(c[0]) < 0.075, 0.0011, 1, uv_box=True)
-    mat = bld.material("beard_brows", bld.bake(part, TEX // 2, hair_shader("brows", (1.0, 0.97, 0.93))), normal_strength=1.0, alpha_cutoff=0.5, double=True, metallic=0.0)
+    mat = bld.material("beard_brows", bld.bake(part, TEX, hair_shader("brows", (1.0, 0.97, 0.93))), normal_strength=1.0 * HALF_WAS, alpha_cutoff=0.5, double=True, metallic=0.0)
     bld.emit("brows", [(part, mat)])
 
     # --- Одежда поверх колготок MakeHuman.
