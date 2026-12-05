@@ -52,6 +52,13 @@ struct Gait {
     kinds: [Option<Prop>; 2],
     /// Сжатая поза ещё не посчитана (первый кадр).
     fresh: bool,
+    /// Плавное движение фигуры за точкой плана и мягкие переходы поз (`npc_motion`).
+    mover: crate::npc_motion::Mover,
+    fade: crate::npc_motion::PoseFade,
+    /// Сколько секунд прошло с прошлого расчёта позы (дальних считаем не каждый кадр).
+    pose_dt: f32,
+    /// Чем житель занят (занятие, идёт ли, что в руках, лежит ли): смена — перетекание позы.
+    doing: Option<(Act, bool, [Option<Prop>; 2], bool)>,
 }
 
 /// Пустышка в правой руке жителя; предмет — её дочерняя сущность (`ShownProp` — какой).
@@ -174,7 +181,7 @@ fn attach_gait(mut commands: Commands, added: Query<(Entity, &Transform), Added<
         let left = commands.spawn((PropSlot, Transform::default(), Visibility::Hidden)).id();
         commands.entity(e).add_children(&[right, left]);
         let (yaw, _, _) = t.rotation.to_euler(EulerRot::YXZ);
-        commands.entity(e).insert(Gait { yaw, right, left, kinds: [None, None], fresh: true });
+        commands.entity(e).insert(Gait { yaw, right, left, kinds: [None, None], fresh: true, mover: default(), fade: default(), pose_dt: 0.0, doing: None });
     }
 }
 
@@ -575,10 +582,6 @@ fn lying_transform(s: &NpcState, scale: f32) -> Transform {
     Transform::from_translation(pos).with_rotation(rot).with_scale(Vec3::splat(scale))
 }
 
-fn angle_diff(a: f32, b: f32) -> f32 {
-    (b - a + PI).rem_euclid(TAU) - PI
-}
-
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive_residents(
     time: Res<Time>,
@@ -682,13 +685,24 @@ fn drive_residents(
             gait.fresh = true;
             continue;
         };
-        // Поворот: плавно, кроме первого кадра и скачков.
-        let jump = tf.translation.distance(s.pos) > 3.0;
-        if gait.fresh || jump {
-            gait.yaw = s.yaw;
-        } else {
-            let d = angle_diff(gait.yaw, s.yaw);
-            gait.yaw += d.clamp(-5.0 * dt, 5.0 * dt);
+        // Место и поворот: фигура идёт за точкой плана на пружине — разгоняется и тормозит,
+        // скругляет углы пути, поворачивается с разгоном и торможением (кроме первого кадра и скачков).
+        let mut look = look;
+        if gait.fresh || look.lying {
+            gait.mover.reset();
+        }
+        gait.mover.follow(s.pos, s.yaw, s.walking, r_phase(i), dt);
+        gait.yaw = gait.mover.yaw;
+        let shown_pos = if look.lying { s.pos } else { gait.mover.pos };
+        // Ноги и корпус — по движению на экране: шаг набирается с разгоном и гаснет на остановке,
+        // фаза — по пройденному пути (стопы не скользят), при развороте на месте переступает,
+        // корпус чуть наклоняется вперёд на разгоне и назад на торможении. Сидя и лёжа — как было.
+        if !look.lying && look.input.sit <= 0.0 {
+            let m = &gait.mover;
+            look.input.walk = m.walk;
+            look.input.walk_phase = m.phase;
+            look.input.speed = m.speed().max(0.8);
+            look.input.lean += m.lean();
         }
         // Дальних обновляем реже (поза и предметы), но место — каждый кадр. Спящие дышат
         // медленно — им хватает и реже.
@@ -703,16 +717,31 @@ fn drive_residents(
         let pose_now = gait.fresh || (*frame + i as u32).is_multiple_of(every);
         // Пишем, только если сдвинулся: иначе Bevy каждый кадр пересчитывал бы все кости
         // и одежду под ним, даже в кадры, когда поза не менялась.
-        let placed = if look.lying { lying_transform(&s, scale) } else { Transform { translation: s.pos, rotation: Quat::from_rotation_y(gait.yaw), scale: tf.scale } };
+        let placed = if look.lying { lying_transform(&s, scale) } else { Transform { translation: shown_pos, rotation: Quat::from_rotation_y(gait.yaw), scale: tf.scale } };
         tf.set_if_neq(placed);
+        let fresh = gait.fresh;
         gait.fresh = false;
+        gait.pose_dt += dt;
         if !pose_now {
             continue;
         }
+        let pose_dt = std::mem::take(&mut gait.pose_dt);
         let solved = crate::rig::solve_pose(&look.input);
+        // Сменил занятие, взял или убрал предмет, пошёл или остановился — поза перетекает, а не
+        // щёлкает. В постель ложится и встаёт сразу (там переносится всё тело).
+        let doing = (s.act, s.walking, look.props, look.lying);
+        match gait.doing {
+            _ if fresh => gait.fade.reset(),
+            Some(d) if d.3 != doing.3 => gait.fade.reset(),
+            Some(d) if d != doing => gait.fade.restart(),
+            _ => {}
+        }
+        gait.doing = Some(doing);
+        let shown = gait.fade.apply(solved.pose, pose_dt);
+        let fading = gait.fade.progress();
         for c in children.iter() {
             if let Ok(mut pose) = poses.get_mut(c) {
-                *pose = solved.pose;
+                *pose = shown;
             }
         }
         // Предметы в руках: точка хвата — кулак, ось — заданная или вдоль предплечья.
@@ -723,11 +752,17 @@ fn drive_residents(
             if gait.kinds[k] != kind {
                 gait.kinds[k] = kind;
             }
-            sv.set_if_neq(if kind.is_some() { Visibility::Inherited } else { Visibility::Hidden });
-            if kind.is_some() {
+            // Пока поза перетекает, новый предмет появляется, когда рука почти дошла, и едет вместе
+            // с кистью (а не висит сразу у цели).
+            let was = *sv == Visibility::Inherited;
+            let show = kind.is_some() && fading.is_none_or(|k| k > 0.6 || was);
+            sv.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
+            if show {
                 let axis = axis.unwrap_or(Vec3::Y);
-                st.translation = at;
-                st.rotation = Quat::from_rotation_arc(Vec3::Y, axis.normalize_or(Vec3::Y));
+                let rot = Quat::from_rotation_arc(Vec3::Y, axis.normalize_or(Vec3::Y));
+                let k = if was { fading.map_or(1.0, |_| 1.0 - (-pose_dt / 0.07).exp()) } else { 1.0 };
+                st.translation = st.translation.lerp(at, k);
+                st.rotation = st.rotation.slerp(rot, k);
             }
         }
     }
