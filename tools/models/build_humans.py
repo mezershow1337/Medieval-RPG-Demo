@@ -598,7 +598,9 @@ def leather(P, seed=20, color=(0.32, 0.21, 0.13), N=None):
         d = photo.detail(P, N, "Leather014", 0.5, 2.0 / TEX)
         grain = np.clip(0.5 + (d - 1.0) * 1.2, 0.0, 1.0)
         wear = np.clip(wear * 0.6 + (d - 1.0) * 0.8 + 0.2, 0.0, 1.0)
-    col = srgb(*color) * (0.75 + 0.35 * grain + 0.25 * wear)[..., None]
+        # Настоящий рельеф пор и складок кожи (карта рельефа Leather014) поверх яркости.
+        grain = grain + 0.25 * photo.relief(P, N, "Leather014", 0.5, 2.0 / TEX)
+    col = srgb(*color) * (0.75 + 0.35 * np.clip(grain, 0.0, 1.0) + 0.25 * wear)[..., None]
     return col, grain, wear
 
 

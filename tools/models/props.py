@@ -33,9 +33,13 @@ def iron(P, seed=80, polish=0.0, tone=(0.46, 0.46, 0.48)):
     n = np.clip(n * 0.5 + (forged - 1.0) * 1.5 + 0.25, 0, 1)
     col = srgb(*tone) * (0.72 + 0.32 * n + 0.08 * scratches)[..., None]
     col = col * (1 - 0.5 * rust[..., None]) + srgb(0.36, 0.2, 0.09) * 0.5 * rust[..., None]
-    rough = 0.32 + 0.25 * n + 0.35 * rust - 0.15 * polish
+    # Рельеф и блеск настоящей кованой поверхности (карты рельефа и шероховатости Metal052C):
+    # на мелких деталях заметнее разрешения — следы молота ловят свет.
+    dents = photo.relief_here(P + seed * 0.37, "Metal052C", 0.3)
+    shine = photo.relief_here(P + seed * 0.37, "Metal052C", 0.3, kind="Roughness")
+    rough = np.clip(0.32 + 0.25 * n + 0.35 * rust - 0.15 * polish + 0.08 * shine, 0.12, 1.0)
     metal = 0.95 - 0.6 * rust
-    return col, rough, metal, n * 0.3 + rust * 0.5
+    return col, rough, metal, n * 0.3 + rust * 0.5 + 0.12 * dents
 
 
 def bronze(P, seed=90):
@@ -43,7 +47,10 @@ def bronze(P, seed=90):
     patina = smooth(0.62, 0.85, fbm(P, 15.0, 3, seed + 1))
     col = srgb(0.78, 0.56, 0.28) * (0.8 + 0.3 * n)[..., None]
     col = col * (1 - 0.6 * patina[..., None]) + srgb(0.25, 0.42, 0.33) * 0.6 * patina[..., None]
-    return col, 0.3 + 0.2 * n + 0.4 * patina, 0.95 - 0.7 * patina, n * 0.3
+    dents = photo.relief_here(P + seed * 0.29, "Metal047B", 0.3)
+    shine = photo.relief_here(P + seed * 0.29, "Metal047B", 0.3, kind="Roughness")
+    rough = np.clip(0.3 + 0.2 * n + 0.4 * patina + 0.07 * shine, 0.12, 1.0)
+    return col, rough, 0.95 - 0.7 * patina, n * 0.3 + 0.1 * dents
 
 
 def wood(P, seed=100, color=(0.45, 0.3, 0.17), axis=1):
@@ -55,7 +62,10 @@ def wood(P, seed=100, color=(0.45, 0.3, 0.17), axis=1):
     fib = photo.here(P * stretch + seed * 0.41, "Wood060", 0.4)
     grain = np.clip(grain * 0.4 + (fib - 1.0) * 1.3 + 0.3, 0, 1)
     col = srgb(*color) * (0.72 + 0.12 * rings + 0.4 * grain)[..., None]
-    return col, 0.7 + 0.1 * grain, np.zeros_like(grain), grain * 0.6 + rings * 0.2
+    # Рельеф волокон и шероховатость с карт Wood060, вытянутых так же.
+    fib_h = photo.relief_here(P * stretch + seed * 0.41, "Wood060", 0.4)
+    fib_r = photo.relief_here(P * stretch + seed * 0.41, "Wood060", 0.4, kind="Roughness")
+    return col, np.clip(0.7 + 0.1 * grain + 0.06 * fib_r, 0.3, 1.0), np.zeros_like(grain), grain * 0.6 + rings * 0.2 + 0.15 * fib_h
 
 
 def leather_wrap(P, seed=110, color=(0.3, 0.18, 0.1), pitch=0.012):
@@ -63,7 +73,8 @@ def leather_wrap(P, seed=110, color=(0.3, 0.18, 0.1), pitch=0.012):
     ridge = smooth(0.0, 0.2, t) * smooth(1.0, 0.8, t)
     g = np.clip(fbm(P, 400.0, 2, seed) * 0.4 + (photo.here(P + seed * 0.3, "Leather014", 0.3) - 1.0) * 1.2 + 0.3, 0, 1)
     col = srgb(*color) * (0.58 + 0.4 * ridge + 0.25 * g)[..., None]
-    return col, 0.6 + 0.2 * g, np.zeros_like(g), ridge
+    lh = photo.relief_here(P + seed * 0.3, "Leather014", 0.3)
+    return col, 0.6 + 0.2 * g, np.zeros_like(g), ridge + 0.08 * lh
 
 
 def pack(col, rough, metal, height):
@@ -162,8 +173,11 @@ def build_headgear(bld):
 
     def felt_shader(P, N, hit):
         n = fbm(P, 150.0, 4, 120)
-        col = srgb(0.5, 0.36, 0.22) * (0.8 + 0.3 * n)[..., None]
-        return pack(col, 0.95 + 0.0 * n, np.zeros_like(n), n)
+        # Ворс и сбитые волокна войлока: карты грубой шерстяной ткани Fabric045.
+        f = photo.relief_here(P, "Fabric045", 0.12)
+        fc = photo.detail(P, N, "Fabric045", 0.12)
+        col = srgb(0.5, 0.36, 0.22) * (0.8 + 0.3 * n + 0.25 * (fc - 1.0))[..., None]
+        return pack(col, 0.95 + 0.0 * n, np.zeros_like(n), n + 0.15 * f)
 
     def fur_shader(P, N, hit):
         n = fbm(P * np.array([1, 0.3, 1]), 900.0, 3, 121)

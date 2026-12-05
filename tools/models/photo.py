@@ -125,3 +125,42 @@ def _mean(p):
     if key not in _cache:
         _cache[key] = float(np.asarray(Image.open(p).convert("L"), np.float32).mean() / 255.0)
     return _cache[key]
+
+
+def _map(asset, kind, meters, texel):
+    """Карта рельефа ("Displacement") или шероховатости ("Roughness") из архива ambientCG:
+    (H,W), среднее 0, разброс 1, размытая до размера текселя запекания (без муара)."""
+    key = ("map", asset, kind, meters, texel)
+    if key in _cache:
+        return _cache[key]
+    src = os.environ.get("MRPG_AMBIENTCG_DIR")
+    paths = [os.path.join(src, asset + "_1K-JPG.zip")] if src else []
+    paths.append(os.path.join(os.path.expanduser("~/.cache/mrpg-ambientcg"), asset + "_1K-JPG.zip"))
+    zp = next((p for p in paths if os.path.exists(p)), None)
+    if zp is None:
+        bst.fetch(asset, src)  # скачивает архив в кэш
+        zp = paths[-1]
+    im = bst.from_zip(open(zp, "rb").read(), {kind: "m"})["m"].convert("L")
+    px = max(64, min(im.size[0], int(round(meters / (texel * 0.5)))))
+    im = im.resize((px, px), Image.LANCZOS).filter(ImageFilter.GaussianBlur(0.5))
+    a = np.asarray(im, np.float32) / 255.0
+    a = (a - a.mean()) / max(float(a.std()), 1e-3)
+    _cache[key] = a
+    return a
+
+
+def relief(P, N, asset, meters, texel=0.001, kind="Displacement"):
+    """Рельеф (или шероховатость) настоящего материала трипланарно по P/N: ~0 в среднем, разброс ~1."""
+    m = _map(asset, kind, meters, texel)
+    w = np.abs(N) ** 4
+    w = w / np.maximum(w.sum(-1, keepdims=True), 1e-9)
+    x, y, z = P[..., 0] / meters, P[..., 1] / meters, P[..., 2] / meters
+    return _bilinear(m, z, -y) * w[..., 0] + _bilinear(m, x, -z) * w[..., 1] + _bilinear(m, x, -y) * w[..., 2]
+
+
+def relief_here(P, asset, meters, texel=0.001, kind="Displacement"):
+    """Как relief(), нормали — из текущего запекания."""
+    N = _current_n
+    if N is None or N.shape != P.shape:
+        N = np.broadcast_to(np.array([0.0, 0.0, 1.0]), P.shape)
+    return relief(P, N, asset, meters, texel, kind)
