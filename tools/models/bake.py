@@ -81,7 +81,7 @@ def _place(sizes, pad):
     return out
 
 
-def repack_uv(uv, tris, pad=0.008):
+def repack_uv(uv, tris, pad=0.008, rotate=True):
     """Перекладывает острова развёртки детали на всю текстуру с одним общим масштабом.
 
     У головы и кистей в общей развёртке тела MakeHuman острова разбросаны по всему листу и
@@ -96,7 +96,7 @@ def repack_uv(uv, tris, pad=0.008):
     hi = np.array([uv[isl == i].max(0) for i in range(k)])
     ext = hi - lo
     # Повороты перебираем полностью только для немногих островов (у головы их 5, у кистей 6).
-    combos = range(2 ** k) if k <= 8 else [0]
+    combos = range(2 ** k) if k <= 8 and rotate else [0]
     best = (0.0, None, None)
     for rot in combos:
         flip = [(rot >> i) & 1 for i in range(k)]

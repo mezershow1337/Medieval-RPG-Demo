@@ -31,6 +31,9 @@ pub const ARMOR_PATH: &str = "models/armor.glb";
 /// Щиты (овальный и круглый): сделаны в Blender по `tools/models/blender_shields.py`,
 /// грузятся последними и заменяют одноимённые старые щиты из humans.glb.
 pub const SHIELDS_PATH: &str = "models/shields.glb";
+/// Причёски, бороды, усы и брови (`tools/models/hair.py`, виды — `hair_styles.py`) на том же скелете:
+/// основа с прядями по направлению роста и пряди-ленты (чёткий край, чёлка, свисающие концы).
+pub const HAIR_PATH: &str = "models/hair.glb";
 
 // ---------------------------------------------------------------------------------------------
 // Кости
@@ -134,8 +137,16 @@ pub enum Hair {
     Cropped,
     Short,
     Long,
-    /// Лысина ото лба до макушки, венчик волос (и тонзура у монахов).
+    /// Лысина ото лба до макушки, венчик волос.
     Balding,
+    /// Под горшок: ровная чёлка до бровей и ровный срез вокруг головы.
+    Bowl,
+    /// Кудри.
+    Curly,
+    /// Зачёсаны назад и заплетены в косу до середины спины.
+    Braid,
+    /// Тонзура: выбритая макушка (у монахов и клира).
+    Tonsure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +158,27 @@ pub enum Beard {
     Moustache,
     Short,
     Full,
+    /// Длинная, до груди.
+    Long,
+    /// Клином: концы сходятся под подбородком.
+    Pointed,
+    /// Бородка: усы и клочок на подбородке.
+    Goatee,
+    /// Вислые усы: концы спускаются мимо углов рта.
+    Drooping,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Brows {
+    Natural,
+    /// Густые и широкие.
+    Thick,
+    /// Тонкие, высокой дугой.
+    Thin,
+    /// Сросшиеся над переносицей.
+    Unibrow,
+    /// Изогнутые, с опущенным хвостом.
+    Arched,
 }
 
 /// Во что одет персонаж. Поля совпадают со слотами экипировки (голова, торс, ноги, ступни).
@@ -162,6 +194,7 @@ pub struct Outfit {
     pub feet: FootGear,
     pub hair: Hair,
     pub beard: Beard,
+    pub brows: Brows,
     /// Цвет туники (у игроков — свой оттенок, чтобы их различать).
     pub tunic_color: Color,
     /// Цвет штанов.
@@ -202,6 +235,7 @@ impl Outfit {
             feet: FootGear::Boots,
             hair: Hair::Short,
             beard: Beard::Short,
+            brows: Brows::Natural,
             tunic_color: Color::WHITE,
             trousers: Color::srgb(0.45, 0.4, 0.34),
             hair_color: Color::WHITE,
@@ -265,6 +299,7 @@ impl Outfit {
     pub fn with_look(mut self, look: Look) -> Self {
         self.hair = look.hair_style();
         self.beard = look.beard_style();
+        self.brows = look.brows_style();
         self.hair_color = look.hair_tint();
         self.skin = look.skin_tint();
         self.shape = look.shape();
@@ -308,7 +343,14 @@ impl Outfit {
     pub fn layers(&self) -> Vec<&'static str> {
         // В перчатках кисти не рисуем: перчатка — тонкая оболочка той же кисти, и на сгибах
         // пальцев кожа проступала сквозь неё пятнами.
-        let mut l = vec!["body.head", "eyes", "brows", "belt"];
+        let brows = match self.brows {
+            Brows::Natural => "brows.natural",
+            Brows::Thick => "brows.thick",
+            Brows::Thin => "brows.thin",
+            Brows::Unibrow => "brows.unibrow",
+            Brows::Arched => "brows.arched",
+        };
+        let mut l = vec!["body.head", "eyes", brows, "belt"];
         if self.arms != ArmGear::Gloves {
             l.insert(1, "body.hands");
         }
@@ -356,6 +398,10 @@ impl Outfit {
                 Hair::Short => l.push("hair.short"),
                 Hair::Long => l.push("hair.long"),
                 Hair::Balding => l.push("hair.balding"),
+                Hair::Bowl => l.push("hair.bowl"),
+                Hair::Curly => l.push("hair.curly"),
+                Hair::Braid => l.push("hair.braid"),
+                Hair::Tonsure => l.push("hair.tonsure"),
             }
         }
         match self.beard {
@@ -364,6 +410,10 @@ impl Outfit {
             Beard::Moustache => l.push("beard.moustache"),
             Beard::Short => l.push("beard.short"),
             Beard::Full => l.push("beard.full"),
+            Beard::Long => l.push("beard.long"),
+            Beard::Pointed => l.push("beard.pointed"),
+            Beard::Goatee => l.push("beard.goatee"),
+            Beard::Drooping => l.push("beard.drooping"),
         }
         match self.head {
             HeadGear::Bare => {}
@@ -381,11 +431,27 @@ impl Outfit {
         match base {
             "tunic_byz" | "tunic_goth" | "tunic_kaftan" => Some(self.tunic_color),
             "trousers" => Some(self.trousers),
-            b if b.starts_with("hair_") || b.starts_with("beard_") => Some(self.hair_color),
+            // Текстуры волос серые (яркость и прозрачность): тёплый оттенок прежних цветных
+            // текстур (1, 0.97, 0.93) добавляем здесь — цвета волос в окне облика те же.
+            // Средняя яркость серых текстур ≈0,8 (линейно) — под прежние цветные (≈1) её
+            // поднимаем множителем HAIR_GAIN, не трогая контраст прядей в самой текстуре.
+            b if is_hair_material(b) => {
+                let c = self.hair_color.to_srgba();
+                let warm = Color::srgba(c.red, c.green * 0.97, c.blue * 0.93, c.alpha).to_linear();
+                Some(Color::linear_rgba(warm.red * HAIR_GAIN, warm.green * HAIR_GAIN, warm.blue * HAIR_GAIN, warm.alpha))
+            }
             "skin" => Some(self.skin),
             _ => None,
         }
     }
+}
+
+/// Множитель яркости (линейной) для цвета волос, бороды и бровей: см. `Outfit::tint`.
+const HAIR_GAIN: f32 = 1.2;
+
+/// Материал причёски, бороды или бровей (из hair.glb), в том числе ленты (`hair_long.drape`).
+fn is_hair_material(name: &str) -> bool {
+    name.starts_with("hair_") || name.starts_with("beard_") || name.starts_with("brows_")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -589,7 +655,7 @@ impl CharacterModels {
 }
 
 fn load_models(mut commands: Commands, server: Res<AssetServer>) {
-    let models: Vec<Handle<Gltf>> = vec![server.load(MODEL_PATH), server.load(ARMOR_PATH), server.load(SHIELDS_PATH)];
+    let models: Vec<Handle<Gltf>> = vec![server.load(MODEL_PATH), server.load(ARMOR_PATH), server.load(SHIELDS_PATH), server.load(HAIR_PATH)];
     models.iter().for_each(crate::loading::track);
     commands.insert_resource(ModelsHandle(models));
 }
@@ -1413,18 +1479,20 @@ mod tests {
             let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
             String::from_utf8_lossy(&glb[20..20 + len]).to_string()
         };
-        let json = json_of(MODEL_PATH) + &json_of(ARMOR_PATH) + &json_of(SHIELDS_PATH);
+        let json = json_of(MODEL_PATH) + &json_of(ARMOR_PATH) + &json_of(SHIELDS_PATH) + &json_of(HAIR_PATH);
         let mut names: Vec<String> = Outfit::for_actor(ActorKind::Player, 1).layers().iter().map(|s| s.to_string()).collect();
         for kind in ActorKind::ENEMIES {
             for id in 0..8 {
                 names.extend(Outfit::for_actor(kind, id).layers().iter().map(|s| s.to_string()));
             }
         }
-        // Любая причёска и борода из окна облика.
+        // Любая причёска, борода и брови из окна облика.
         for hair in 0..crate::appearance::HAIR_STYLES.len() {
             for beard in 0..crate::appearance::BEARD_STYLES.len() {
-                let look = Look { hair: hair as u8, beard: beard as u8, ..Look::PLAYER_DEFAULT };
-                names.extend(Outfit::for_actor(ActorKind::Player, 1).with_look(look).layers().iter().map(|s| s.to_string()));
+                for brows in 0..crate::appearance::BROW_STYLES.len() {
+                    let look = Look { hair: hair as u8, beard: beard as u8, brows: brows as u8, ..Look::PLAYER_DEFAULT };
+                    names.extend(Outfit::for_actor(ActorKind::Player, 1).with_look(look).layers().iter().map(|s| s.to_string()));
+                }
             }
         }
         // Игрок в любой надеваемой вещи.
@@ -1442,7 +1510,7 @@ mod tests {
             names.extend(Outfit::for_actor(ActorKind::Player, 1).with_gear(&gear).layers().iter().map(|s| s.to_string()));
         }
         for n in names {
-            assert!(json.contains(&format!("\"name\":\"{n}\"")), "в humans.glb и armor.glb нет детали {n}");
+            assert!(json.contains(&format!("\"name\":\"{n}\"")), "в humans.glb, armor.glb и hair.glb нет детали {n}");
         }
     }
 }

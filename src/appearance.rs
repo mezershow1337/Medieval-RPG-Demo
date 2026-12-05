@@ -1,4 +1,4 @@
-//! Облик человека: причёска, борода, цвет волос и кожи, телосложение и черты лица.
+//! Облик человека: причёска, борода, брови, цвет волос и кожи, телосложение и черты лица.
 //!
 //! Игрок выбирает облик в главном меню («Облик»), он хранится в settings.txt и едет на сервер
 //! в профиле подключения (`estates::pack_profile`), а оттуда — всем в `Gear::look`. Жители, торговцы
@@ -7,9 +7,10 @@
 //!
 //! Телосложение и черты лица — цели формы (морфы) в `assets/models/humans.glb`
 //! (`tools/models/build_humans.py`, цели MakeHuman CC0): `thin`, `heavy` и лицевые
-//! `rugged`, `longnose`, `steppe`, `square`, `brow`, `broad`, `round`, `aged`.
+//! `rugged`, `longnose`, `steppe`, `square`, `brow`, `broad`, `round`, `aged`. Причёски, бороды
+//! и брови — детали `assets/models/hair.glb` (`tools/models/hair.py`).
 
-use crate::rig::{Beard, Hair};
+use crate::rig::{Beard, Brows, Hair};
 use bevy::color::Color;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,8 @@ pub struct Look {
     pub hair: u8,
     /// Номер в `BEARD_STYLES`.
     pub beard: u8,
+    /// Номер в `BROW_STYLES`.
+    pub brows: u8,
     /// Номер в `HAIR_COLORS`.
     pub hair_color: u8,
     /// Номер в `SKIN_TONES`.
@@ -31,20 +34,37 @@ pub struct Look {
     pub face: u8,
 }
 
-pub const HAIR_STYLES: [(Hair, &str); 5] = [
+/// Новые виды — в конце списков: номера прежних видов в settings.txt не меняются.
+pub const HAIR_STYLES: [(Hair, &str); 9] = [
     (Hair::Short, "Короткая стрижка"),
     (Hair::Cropped, "Под машинку"),
     (Hair::Long, "Длинные волосы"),
     (Hair::Balding, "Лысеющий"),
     (Hair::Shaved, "Бритая голова"),
+    (Hair::Bowl, "Под горшок"),
+    (Hair::Curly, "Кудри"),
+    (Hair::Braid, "Коса"),
+    (Hair::Tonsure, "Тонзура"),
 ];
 
-pub const BEARD_STYLES: [(Beard, &str); 5] = [
+pub const BEARD_STYLES: [(Beard, &str); 9] = [
     (Beard::Short, "Короткая борода"),
     (Beard::Full, "Окладистая борода"),
     (Beard::Moustache, "Усы"),
     (Beard::Stubble, "Щетина"),
     (Beard::None, "Гладко выбрит"),
+    (Beard::Long, "Длинная борода"),
+    (Beard::Pointed, "Борода клином"),
+    (Beard::Goatee, "Бородка"),
+    (Beard::Drooping, "Вислые усы"),
+];
+
+pub const BROW_STYLES: [(Brows, &str); 5] = [
+    (Brows::Natural, "Обычные"),
+    (Brows::Thick, "Густые"),
+    (Brows::Thin, "Тонкие"),
+    (Brows::Unibrow, "Сросшиеся"),
+    (Brows::Arched, "Дугой"),
 ];
 
 /// Цвет волос (оттенок текстуры со средней яркостью 1).
@@ -170,25 +190,31 @@ fn pick(r: f32, weights: &[f32]) -> u8 {
 
 impl Look {
     /// Облик по умолчанию для нового игрока.
-    pub const PLAYER_DEFAULT: Look = Look { set: true, hair: 0, beard: 0, hair_color: 2, skin: 2, build: 2, face: 0 };
+    pub const PLAYER_DEFAULT: Look = Look { set: true, hair: 0, beard: 0, brows: 0, hair_color: 2, skin: 2, build: 2, face: 0 };
 
     /// Облик человека по номеру и народу. Возраст (седина, лысина) тоже случайный.
     pub fn random(seed: u64, folk: Folk) -> Look {
         let r = |s| rnd(seed, s);
-        // Порядок весов — как в HAIR_STYLES / BEARD_STYLES / HAIR_COLORS / SKIN_TONES / BUILDS / FACES.
-        let (hair, beard, colors, skin, face): (&[f32], &[f32], &[f32], &[f32], &[f32]) = match folk {
-            // Короткая, под машинку, длинные, лысеющий, бритый.
-            // Короткая борода, окладистая, усы, щетина, выбрит.
-            Folk::Romaioi => (&[5.0, 2.0, 0.6, 1.4, 0.4], &[3.0, 2.0, 0.8, 2.0, 2.2], &[3.0, 4.0, 3.0, 1.0, 0.6, 0.0, 0.2, 0.0, 0.0], &[0.2, 1.0, 3.0, 3.0, 2.0, 0.5, 0.0], &[3.0, 1.0, 2.0, 2.0, 1.0, 0.0, 1.0, 0.6, 1.2, 1.2, 0.0]),
-            Folk::Goths => (&[2.0, 0.5, 5.0, 0.8, 0.0], &[1.5, 2.0, 3.0, 1.0, 0.8], &[0.0, 0.5, 1.5, 2.0, 4.0, 3.0, 1.2, 0.0, 0.0], &[3.0, 3.0, 1.0, 0.2, 0.3, 0.0, 0.0], &[3.0, 2.0, 1.0, 0.5, 1.5, 0.0, 2.5, 0.2, 1.5, 0.8, 0.0]),
-            Folk::Alans => (&[3.0, 1.0, 2.0, 0.8, 0.5], &[2.0, 3.0, 2.0, 1.0, 0.5], &[1.5, 3.0, 2.5, 1.0, 1.5, 0.5, 0.3, 0.0, 0.0], &[0.8, 2.0, 2.5, 1.5, 1.5, 0.2, 0.0], &[2.0, 2.0, 1.0, 2.0, 0.5, 1.0, 1.5, 0.3, 0.8, 1.0, 0.0]),
-            Folk::Nomads => (&[0.5, 1.5, 1.0, 0.3, 4.0], &[1.0, 0.3, 3.0, 2.0, 2.0], &[5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[0.0, 0.5, 2.0, 2.0, 3.0, 1.0, 0.0], &[0.3, 1.0, 0.0, 0.0, 0.3, 6.0, 1.0, 0.3, 1.0, 0.2, 0.0]),
-            Folk::Overseas => (&[4.0, 3.0, 1.0, 1.0, 1.0], &[2.5, 2.0, 1.5, 2.0, 1.5], &[5.0, 4.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 1.0, 2.0, 2.5, 2.5, 1.5], &[2.0, 1.5, 2.0, 2.5, 1.0, 0.0, 0.8, 2.5, 1.0, 1.0, 0.0]),
+        // Порядок весов — как в HAIR_STYLES / BEARD_STYLES / BROW_STYLES / HAIR_COLORS / SKIN_TONES / BUILDS / FACES.
+        #[allow(clippy::type_complexity)]
+        let (hair, beard, brows, colors, skin, face): (&[f32], &[f32], &[f32], &[f32], &[f32], &[f32]) = match folk {
+            // Короткая, под машинку, длинные, лысеющий, бритый, под горшок, кудри, коса, тонзура.
+            // Короткая борода, окладистая, усы, щетина, выбрит, длинная, клином, бородка, вислые усы.
+            // Брови: обычные, густые, тонкие, сросшиеся, дугой.
+            Folk::Romaioi => (&[5.0, 2.0, 0.6, 1.4, 0.4, 0.8, 1.6, 0.0, 0.0], &[3.0, 2.0, 0.8, 2.0, 2.2, 0.5, 0.8, 0.8, 0.0], &[4.0, 1.5, 1.0, 1.2, 1.5], &[3.0, 4.0, 3.0, 1.0, 0.6, 0.0, 0.2, 0.0, 0.0], &[0.2, 1.0, 3.0, 3.0, 2.0, 0.5, 0.0], &[3.0, 1.0, 2.0, 2.0, 1.0, 0.0, 1.0, 0.6, 1.2, 1.2, 0.0]),
+            // Готы — длинные волосы и косы, усы (в том числе вислые).
+            Folk::Goths => (&[2.0, 0.5, 4.0, 0.8, 0.0, 1.2, 0.6, 2.0, 0.0], &[1.5, 2.0, 2.0, 1.0, 0.8, 0.8, 0.5, 0.3, 1.5], &[4.0, 2.0, 1.0, 0.3, 1.0], &[0.0, 0.5, 1.5, 2.0, 4.0, 3.0, 1.2, 0.0, 0.0], &[3.0, 3.0, 1.0, 0.2, 0.3, 0.0, 0.0], &[3.0, 2.0, 1.0, 0.5, 1.5, 0.0, 2.5, 0.2, 1.5, 0.8, 0.0]),
+            // Аланы — бороды, в том числе клином, косы; густые и сросшиеся брови.
+            Folk::Alans => (&[3.0, 1.0, 1.5, 0.8, 0.5, 0.6, 0.8, 1.2, 0.0], &[2.0, 3.0, 1.2, 1.0, 0.5, 0.8, 1.5, 0.8, 0.8], &[3.0, 2.5, 0.5, 1.5, 1.0], &[1.5, 3.0, 2.5, 1.0, 1.5, 0.5, 0.3, 0.0, 0.0], &[0.8, 2.0, 2.5, 1.5, 1.5, 0.2, 0.0], &[2.0, 2.0, 1.0, 2.0, 0.5, 1.0, 1.5, 0.3, 0.8, 1.0, 0.0]),
+            // Гунны — бритые головы и косы, вислые усы, редкие бороды.
+            Folk::Nomads => (&[0.5, 1.5, 1.0, 0.3, 4.0, 0.0, 0.0, 1.5, 0.0], &[1.0, 0.3, 2.0, 2.0, 2.0, 0.0, 0.3, 0.6, 2.5], &[4.0, 1.5, 1.5, 0.5, 1.0], &[5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[0.0, 0.5, 2.0, 2.0, 3.0, 1.0, 0.0], &[0.3, 1.0, 0.0, 0.0, 0.3, 6.0, 1.0, 0.3, 1.0, 0.2, 0.0]),
+            Folk::Overseas => (&[4.0, 3.0, 1.0, 1.0, 1.0, 0.0, 2.0, 0.0, 0.0], &[2.5, 2.0, 1.5, 2.0, 1.5, 0.6, 0.8, 1.0, 0.3], &[3.0, 2.5, 0.8, 1.5, 1.2], &[5.0, 4.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], &[0.0, 0.0, 1.0, 2.0, 2.5, 2.5, 1.5], &[2.0, 1.5, 2.0, 2.5, 1.0, 0.0, 0.8, 2.5, 1.0, 1.0, 0.0]),
         };
         let mut look = Look {
             set: true,
             hair: pick(r(1), hair),
             beard: pick(r(2), beard),
+            brows: pick(r(11), brows),
             hair_color: pick(r(3), colors),
             skin: pick(r(4), skin),
             build: pick(r(5), &[0.7, 2.0, 3.0, 2.0, 0.8]),
@@ -199,6 +225,10 @@ impl Look {
             look.hair_color = if r(8) < 0.6 { 7 } else { 8 };
             if look.hair == 0 && r(9) < 0.5 {
                 look.hair = 3;
+            }
+            // У стариков чаще длинная борода.
+            if look.beard == 1 && r(12) < 0.4 {
+                look.beard = 5;
             }
             if r(10) < 0.6 {
                 look.face = AGED_FACE;
@@ -212,6 +242,9 @@ impl Look {
     }
     pub fn beard_style(&self) -> Beard {
         BEARD_STYLES[self.beard as usize % BEARD_STYLES.len()].0
+    }
+    pub fn brows_style(&self) -> Brows {
+        BROW_STYLES[self.brows as usize % BROW_STYLES.len()].0
     }
     pub fn hair_tint(&self) -> Color {
         let c = HAIR_COLORS[self.hair_color as usize % HAIR_COLORS.len()].0;
@@ -232,6 +265,7 @@ impl Look {
         match f {
             LookField::Hair => (self.hair, HAIR_STYLES.len(), HAIR_STYLES[self.hair as usize % HAIR_STYLES.len()].1),
             LookField::Beard => (self.beard, BEARD_STYLES.len(), BEARD_STYLES[self.beard as usize % BEARD_STYLES.len()].1),
+            LookField::Brows => (self.brows, BROW_STYLES.len(), BROW_STYLES[self.brows as usize % BROW_STYLES.len()].1),
             LookField::HairColor => (self.hair_color, HAIR_COLORS.len(), HAIR_COLORS[self.hair_color as usize % HAIR_COLORS.len()].1),
             LookField::Skin => (self.skin, SKIN_TONES.len(), SKIN_TONES[self.skin as usize % SKIN_TONES.len()].1),
             LookField::Build => (self.build, BUILDS.len(), BUILDS[self.build as usize % BUILDS.len()].1),
@@ -246,6 +280,7 @@ impl Look {
         match f {
             LookField::Hair => self.hair = v,
             LookField::Beard => self.beard = v,
+            LookField::Brows => self.brows = v,
             LookField::HairColor => self.hair_color = v,
             LookField::Skin => self.skin = v,
             LookField::Build => self.build = v,
@@ -272,6 +307,7 @@ impl Look {
             match f {
                 LookField::Hair => look.hair = v,
                 LookField::Beard => look.beard = v,
+                LookField::Brows => look.brows = v,
                 LookField::HairColor => look.hair_color = v,
                 LookField::Skin => look.skin = v,
                 LookField::Build => look.build = v,
@@ -282,9 +318,10 @@ impl Look {
         any.then_some(look)
     }
 
-    /// Упаковка в 7 байт (профиль подключения).
-    pub fn pack(&self) -> [u8; 7] {
-        [self.set as u8, self.hair, self.beard, self.hair_color, self.skin, self.build, self.face]
+    /// Упаковка в 8 байт (профиль подключения). Брови — последним байтом: в 7-байтовом облике
+    /// прежних версий там 0 (обычные брови).
+    pub fn pack(&self) -> [u8; 8] {
+        [self.set as u8, self.hair, self.beard, self.hair_color, self.skin, self.build, self.face, self.brows]
     }
 
     pub fn unpack(b: &[u8]) -> Look {
@@ -296,6 +333,7 @@ impl Look {
             set: true,
             hair: clamp(b[1], HAIR_STYLES.len()),
             beard: clamp(b[2], BEARD_STYLES.len()),
+            brows: clamp(b.get(7).copied().unwrap_or(0), BROW_STYLES.len()),
             hair_color: clamp(b[3], HAIR_COLORS.len()),
             skin: clamp(b[4], SKIN_TONES.len()),
             build: clamp(b[5], BUILDS.len()),
@@ -310,19 +348,21 @@ pub enum LookField {
     Hair,
     HairColor,
     Beard,
+    Brows,
     Skin,
     Build,
     Face,
 }
 
 impl LookField {
-    pub const ALL: [LookField; 6] = [LookField::Hair, LookField::HairColor, LookField::Beard, LookField::Skin, LookField::Build, LookField::Face];
+    pub const ALL: [LookField; 7] = [LookField::Hair, LookField::HairColor, LookField::Beard, LookField::Brows, LookField::Skin, LookField::Build, LookField::Face];
 
     pub fn title(&self) -> &'static str {
         match self {
             LookField::Hair => "Причёска",
             LookField::HairColor => "Цвет волос",
             LookField::Beard => "Борода",
+            LookField::Brows => "Брови",
             LookField::Skin => "Кожа",
             LookField::Build => "Сложение",
             LookField::Face => "Лицо",
@@ -334,6 +374,7 @@ impl LookField {
             LookField::Hair => "причёска",
             LookField::HairColor => "волосы",
             LookField::Beard => "борода",
+            LookField::Brows => "брови",
             LookField::Skin => "кожа",
             LookField::Build => "сложение",
             LookField::Face => "лицо",
@@ -352,8 +393,12 @@ mod tests {
         l.step(LookField::Skin, -1);
         l.step(LookField::Face, 5);
         assert_eq!(Look::from_text(&l.to_text()), Some(l));
+        l.step(LookField::Brows, 3);
         assert_eq!(Look::unpack(&l.pack()), l);
         assert_eq!(Look::unpack(&[0; 7]), Look::default());
+        // Облик прежних версий (7 байт, без бровей) читается с обычными бровями.
+        let old = &l.pack()[..7];
+        assert_eq!(Look::unpack(old), Look { brows: 0, ..l });
         // Мусор и числа вне списка не ломают облик.
         let g = Look::from_text("причёска 99, кожа abc, ???").unwrap();
         assert_eq!(g.hair as usize, HAIR_STYLES.len() - 1);
@@ -385,8 +430,9 @@ mod tests {
         use std::collections::HashSet;
         let looks: Vec<Look> = (0..100).map(|i| Look::random(i, Folk::Romaioi)).collect();
         let distinct = |f: fn(&Look) -> u8| looks.iter().map(f).collect::<HashSet<_>>().len();
-        assert!(distinct(|l| l.beard) >= 5);
-        assert!(distinct(|l| l.hair) >= 4);
+        assert!(distinct(|l| l.beard) >= 7);
+        assert!(distinct(|l| l.hair) >= 6);
+        assert!(distinct(|l| l.brows) >= 4);
         assert!(distinct(|l| l.skin) >= 4);
         assert!(distinct(|l| l.build) >= 4);
         assert!(distinct(|l| l.face) >= 4);

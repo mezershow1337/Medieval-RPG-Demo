@@ -121,12 +121,12 @@ pub fn pack_profile(p: &Profile) -> [u8; 256] {
     out[12] = n as u8;
     out[13..13 + n].copy_from_slice(&name[..n]);
     // Облик — в хвосте блока (имя занимает не дальше 213-го байта).
-    out[LOOK_AT..LOOK_AT + 7].copy_from_slice(&p.look.pack());
+    out[LOOK_AT..LOOK_AT + 8].copy_from_slice(&p.look.pack());
     out[KIT_AT..KIT_AT + 6].copy_from_slice(&p.kit.pack());
     out
 }
 
-/// Где в профиле подключения лежит облик.
+/// Где в профиле подключения лежит облик (8 байт, до стартового набора).
 const LOOK_AT: usize = 240;
 /// И стартовый набор.
 const KIT_AT: usize = 248;
@@ -138,7 +138,7 @@ pub fn unpack_profile(data: &[u8; 256]) -> Option<Profile> {
     let key = u64::from_le_bytes(data[4..12].try_into().ok()?);
     let n = (data[12] as usize).min(200);
     let name = String::from_utf8_lossy(&data[13..13 + n]).to_string();
-    let look = crate::appearance::Look::unpack(&data[LOOK_AT..LOOK_AT + 7]);
+    let look = crate::appearance::Look::unpack(&data[LOOK_AT..LOOK_AT + 8]);
     let kit = crate::start_kit::StartKit::unpack(&data[KIT_AT..KIT_AT + 6]);
     (key != 0).then(|| Profile { key, name: clean_name(&name), look, kit })
 }
