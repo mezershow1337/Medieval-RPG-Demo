@@ -38,6 +38,93 @@ def rasterize(uv, tris, attrs, size):
     return img, hit
 
 
+def uv_islands(tris, n):
+    """Номер острова развёртки для каждой из n вершин (острова — связные куски треугольников)."""
+    par = np.arange(n)
+
+    def find(a):
+        while par[a] != a:
+            par[a] = par[par[a]]
+            a = par[a]
+        return a
+
+    for t in tris:
+        ra = find(t[0])
+        for b in t[1:]:
+            rb = find(b)
+            if rb != ra:
+                par[rb] = ra
+    roots = np.array([find(i) for i in range(n)])
+    return np.unique(roots, return_inverse=True)[1]
+
+
+def _place(sizes, pad):
+    """Укладка прямоугольников (w,h) в квадрат 1×1 «снизу-слева»; None — не влезли."""
+    placed = []
+    order = sorted(range(len(sizes)), key=lambda i: -sizes[i][0] * sizes[i][1])
+    out = [None] * len(sizes)
+    for i in order:
+        w, h = sizes[i][0] + pad, sizes[i][1] + pad
+        cands = [(0.0, 0.0)] + [(x + pw, y) for x, y, pw, ph in placed] + [(x, y + ph) for x, y, pw, ph in placed]
+        best = None
+        for cx, cy in sorted(cands, key=lambda c: (c[1], c[0])):
+            if cx + w > 1.0 + 1e-9 or cy + h > 1.0 + 1e-9:
+                continue
+            if any(cx < x + pw - 1e-9 and x < cx + w - 1e-9 and cy < y + ph - 1e-9 and y < cy + h - 1e-9 for x, y, pw, ph in placed):
+                continue
+            best = (cx, cy)
+            break
+        if best is None:
+            return None
+        placed.append((best[0], best[1], w, h))
+        out[i] = best
+    return out
+
+
+def repack_uv(uv, tris, pad=0.008):
+    """Перекладывает острова развёртки детали на всю текстуру с одним общим масштабом.
+
+    У головы и кистей в общей развёртке тела MakeHuman острова разбросаны по всему листу и
+    занимают малую его долю: своя текстура того же размера с плотной укладкой даёт в разы
+    больше текселей на лицо. Острова можно поворачивать на 90° (карта нормалей запекается
+    уже по новой развёртке, касательные считаются по ней же). pad — зазор под расширение
+    краёв (dilate) и мип-уровни."""
+    uv = np.asarray(uv, float)
+    isl = uv_islands(tris, len(uv))
+    k = isl.max() + 1
+    lo = np.array([uv[isl == i].min(0) for i in range(k)])
+    hi = np.array([uv[isl == i].max(0) for i in range(k)])
+    ext = hi - lo
+    # Повороты перебираем полностью только для немногих островов (у головы их 5, у кистей 6).
+    combos = range(2 ** k) if k <= 8 else [0]
+    best = (0.0, None, None)
+    for rot in combos:
+        flip = [(rot >> i) & 1 for i in range(k)]
+        dims = [(ext[i][1], ext[i][0]) if flip[i] else (ext[i][0], ext[i][1]) for i in range(k)]
+        a, b = best[0], 1.0 / max(max(d) for d in dims)
+        if _place([(w * b, h * b) for w, h in dims], pad) is not None:
+            a = b
+        elif _place([(w * a, h * a) for w, h in dims], pad) is None and a > 0:
+            continue
+        for _ in range(30):
+            m = (a + b) / 2
+            if _place([(w * m, h * m) for w, h in dims], pad) is not None:
+                a = m
+            else:
+                b = m
+        if a > best[0]:
+            best = (a, flip, _place([(w * a, h * a) for w, h in dims], pad))
+    s, flip, pos = best
+    out = np.empty_like(uv)
+    for i in range(k):
+        m = isl == i
+        q = (uv[m] - lo[i]) * s
+        if flip[i]:
+            q = np.c_[ext[i][1] * s - q[:, 1], q[:, 0]]
+        out[m] = q + np.array(pos[i]) + pad / 2
+    return out, s
+
+
 def dilate(img, hit, steps=8):
     """Заливает пустые тексели вокруг островов UV, чтобы на швах не было тёмных щелей."""
     img = img.copy()

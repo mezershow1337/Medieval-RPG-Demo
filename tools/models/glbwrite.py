@@ -4,6 +4,7 @@
 матрицы привязки получаются ровно такими, как их ждёт src/rig.rs.
 """
 
+import hashlib
 import io
 import json
 import struct
@@ -53,6 +54,7 @@ class Glb:
                   "nodes": [], "meshes": [], "materials": [], "accessors": [], "bufferViews": [], "buffers": [],
                   "images": [], "textures": [], "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}]}
         self.images = {}
+        self.image_bytes = {}
 
     def _view(self, data, target=None):
         while len(self.bin) % 4:
@@ -74,6 +76,23 @@ class Glb:
             acc["max"] = arr.max(axis=0).tolist()
         self.j["accessors"].append(acc)
         return len(self.j["accessors"]) - 1
+
+    def weights_accessor(self, w):
+        """Веса костей как нормированные uint16 (glTF это разрешает, Bevy читает их в f32).
+        Шаг 1/65535 — сдвиг вершины в микроны, глазу не виден. Округляем так, чтобы сумма
+        весов вершины осталась ровно 1 (остаток отдаём самым большим дробным частям)."""
+        w = np.asarray(w, np.float64)
+        s = w.sum(axis=1, keepdims=True)
+        w = np.divide(w, s, out=np.zeros_like(w), where=s > 0) * 65535.0
+        q = np.floor(w)
+        short = (65535 - q.sum(axis=1)).astype(int) * (s[:, 0] > 0)
+        order = np.argsort(-(w - q), axis=1)
+        for k in range(w.shape[1]):
+            rows = np.nonzero(short > k)[0]
+            q[rows, order[rows, k]] += 1
+        acc = self.accessor(q.astype(np.uint16), 5123, "VEC4", 34962)
+        self.j["accessors"][acc]["normalized"] = True
+        return acc
 
     def target_accessor(self, arr, eps, minmax=False):
         """Сдвиги цели формы (морфа). Почти у всех целей сдвинута только часть вершин (черты лица
@@ -112,12 +131,18 @@ class Glb:
                 mime = "image/png"
             else:
                 # Шумные процедурные текстуры в PNG весят слишком много — пишем JPEG.
-                img.save(buf, "JPEG", quality=88, optimize=True)
+                # Прогрессивный JPEG — те же коэффициенты и те же пиксели, но файл на ~3 % меньше.
+                img.save(buf, "JPEG", quality=88, optimize=True, progressive=True)
                 mime = "image/jpeg"
             data = buf.getvalue()
-        view = self._view(data)
-        self.j["images"].append({"bufferView": view, "mimeType": mime, "name": key})
-        self.j["textures"].append({"sampler": 0, "source": len(self.j["images"]) - 1})
+        # Одинаковые по байтам картинки (общая шероховатость у разных рубах и т. п.) храним один раз.
+        digest = hashlib.sha1(data).digest()
+        src = self.image_bytes.get(digest)
+        if src is None:
+            view = self._view(data)
+            self.j["images"].append({"bufferView": view, "mimeType": mime, "name": key})
+            src = self.image_bytes[digest] = len(self.j["images"]) - 1
+        self.j["textures"].append({"sampler": 0, "source": src})
         self.images[key] = len(self.j["textures"]) - 1
         return self.images[key]
 
@@ -177,9 +202,17 @@ class Glb:
                 tg = tangents(p["v"], p["n"], p["uv"], p["tris"])
                 attrs["TANGENT"] = self.accessor(tg.astype(np.float32), 5126, "VEC4", 34962)
             if p.get("joints") is not None:
-                attrs["JOINTS_0"] = self.accessor(p["joints"].astype(np.uint16), 5123, "VEC4", 34962)
-                attrs["WEIGHTS_0"] = self.accessor(p["weights"].astype(np.float32), 5126, "VEC4", 34962)
-            idx = self.accessor(p["tris"].astype(np.uint32).ravel(), 5125, "SCALAR", 34963)
+                # Костей меньше 256 — номера влезают в байт (glTF это разрешает, Bevy читает).
+                if p["joints"].max() < 256:
+                    attrs["JOINTS_0"] = self.accessor(p["joints"].astype(np.uint8), 5121, "VEC4", 34962)
+                else:
+                    attrs["JOINTS_0"] = self.accessor(p["joints"].astype(np.uint16), 5123, "VEC4", 34962)
+                attrs["WEIGHTS_0"] = self.weights_accessor(p["weights"])
+            # Вершин в детали меньше 65536 — индексы 16-битные: вдвое меньше и в файле, и в видеопамяти.
+            if p["tris"].max() < 65536:
+                idx = self.accessor(p["tris"].astype(np.uint16).ravel(), 5123, "SCALAR", 34963)
+            else:
+                idx = self.accessor(p["tris"].astype(np.uint32).ravel(), 5125, "SCALAR", 34963)
             prim = {"attributes": attrs, "indices": idx, "material": p["material"]}
             # Цели формы (морфы): сдвиги позиций и нормалей, имена — в extras.targetNames меша.
             if p.get("targets"):

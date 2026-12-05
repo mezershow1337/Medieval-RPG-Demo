@@ -33,9 +33,13 @@ def iron(P, seed=80, polish=0.0, tone=(0.46, 0.46, 0.48)):
     n = np.clip(n * 0.5 + (forged - 1.0) * 1.5 + 0.25, 0, 1)
     col = srgb(*tone) * (0.72 + 0.32 * n + 0.08 * scratches)[..., None]
     col = col * (1 - 0.5 * rust[..., None]) + srgb(0.36, 0.2, 0.09) * 0.5 * rust[..., None]
-    rough = 0.32 + 0.25 * n + 0.35 * rust - 0.15 * polish
+    # Рельеф и блеск настоящей кованой поверхности (карты рельефа и шероховатости Metal052C):
+    # на мелких деталях заметнее разрешения — следы молота ловят свет.
+    dents = photo.relief_here(P + seed * 0.37, "Metal052C", 0.3)
+    shine = photo.relief_here(P + seed * 0.37, "Metal052C", 0.3, kind="Roughness")
+    rough = np.clip(0.32 + 0.25 * n + 0.35 * rust - 0.15 * polish + 0.08 * shine, 0.12, 1.0)
     metal = 0.95 - 0.6 * rust
-    return col, rough, metal, n * 0.3 + rust * 0.5
+    return col, rough, metal, n * 0.3 + rust * 0.5 + 0.12 * dents
 
 
 def bronze(P, seed=90):
@@ -43,7 +47,10 @@ def bronze(P, seed=90):
     patina = smooth(0.62, 0.85, fbm(P, 15.0, 3, seed + 1))
     col = srgb(0.78, 0.56, 0.28) * (0.8 + 0.3 * n)[..., None]
     col = col * (1 - 0.6 * patina[..., None]) + srgb(0.25, 0.42, 0.33) * 0.6 * patina[..., None]
-    return col, 0.3 + 0.2 * n + 0.4 * patina, 0.95 - 0.7 * patina, n * 0.3
+    dents = photo.relief_here(P + seed * 0.29, "Metal047B", 0.3)
+    shine = photo.relief_here(P + seed * 0.29, "Metal047B", 0.3, kind="Roughness")
+    rough = np.clip(0.3 + 0.2 * n + 0.4 * patina + 0.07 * shine, 0.12, 1.0)
+    return col, rough, 0.95 - 0.7 * patina, n * 0.3 + 0.1 * dents
 
 
 def wood(P, seed=100, color=(0.45, 0.3, 0.17), axis=1):
@@ -55,7 +62,10 @@ def wood(P, seed=100, color=(0.45, 0.3, 0.17), axis=1):
     fib = photo.here(P * stretch + seed * 0.41, "Wood060", 0.4)
     grain = np.clip(grain * 0.4 + (fib - 1.0) * 1.3 + 0.3, 0, 1)
     col = srgb(*color) * (0.72 + 0.12 * rings + 0.4 * grain)[..., None]
-    return col, 0.7 + 0.1 * grain, np.zeros_like(grain), grain * 0.6 + rings * 0.2
+    # Рельеф волокон и шероховатость с карт Wood060, вытянутых так же.
+    fib_h = photo.relief_here(P * stretch + seed * 0.41, "Wood060", 0.4)
+    fib_r = photo.relief_here(P * stretch + seed * 0.41, "Wood060", 0.4, kind="Roughness")
+    return col, np.clip(0.7 + 0.1 * grain + 0.06 * fib_r, 0.3, 1.0), np.zeros_like(grain), grain * 0.6 + rings * 0.2 + 0.15 * fib_h
 
 
 def leather_wrap(P, seed=110, color=(0.3, 0.18, 0.1), pitch=0.012):
@@ -63,7 +73,8 @@ def leather_wrap(P, seed=110, color=(0.3, 0.18, 0.1), pitch=0.012):
     ridge = smooth(0.0, 0.2, t) * smooth(1.0, 0.8, t)
     g = np.clip(fbm(P, 400.0, 2, seed) * 0.4 + (photo.here(P + seed * 0.3, "Leather014", 0.3) - 1.0) * 1.2 + 0.3, 0, 1)
     col = srgb(*color) * (0.58 + 0.4 * ridge + 0.25 * g)[..., None]
-    return col, 0.6 + 0.2 * g, np.zeros_like(g), ridge
+    lh = photo.relief_here(P + seed * 0.3, "Leather014", 0.3)
+    return col, 0.6 + 0.2 * g, np.zeros_like(g), ridge + 0.08 * lh
 
 
 def pack(col, rough, metal, height):
@@ -140,9 +151,9 @@ def build_headgear(bld):
 
     import build_humans as bh  # noqa: E402
 
-    m_dome = bld.rigid_bake(dome, 1024, spangen_shader, "helm_spangen", normal_strength=3.0)
-    m_band = bld.rigid_bake(geom.merge(band, finial), 512, bronze_shader, "helm_band", normal_strength=3.0)
-    m_cheek = bld.rigid_bake(geom.merge(*cheeks), 512, iron_shader, "helm_cheeks", normal_strength=2.0, double=True)
+    m_dome = bld.rigid_bake(dome, 2048, spangen_shader, "helm_spangen", normal_strength=6.0)
+    m_band = bld.rigid_bake(geom.merge(band, finial), 2048, bronze_shader, "helm_band", normal_strength=3.0 * 4)
+    m_cheek = bld.rigid_bake(geom.merge(*cheeks), 2048, iron_shader, "helm_cheeks", normal_strength=2.0 * 4, double=True)
     m_mail = bld.rigid_bake(aventail, 1024, bh.mail_shader, "helm_aventail", normal_strength=4.0, double=True)
     bld.emit_rigid("helm.spangen", [(dome, m_dome), (geom.merge(band, finial), m_band), (geom.merge(*cheeks), m_cheek), (aventail, m_mail)], bone="head")
 
@@ -152,7 +163,7 @@ def build_headgear(bld):
     nasal = tilt(geom.box(0.016, 0.075, 0.006, C + [0, -0.03, -HEAD_RZ * 1.05]))
     aventail2 = tilt(patch(np.linspace(-0.18, 0.002, 10), lambda y: (np.pi * 0.3, np.pi * 1.7), lambda y: 1.06 + 0.3 * min(-y, 0.12) / 0.12, C, HEAD_RX, HEAD_RZ))
     m_cone = bld.rigid_bake(cone, 1024, spangen_shader, "helm_cone", normal_strength=3.0)
-    m_b2 = bld.rigid_bake(geom.merge(band2, nasal), 512, iron_shader, "helm_cone_band", normal_strength=2.0)
+    m_b2 = bld.rigid_bake(geom.merge(band2, nasal), 1024, iron_shader, "helm_cone_band", normal_strength=2.0 * 2)
     m_m2 = bld.rigid_bake(aventail2, 1024, bh.mail_shader, "helm_cone_aventail", normal_strength=4.0, double=True)
     bld.emit_rigid("helm.conical", [(cone, m_cone), (geom.merge(band2, nasal), m_b2), (aventail2, m_m2)], bone="head")
 
@@ -162,16 +173,19 @@ def build_headgear(bld):
 
     def felt_shader(P, N, hit):
         n = fbm(P, 150.0, 4, 120)
-        col = srgb(0.5, 0.36, 0.22) * (0.8 + 0.3 * n)[..., None]
-        return pack(col, 0.95 + 0.0 * n, np.zeros_like(n), n)
+        # Ворс и сбитые волокна войлока: карты грубой шерстяной ткани Fabric045.
+        f = photo.relief_here(P, "Fabric045", 0.12)
+        fc = photo.detail(P, N, "Fabric045", 0.12)
+        col = srgb(0.5, 0.36, 0.22) * (0.8 + 0.3 * n + 0.25 * (fc - 1.0))[..., None]
+        return pack(col, 0.95 + 0.0 * n, np.zeros_like(n), n + 0.15 * f)
 
     def fur_shader(P, N, hit):
         n = fbm(P * np.array([1, 0.3, 1]), 900.0, 3, 121)
         col = srgb(0.28, 0.2, 0.13) * (0.5 + 0.8 * n)[..., None]
         return pack(col, 0.9 + 0.0 * n, np.zeros_like(n), n * 2)
 
-    bld.emit_rigid("cap.felt", [(cap, bld.rigid_bake(cap, 512, felt_shader, "cap_felt", normal_strength=2.0, metallic=0.0)),
-                                (brim, bld.rigid_bake(brim, 512, fur_shader, "cap_fur", normal_strength=3.0, metallic=0.0))], bone="head")
+    bld.emit_rigid("cap.felt", [(cap, bld.rigid_bake(cap, 2048, felt_shader, "cap_felt", normal_strength=2.0 * 4, metallic=0.0)),
+                                (brim, bld.rigid_bake(brim, 2048, fur_shader, "cap_fur", normal_strength=3.0 * 4, metallic=0.0))], bone="head")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -221,7 +235,7 @@ def build_weapons(bld):
 
     hilt = geom.merge(guard, grip, pommel)
     m_blade = bld.rigid_bake(blade, 1024, blade_shader, "blade", normal_strength=2.0)
-    m_hilt = bld.rigid_bake(hilt, 512, hilt_shader, "spatha_hilt", normal_strength=2.0)
+    m_hilt = bld.rigid_bake(hilt, 1024, hilt_shader, "spatha_hilt", normal_strength=2.0 * 2)
     bld.emit_rigid("spatha.blade", [(blade, m_blade)])
     bld.emit_rigid("spatha.hilt", [(hilt, m_hilt)])
 
@@ -241,7 +255,7 @@ def build_weapons(bld):
     seax_hilt = geom.merge(geom.sweep([geom.ellipse(0.013, 0.011, 12), geom.ellipse(0.015, 0.012, 12), geom.ellipse(0.012, 0.01, 12)], [-0.13, -0.06, 0.0]),
                            geom.lathe([(0.0, -0.142), (0.014, -0.14), (0.016, -0.132), (0.0, -0.128)], 12, 1, 0.8))
     bld.emit_rigid("seax.blade", [(seax_blade, m_blade)])
-    bld.emit_rigid("seax.hilt", [(seax_hilt, bld.rigid_bake(seax_hilt, 512, lambda P, N, h: pack(*wood(P, 150, (0.3, 0.2, 0.12))), "seax_hilt", metallic=0.0))])
+    bld.emit_rigid("seax.hilt", [(seax_hilt, bld.rigid_bake(seax_hilt, 1024, lambda P, N, h: pack(*wood(P, 150, (0.3, 0.2, 0.12))), "seax_hilt", normal_strength=2.0, metallic=0.0))])
 
     # --- Боевой топор готов: топорище ~70 см, бородовидное лезвие вперёд (-Z).
     haft = geom.sweep([geom.ellipse(0.015, 0.019, 12)] * 2, [-0.12, 0.62], cap=True)
@@ -269,8 +283,8 @@ def build_weapons(bld):
         col = col * (1 + 0.3 * edge)[..., None]
         return pack(col, rough - 0.15 * edge, metal, h)
 
-    bld.emit_rigid("axe.blade", [(axe_head, bld.rigid_bake(axe_head, 512, axe_shader, "axe_head", normal_strength=2.0))])
-    bld.emit_rigid("axe.hilt", [(haft, bld.rigid_bake(haft, 512, lambda P, N, h: pack(*wood(P, 161, (0.5, 0.36, 0.22))), "axe_haft", metallic=0.0))])
+    bld.emit_rigid("axe.blade", [(axe_head, bld.rigid_bake(axe_head, 2048, axe_shader, "axe_head", normal_strength=2.0 * 4))])
+    bld.emit_rigid("axe.hilt", [(haft, bld.rigid_bake(haft, 1024, lambda P, N, h: pack(*wood(P, 161, (0.5, 0.36, 0.22))), "axe_haft", normal_strength=2.0, metallic=0.0))])
 
     # --- Контос: древко ~2,55 м, листовидный наконечник; начало координат — у передней руки.
     shaft = geom.sweep([geom.ellipse(0.016, 0.016, 10), geom.ellipse(0.017, 0.017, 10), geom.ellipse(0.014, 0.014, 10)], [-0.72, 0.4, 1.86])
@@ -283,7 +297,7 @@ def build_weapons(bld):
         tip_ys.append(1.95 + 0.22 * k)
     spear_tip = geom.merge(socket, geom.sweep(tip_secs, tip_ys))
     butt = geom.lathe([(0.0, -0.76), (0.012, -0.76), (0.018, -0.72), (0.0, -0.72)], 10)
-    bld.emit_rigid("spear.blade", [(spear_tip, bld.rigid_bake(spear_tip, 512, lambda P, N, h: pack(*iron(P, 170, polish=0.6)), "spear_head", normal_strength=2.0))])
+    bld.emit_rigid("spear.blade", [(spear_tip, bld.rigid_bake(spear_tip, 1024, lambda P, N, h: pack(*iron(P, 170, polish=0.6)), "spear_head", normal_strength=2.0 * 2))])
     spear_shaft = geom.merge(shaft, butt)
     bld.emit_rigid("spear.hilt", [(spear_shaft, bld.rigid_bake(spear_shaft, 1024, lambda P, N, h: pack(*wood(P, 171, (0.55, 0.42, 0.27))), "spear_shaft", metallic=0.0))])
 
@@ -317,10 +331,10 @@ def build_weapons(bld):
         return pack(col, 0.6 - 0.2 * bone, np.zeros_like(y), bone * 0.5 + sinew)
 
     bld.emit_rigid("bow.blade", [(limbs, bld.rigid_bake(limbs, 1024, bow_shader, "bow", normal_strength=1.5, metallic=0.0)),
-                                 (string, bld.rigid_bake(string, 64, lambda P, N, h: pack(np.full(P.shape, 0.75), np.full(P.shape[:2], 0.7), np.zeros(P.shape[:2]), np.zeros(P.shape[:2])), "bowstring", metallic=0.0))])
+                                 (string, bld.rigid_bake(string, 1024, lambda P, N, h: pack(np.full(P.shape, 0.75), np.full(P.shape[:2], 0.7), np.zeros(P.shape[:2]), np.zeros(P.shape[:2])), "bowstring", metallic=0.0))])
     # У лука нет отдельной рукояти, но деталь .hilt нужна по соглашению.
     grip_wrap = geom.sweep([geom.ellipse(0.019, 0.016, 10)] * 2, [-0.06, 0.06])
-    bld.emit_rigid("bow.hilt", [(grip_wrap, bld.rigid_bake(grip_wrap, 256, lambda P, N, h: pack(*leather_wrap(P, 182)), "bow_grip", metallic=0.0))])
+    bld.emit_rigid("bow.hilt", [(grip_wrap, bld.rigid_bake(grip_wrap, 1024, lambda P, N, h: pack(*leather_wrap(P, 182)), "bow_grip", normal_strength=4.0, metallic=0.0))])
 
     build_shields(bld)
 
@@ -405,7 +419,7 @@ def build_shields(bld):
     grip_bar = geom.box(0.03, 0.2, 0.02, (0, -0.02, 0.07 - 0.0))
     grip_bar = geom.transform(grip_bar, np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], float).T, (0, 0, 0))
     m_oval = bld.rigid_bake(oval, 2048, oval_shader, "shield_oval", normal_strength=2.0, metallic=0.0, double=True)
-    m_boss = bld.rigid_bake(geom.merge(boss, grip_bar), 512, lambda P, N, h: pack(*iron(P, 193)), "shield_boss", normal_strength=2.0)
+    m_boss = bld.rigid_bake(geom.merge(boss, grip_bar), 2048, lambda P, N, h: pack(*iron(P, 193)), "shield_boss", normal_strength=2.0 * 4)
     bld.emit_rigid("shield_oval.body", [(oval, m_oval)])
     bld.emit_rigid("shield_oval.boss", [(geom.merge(boss, grip_bar), m_boss)])
 
