@@ -249,3 +249,40 @@ def project_uv(P, uv_lin, src_P, src_uv, src_tris, k=12, chart=0.08):
     out = uv_lin.copy()
     out[ok] = uvc[np.arange(len(P)), best][ok]
     return out, ok
+
+
+def project_uv_parents(P, uv_lin, tris, tri_parent, src_P, src_uv, src_tris, src_ids):
+    """Как project_uv, но кандидаты для вершины — только треугольники крупной детали, внутри
+    которых лежат треугольники мелкой сетки вокруг неё (tri_parent — их вершины в исходных
+    номерах, src_ids — исходные номера вершин крупной детали). UV не уходит в чужую область
+    развёртки даже там, где поверхности сложены вплотную (сжатые в кулак пальцы)."""
+    from collections import defaultdict
+
+    by_key = defaultdict(list)
+    for t, tr in enumerate(src_tris):
+        by_key[tuple(sorted(src_ids[tr].tolist()))].append(t)
+    cands = [set() for _ in range(len(P))]
+    for tr, par in zip(np.asarray(tris), np.asarray(tri_parent)):
+        ts = by_key.get(tuple(sorted(par.tolist())), ())
+        for v in tr:
+            cands[v].update(ts)
+    m = max(1, max(len(c) for c in cands))
+    cand = np.full((len(P), m), -1)
+    for i, c in enumerate(cands):
+        cand[i, :len(c)] = sorted(c)
+    valid = cand >= 0
+    cc = np.where(valid, cand, 0)
+    A, Bv, C = src_P[src_tris[:, 0]], src_P[src_tris[:, 1]], src_P[src_tris[:, 2]]
+    p = np.repeat(P[:, None, :], m, 1)
+    bary = _closest_on_tri(p, A[cc], Bv[cc], C[cc])
+    q = bary[..., 0:1] * A[cc] + bary[..., 1:2] * Bv[cc] + bary[..., 2:3] * C[cc]
+    d = np.linalg.norm(q - p, axis=-1)
+    uvc = (bary[..., :, None] * src_uv[src_tris[cc]]).sum(-2)
+    off = np.linalg.norm(uvc - uv_lin[:, None, :], axis=-1)
+    # Копии треугольника по разные стороны шва развёртки: та, что ближе к своей UV.
+    score = np.where(valid, d + np.where(off < 0.08, 0.0, 10.0 + off), np.inf)
+    best = score.argmin(1)
+    ok = np.isfinite(score[np.arange(len(P)), best])
+    out = uv_lin.copy()
+    out[ok] = uvc[np.arange(len(P)), best][ok]
+    return out, ok

@@ -366,7 +366,7 @@ class Builder:
         res = {k: bake.dilate(as3(val, hit.shape), hit, 6) for k, val in out.items()}
         print(f"  запекание {size}: растр {t1 - t0:.1f} c, шейдер {t2 - t1:.1f} c, расширение {time.time() - t2:.1f} c")
         # Где запекалась текстура: по этой поверхности ближняя ступень берёт свои UV.
-        res["_src"] = (rest, part.uv, np.asarray(part.tris))
+        res["_src"] = (rest, part.uv, np.asarray(part.tris), np.asarray(part.src))
         self._bakes.append(dict(res))
         return res
 
@@ -402,7 +402,23 @@ class Builder:
         for part, mat in items:
             pos, W, rest = self.part_arrays(part)
             if self.fine and self._mat_src.get(mat) is not None:
-                part.uv, ok = subdiv.project_uv(rest, part.uv, *self._mat_src[mat])
+                uv0 = part.uv
+                sP, suv, stris, sids = self._mat_src[mat]
+                if part.tri_parent is not None:
+                    part.uv, ok = subdiv.project_uv_parents(rest, uv0, part.tris, part.tri_parent, sP, suv, stris, sids)
+                else:
+                    part.uv, ok = subdiv.project_uv(rest, uv0, sP, suv, stris)
+                if not ok.all():
+                    # Редкие вершины (сжатые в кулак пальцы): больше кандидатов, шире допуск.
+                    uv2, ok2 = subdiv.project_uv(rest[~ok], uv0[~ok], sP, suv, stris, k=96, chart=0.25)
+                    part.uv[~ok] = uv2
+                    ok[~ok] = ok2
+                if not ok.all():
+                    # Последние — просто ближайшая точка поверхности, где бы она ни лежала в развёртке.
+                    uv3, _ = subdiv.project_uv(rest[~ok], uv0[~ok], sP, suv, stris, k=8, chart=np.inf)
+                    print(f"  {name}: {int((~ok).sum())} вершин — UV по ближайшей точке без проверки области")
+                    part.uv[~ok] = uv3
+                    ok[:] = True
                 if not ok.all():
                     print(f"  {name}: {int((~ok).sum())} вершин без проекции UV (оставлены линейные)")
             n = glbwrite.vertex_normals(pos, part.tris)
@@ -935,7 +951,8 @@ def split_part(bld, part, pick):
         sel = np.array([bool(pick(rest[tr].mean(0))) for tr in tris])
         bld._splits.append({tuple(sorted(part.src[tr].tolist())) for tr, s in zip(tris, sel) if s})
 
-    def sub(ts, box):
+    def sub(mask, box):
+        ts = tris[mask]
         used, inv = np.unique(ts, return_inverse=True)
         uv = part.uv[used]
         if box:
@@ -945,9 +962,11 @@ def split_part(bld, part, pick):
         W = None if part.W is None else np.asarray(part.W)[used]
         q = Part(part.src[used], uv, inv.reshape(-1, 3), pos, W)
         q.normals = n[used]
+        if part.tri_parent is not None:
+            q.tri_parent = part.tri_parent[mask]
         return q
 
-    return sub(tris[~sel], False), sub(tris[sel], True)
+    return sub(~sel, False), sub(sel, True)
 
 
 def make_skirt(bld, hem, off, narrow=0.78):
