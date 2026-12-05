@@ -496,12 +496,46 @@ pub fn person_bounds() -> Aabb {
 
 impl CharacterModels {
     /// Создаёт примитивы детали как дочерние сущности. `skin` — суставы для скинованной детали.
-    fn spawn_part(&mut self, parent: &mut ChildSpawnerCommands, materials: &mut Assets<StandardMaterial>, name: &str, outfit: Option<&Outfit>, skin: Option<&[Entity]>, blade: bool) {
-        let Some(prims) = self.parts.get(name).cloned() else {
-            warn!("в {MODEL_PATH} нет детали {name}");
+    /// `crowd` — деталь человека, которого ведёт ЛОД толпы: у детали с ближней ступенью
+    /// (подразделённая сетка `<имя>.lod0`) создаются обе, видна одна по расстоянию. Рука от
+    /// первого лица (`crowd = false`) всегда у камеры — у неё только ближняя ступень.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_part(&mut self, parent: &mut ChildSpawnerCommands, materials: &mut Assets<StandardMaterial>, name: &str, outfit: Option<&Outfit>, skin: Option<&[Entity]>, blade: bool, crowd: bool) {
+        let fine = format!("{name}.lod0");
+        let has_fine = skin.is_some() && crate::crowd_lod::enabled() && self.parts.contains_key(&fine);
+        if !has_fine {
+            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, None);
+        } else if crowd {
+            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, Some(crate::crowd_lod::DetailStep::Near));
+            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, Some(crate::crowd_lod::DetailStep::Far));
+        } else {
+            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, None);
+        }
+    }
+
+    /// Примитивы меша `mesh_name` детали `name`; `step` — ступень детализации (если их две).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_prims(
+        &mut self,
+        parent: &mut ChildSpawnerCommands,
+        materials: &mut Assets<StandardMaterial>,
+        name: &str,
+        mesh_name: &str,
+        outfit: Option<&Outfit>,
+        skin: Option<&[Entity]>,
+        blade: bool,
+        step: Option<crate::crowd_lod::DetailStep>,
+    ) {
+        let Some(prims) = self.parts.get(mesh_name).cloned() else {
+            warn!("в {MODEL_PATH} нет детали {mesh_name}");
             return;
         };
         for (mesh, mat, mat_name, targets) in prims {
+            // Верхние слои волос видны только вблизи — у дальней ступени они не нужны.
+            let lod_kind = crate::crowd_lod::PartLod::of(name, &mat_name);
+            if step == Some(crate::crowd_lod::DetailStep::Far) && lod_kind == crate::crowd_lod::PartLod::Shell {
+                continue;
+            }
             let mat = match outfit.and_then(|o| o.tint(&mat_name)) {
                 Some(c) => self.tint(materials, &mat_name, &mat, c),
                 None => mat,
@@ -523,8 +557,11 @@ impl CharacterModels {
                 // каждой из ~10 тыс. деталей всех жителей, даже спрятанных.
                 e.insert(SkinnedMesh { inverse_bindposes: self.bindposes.clone(), joints: joints.to_vec() });
                 if crate::crowd_lod::enabled() {
-                    let lod = crate::crowd_lod::PartLod::of(name, &mat_name);
+                    let lod = lod_kind;
                     e.insert((person_bounds(), NoAutoAabb, lod));
+                    if let Some(step) = step {
+                        e.insert(step);
+                    }
                     if !lod.casts_shadow() {
                         e.insert(bevy::light::NotShadowCaster);
                     }
@@ -723,7 +760,7 @@ fn attach_rigs(
         }
         commands.entity(e).with_children(|p| {
             for layer in outfit.layers().into_iter().filter(|l| !legs_only || is_leg_layer(l)) {
-                models.spawn_part(p, &mut materials, layer, Some(&outfit), Some(&joints), false);
+                models.spawn_part(p, &mut materials, layer, Some(&outfit), Some(&joints), false, true);
             }
         });
         commands.entity(e).remove::<NeedsRig>().insert((Rig { joints }, RigPose::default(), RigBulk(outfit.shape.heavy)));
@@ -734,8 +771,8 @@ fn attach_rigs(
             continue;
         };
         commands.entity(e).remove::<NeedsWeapon>().with_children(|w| {
-            models.spawn_part(w, &mut materials, &format!("{name}.blade"), None, None, true);
-            models.spawn_part(w, &mut materials, &format!("{name}.hilt"), None, None, false);
+            models.spawn_part(w, &mut materials, &format!("{name}.blade"), None, None, true, false);
+            models.spawn_part(w, &mut materials, &format!("{name}.hilt"), None, None, false, false);
         });
     }
     for (e, need) in &shields {
@@ -744,8 +781,8 @@ fn attach_rigs(
             ShieldKind::Round => "shield_round",
         };
         commands.entity(e).remove::<NeedsShield>().with_children(|s| {
-            models.spawn_part(s, &mut materials, &format!("{name}.body"), None, None, false);
-            models.spawn_part(s, &mut materials, &format!("{name}.boss"), None, None, false);
+            models.spawn_part(s, &mut materials, &format!("{name}.body"), None, None, false, false);
+            models.spawn_part(s, &mut materials, &format!("{name}.boss"), None, None, false, false);
         });
     }
     for (e, need) in &arms {
@@ -771,7 +808,7 @@ fn attach_rigs(
         commands.entity(e).with_children(|p| {
             for layer in outfit.layers() {
                 if layer.starts_with("body.hands") || layer.starts_with("tunic") || matches!(layer, "mail" | "lamellar" | "gambeson" | "gloves" | "vambraces") {
-                    models.spawn_part(p, &mut materials, layer, Some(&outfit), Some(&joints), false);
+                    models.spawn_part(p, &mut materials, layer, Some(&outfit), Some(&joints), false, false);
                 }
             }
         });

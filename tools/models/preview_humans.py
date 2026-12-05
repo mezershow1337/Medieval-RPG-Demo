@@ -1,7 +1,9 @@
 """Превью assets/models/humans.glb: ряд персонажей в разных нарядах (Blender, Cycles).
 
     python3 tools/models/preview_humans.py out.png [крупно]
-Переменные окружения: SAMPLES, W, H, YAW (поворот камеры), CLOSE=1 (лица крупно).
+Переменные окружения: SAMPLES, W, H, YAW (поворот камеры), CLOSE=1 (лица крупно),
+GLB (другой файл вместо assets/models/humans.glb), LOD0=1 (ближняя ступень: детали `.lod0`,
+где они есть), TARGET="x,y,z" и DIST (своя точка и дальность камеры), ONLY (кого показать).
 """
 
 import math
@@ -64,7 +66,7 @@ SHIELDS = {"стратиот": "shield_oval", "букелларий": "shield_ov
 
 def import_glb():
     before = set(bpy.data.objects)
-    bpy.ops.import_scene.gltf(filepath=os.path.join(ROOT, "assets", "models", "humans.glb"))
+    bpy.ops.import_scene.gltf(filepath=os.environ.get("GLB") or os.path.join(ROOT, "assets", "models", "humans.glb"))
     return [o for o in bpy.data.objects if o not in before]
 
 
@@ -82,6 +84,9 @@ def main():
         arm = next(o for o in objs if o.type == "ARMATURE")
         x = (i - (len(names) - 1) / 2) * spacing
         keep = set(OUTFITS[who])
+        if os.environ.get("LOD0"):
+            have = {o.name for o in objs}
+            keep = {n + ".lod0" if n + ".lod0" in have else n for n in keep}
         wanted = {WEAPONS.get(who, "") + ".blade", WEAPONS.get(who, "") + ".hilt", SHIELDS.get(who, "-") + ".body", SHIELDS.get(who, "-") + ".boss"}
         for o in objs:
             if o.type != "MESH":
@@ -108,7 +113,10 @@ def main():
         arm.location = (x, 0, 0)
     close = os.environ.get("CLOSE")
     yaw = float(os.environ.get("YAW", "0"))
-    if close:
+    if os.environ.get("TARGET"):
+        t = tuple(float(x) for x in os.environ["TARGET"].split(","))
+        preview.camera_and_lights(target=t, dist=float(os.environ.get("DIST", "1.2")), yaw=yaw, height=t[2], lens=70)
+    elif close:
         preview.camera_and_lights(target=(0, 0, 1.6), dist=1.0 + 0.45 * len(names), yaw=yaw, height=1.62, lens=70)
     else:
         preview.camera_and_lights(target=(0, 0, 0.95), dist=2.2 + 0.75 * len(names), yaw=yaw, height=1.1, lens=45)
