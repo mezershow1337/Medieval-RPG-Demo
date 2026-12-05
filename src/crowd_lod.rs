@@ -11,6 +11,11 @@
 //! - дальше [`SHADOW_FAR`] — тело не отбрасывает тень (её там почти не видно, а каскад
 //!   теней рисует каждого заново).
 //!
+//! Тело, причёски и одежда вблизи (ступень 0, ближе [`SHELL_FAR`]) — из сглаженной сетки
+//! (детали `<имя>.lod0` в glb, подразделение Катмулла — Кларка): плавные плечи, рукава, подол,
+//! уши и пальцы. Дальше — прежние детали, в четыре раза легче: на таком расстоянии разницы
+//! не видно, а толпа в сотню человек не просаживает кадр.
+//!
 //! Верхние слои волос, глаза, брови, пояс и щетина теней не дают никогда: они лежат на
 //! теле или внутри головы, и их тень ничего не добавляет.
 
@@ -65,6 +70,25 @@ impl PartLod {
     }
 }
 
+/// Ступень детализации у детали, у которой их две: ближняя (сглаженная сетка) видна на
+/// ступени толпы 0, дальняя (прежняя сетка) — дальше.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailStep {
+    Near,
+    Far,
+}
+
+impl DetailStep {
+    fn shown(self, tier: u8) -> bool {
+        (self == DetailStep::Near) == (tier == 0)
+    }
+}
+
+/// Видна ли деталь вида `lod` (со ступенью `step`, если их у неё две) на ступени толпы `tier`.
+pub fn part_shown(lod: PartLod, step: Option<DetailStep>, tier: u8) -> bool {
+    lod.shown(tier) && step.is_none_or(|s| s.shown(tier))
+}
+
 /// Тень детали снята ЛОДом (а не кем-то ещё — например, своим телом от первого лица):
 /// возвращаем только такие.
 #[derive(Component)]
@@ -112,7 +136,7 @@ fn crowd_lod(
     camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut roots: Query<(Entity, &GlobalTransform, &Children, Option<&mut CrowdTier>), With<crate::rig::Rig>>,
     fresh: Query<&ChildOf, Added<PartLod>>,
-    mut parts: Query<(&PartLod, &mut Visibility, Has<NotShadowCaster>, Has<LodShadowOff>)>,
+    mut parts: Query<(&PartLod, Option<&DetailStep>, &mut Visibility, Has<NotShadowCaster>, Has<LodShadowOff>)>,
 ) {
     let Some(eye) = camera.iter().find(|(c, _)| c.is_active).map(|(_, t)| t.translation()) else {
         return;
@@ -135,8 +159,8 @@ fn crowd_lod(
             }
         }
         for child in children.iter() {
-            let Ok((lod, mut vis, no_shadow, lod_off)) = parts.get_mut(child) else { continue };
-            vis.set_if_neq(if lod.shown(want) { Visibility::Inherited } else { Visibility::Hidden });
+            let Ok((lod, step, mut vis, no_shadow, lod_off)) = parts.get_mut(child) else { continue };
+            vis.set_if_neq(if part_shown(*lod, step.copied(), want) { Visibility::Inherited } else { Visibility::Hidden });
             if !lod.casts_shadow() {
                 continue;
             }
@@ -179,6 +203,21 @@ mod tests {
         assert!(!PartLod::Shell.shown(1) && PartLod::Shell.shown(0));
         assert!(PartLod::Fine.shown(1) && !PartLod::Fine.shown(2));
         assert!(PartLod::Core.shown(3));
+    }
+
+    #[test]
+    fn exactly_one_detail_step_is_shown() {
+        for tier in 0..4 {
+            let near = part_shown(PartLod::Core, Some(DetailStep::Near), tier);
+            let far = part_shown(PartLod::Core, Some(DetailStep::Far), tier);
+            assert!(near != far, "ступень {tier}: видны обе или ни одной");
+            assert_eq!(near, tier == 0);
+        }
+        // Верхний слой волос ближней ступени — только вблизи, как и раньше.
+        assert!(part_shown(PartLod::Shell, Some(DetailStep::Near), 0));
+        assert!(!part_shown(PartLod::Shell, Some(DetailStep::Near), 1));
+        // Деталь без второй ступени ведёт себя как прежде.
+        assert!(part_shown(PartLod::Core, None, 3));
     }
 }
 

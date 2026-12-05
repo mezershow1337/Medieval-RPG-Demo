@@ -4,7 +4,11 @@
 Одежда — оболочки поверх «колготок» MakeHuman и его «юбки» (helper-tights / helper-skirt),
 шлемы, щиты и оружие — процедурная геометрия (geom.py). Все текстуры запекаются кодом (bake.py).
 
-Запуск (нужны numpy и Pillow; Blender не нужен):
+Ближняя ступень детализации: тело, причёски и одежда собираются второй раз из сетки MakeHuman,
+подразделённой по Катмуллу — Кларку (subdiv.py), и пишутся деталями с суффиксом `.lod0`
+(игра показывает их вблизи, см. src/crowd_lod.rs). Текстуры у них общие с обычными деталями.
+
+Запуск (нужны numpy, scipy и Pillow; Blender не нужен):
     python3 tools/models/build_humans.py            # пишет assets/models/humans.glb и src/rig_dims.rs
     python3 tools/models/build_humans.py --fast     # текстуры поменьше, для проверки
 """
@@ -22,6 +26,7 @@ import glbwrite  # noqa: E402
 import humanrig  # noqa: E402
 import mhbase  # noqa: E402
 import photo  # noqa: E402
+import subdiv  # noqa: E402
 from bake import fbm, smooth, value_noise  # noqa: E402
 from humanrig import B, BONES  # noqa: E402
 
@@ -31,6 +36,14 @@ TEX = 512 if FAST else 1024
 # Оболочки причёски и бороды: доля полной толщины для каждого слоя (от кожи наружу).
 HAIR_LAYERS = (0.45, 0.75, 1.0)
 TEX_HI = 1024 if FAST else 2048
+# Детали, у которых есть ближняя ступень (.lod0) из подразделённой сетки. Волосы, бороды, усы,
+# брови и щетина и так плотные (по три слоя, края прядей — в прозрачности текстуры), а их цели
+# формы (по 10 на деталь) Bevy держит в одном буфере видеокарты с пределом 128 МБ: с волосами
+# ближней ступени буфер его превышал и люди не рисовались. Глаза и пояс — мелочь, хламида —
+# своя сетка.
+FINE_PARTS = ("body.head", "body.hands", "body.trunk", "tunic.byz", "tunic.goth", "tunic.kaftan", "tunic.court",
+              "trousers", "trousers.short", "wraps", "boots", "shoes", "mail", "lamellar")
+FINE_SUFFIX = "@1"  # группа граней подразделённой сетки: "body@1", "helper-tights@1"
 
 
 def srgb(*c):
@@ -150,6 +163,9 @@ class Part:
         self.tris = np.asarray(tris)
         self.pos = pos  # (N,3) позиция в позе привязки (если None — берём из базы)
         self.W = W
+        # Только у деталей подразделённой сетки: для каждого треугольника — вершины (исходные
+        # индексы MakeHuman) треугольника крупной сетки, внутри которого он лежит.
+        self.tri_parent = None
 
 
 class Builder:
@@ -160,8 +176,43 @@ class Builder:
         self.rest = self.rig.skin(self.v, self.rig.W, self.rig.rest_world())  # поза покоя игры
         self.glb = glbwrite.Glb()
         self.skin = None
-        self.normals = self._normals()
         self.morphs = make_morphs(self.base, self.rest)
+        self.add_fine()
+        self.normals = self._normals()
+        # Второй проход (ближняя ступень): детали из подразделённой сетки. Запекание, рамки
+        # развёртки и деления деталей повторяют первый проход по порядку вызовов.
+        self.fine = False
+        self._bakes, self._uvboxes, self._splits = [], [], []
+        self._mats = {}
+        self._mat_src = {}  # материал -> (rest, uv, tris) крупной детали, на которой он запечён
+
+    def add_fine(self):
+        """Дописывает к базе подразделённую сетку: вершины после исходных, грани — в группах
+        с суффиксом FINE_SUFFIX. Веса скина и морфы переносятся той же матрицей."""
+        b = self.base
+        nc, nuv = len(self.v), len(b.uv)
+        r = subdiv.catmull_clark(nc, b.faces, b.fuvs, nuv)
+        S = r["S"]
+        self.n_coarse = nc
+        self.coarse_faces = list(b.faces)
+        fv = S @ self.v
+        W = S @ self.rig.W
+        W /= np.maximum(W.sum(1, keepdims=True), 1e-9)
+        self.v = np.r_[self.v, fv]
+        self.rig.W = np.r_[self.rig.W, W]
+        self.rest = np.r_[self.rest, self.rig.skin(fv, W, self.rig.rest_world())]
+        for k in self.morphs:
+            self.morphs[k] = np.r_[self.morphs[k], S @ self.morphs[k]]
+        uv = r["Suv"] @ b.uv
+        b.uv = np.r_[b.uv, uv]
+        nf = len(b.faces)
+        self.fine_parent = r["parent"]
+        self.fine_lin = r["lin"]
+        b.faces = b.faces + [[nc + i for i in f] for f in r["faces"]]
+        b.fuvs = b.fuvs + [[nuv + t if t >= 0 else -1 for t in ft] for ft in r["fuvs"]]
+        b.fgroups = b.fgroups + [b.fgroups[p] + FINE_SUFFIX for p in r["parent"]]
+        self.fine_face0 = nf
+        print(f"  подразделение: {nc} -> {len(fv)} вершин, {nf} -> {len(r['faces'])} граней")
 
     def morph_names(self, src):
         """Какие цели формы нужны детали: лицевые — только у деталей головы."""
@@ -177,14 +228,24 @@ class Builder:
 
     # -----------------------------------------------------------------------------------------
     def extract(self, group, keep=None, uv_box=None):
-        """Грани группы MakeHuman (опционально — только где keep(rest-центр грани) истинно)."""
+        """Грани группы MakeHuman (опционально — только где keep(rest-центр грани) истинно).
+        Во втором проходе — те же грани подразделённой сетки (keep решает по исходной грани)."""
         b = self.base
         corners = {}
-        src, uv, tris = [], [], []
-        for f, t, g in zip(b.faces, b.fuvs, b.fgroups):
+        src, uv, tris, parents = [], [], [], []
+        if self.fine:
+            group = group + FINE_SUFFIX
+        for fi, (f, t, g) in enumerate(zip(b.faces, b.fuvs, b.fgroups)):
             if g != group:
                 continue
-            if keep is not None and not keep(self.rest[f].mean(0)):
+            pf = None
+            if self.fine:
+                p = self.fine_parent[fi - self.fine_face0]
+                pf = self.coarse_faces[p]
+                c = self.rest[pf].mean(0)
+            else:
+                c = self.rest[f].mean(0)
+            if keep is not None and not keep(c):
                 continue
             ids = []
             for vi, ti in zip(f, t):
@@ -196,12 +257,38 @@ class Builder:
                 ids.append(corners[key])
             for k in range(1, len(ids) - 1):
                 tris.append((ids[0], ids[k], ids[k + 1]))
+                if pf is not None:
+                    # В какой треугольник исходной грани (веер из угла 0) попал этот.
+                    w = self.fine_lin[fi - self.fine_face0][[0, k, k + 1]].mean(0)
+                    ft = subdiv.fan_triangle(w)
+                    parents.append((pf[0], pf[ft + 1], pf[ft + 2]))
         uv = np.array(uv, float)
         if uv_box:
-            lo, hi = uv.min(0), uv.max(0)
+            lo, hi = self.uv_box(uv)
             uv = (uv - lo) / np.maximum(hi - lo, 1e-9)
             uv = uv * 0.98 + 0.01
-        return Part(src, uv, tris)
+        part = Part(src, uv, tris)
+        if self.fine:
+            part.tri_parent = np.array(parents, dtype=np.int64).reshape(-1, 3)
+        return part
+
+    def coarse_only(self, fn, *args):
+        """Деталь без ближней ступени (хламида, шлемы, оружие): только в первом проходе, и её
+        запекания не попадают в очередь второго."""
+        if self.fine:
+            return
+        marks = len(self._bakes), len(self._uvboxes), len(self._splits)
+        fn(*args)
+        del self._bakes[marks[0]:], self._uvboxes[marks[1]:], self._splits[marks[2]:]
+
+    def uv_box(self, uv):
+        """Рамка развёртки для растяжки на всю текстуру. Во втором проходе — рамка того же
+        по счёту вызова первого прохода: мелкая деталь ложится на ту же текстуру."""
+        if self.fine:
+            return self._uvboxes.pop(0)
+        lo, hi = uv.min(0), uv.max(0)
+        self._uvboxes.append((lo, hi))
+        return lo, hi
 
     def shell(self, part, offset, smooth_iters=0, scale_xz=None, min_gap=None):
         """Оболочка: вершины сдвинуты по нормали на offset(rest) метров и сглажены.
@@ -262,6 +349,8 @@ class Builder:
 
     # -----------------------------------------------------------------------------------------
     def bake(self, part, size, shader):
+        if self.fine:
+            return dict(self._bakes.pop(0))  # текстура уже запечена в первом проходе
         import time
         t0 = time.time()
         pos, W, rest = self.part_arrays(part)
@@ -276,10 +365,16 @@ class Builder:
         t2 = time.time()
         res = {k: bake.dilate(as3(val, hit.shape), hit, 6) for k, val in out.items()}
         print(f"  запекание {size}: растр {t1 - t0:.1f} c, шейдер {t2 - t1:.1f} c, расширение {time.time() - t2:.1f} c")
+        # Где запекалась текстура: по этой поверхности ближняя ступень берёт свои UV.
+        res["_src"] = (rest, part.uv, np.asarray(part.tris))
+        self._bakes.append(dict(res))
         return res
 
     def material(self, name, tex, normal_strength=1.0, alpha_cutoff=None, double=False, metallic=1.0):
         """tex: dict(color (H,W,3), [alpha], rough, [metal], [height])."""
+        if self.fine and name in self._mats:
+            return self._mats[name]
+        src = tex.get("_src")
         col = tex["color"]
         if "alpha" in tex:
             base = glbwrite.to_image(np.concatenate([col, tex["alpha"]], axis=-1), "RGBA")
@@ -291,14 +386,25 @@ class Builder:
         normal = None
         if "height" in tex:
             normal = glbwrite.to_image(bake.height_to_normal(tex["height"][..., 0], normal_strength))
-        return self.glb.material(name, base=base, mr=mr, normal=normal, metallic=metallic, roughness=1.0,
-                                 alpha_cutoff=alpha_cutoff, double=double)
+        self._mats[name] = self.glb.material(name, base=base, mr=mr, normal=normal, metallic=metallic, roughness=1.0,
+                                             alpha_cutoff=alpha_cutoff, double=double)
+        self._mat_src[self._mats[name]] = src
+        return self._mats[name]
 
     def emit(self, name, items):
-        """items: список (Part, material). Пишет скинованный меш с именем name."""
+        """items: список (Part, material). Пишет скинованный меш с именем name
+        (во втором проходе — name.lod0, и только для FINE_PARTS)."""
+        if self.fine:
+            if name not in FINE_PARTS:
+                return
+            name += ".lod0"
         prims = []
         for part, mat in items:
-            pos, W, _ = self.part_arrays(part)
+            pos, W, rest = self.part_arrays(part)
+            if self.fine and self._mat_src.get(mat) is not None:
+                part.uv, ok = subdiv.project_uv(rest, part.uv, *self._mat_src[mat])
+                if not ok.all():
+                    print(f"  {name}: {int((~ok).sum())} вершин без проекции UV (оставлены линейные)")
             n = glbwrite.vertex_normals(pos, part.tris)
             # Нормали усредняем по исходной вершине, чтобы на швах UV не было ступенек.
             acc = np.zeros((len(self.v), 3))
@@ -326,11 +432,20 @@ class Builder:
                 targets.append({"POSITION": d, "NORMAL": n1 - prim["n"]})
             prim["targets"] = targets
             prim["target_names"] = names
+        if self.fine:
+            # Цели, которые деталь не сдвигают вовсе, ближней ступени не нужны: каждая цель —
+            # 48 байт на вершину в буфере целей формы видеокарты (общий предел 128 МБ).
+            used = [k for k, nm in enumerate(names) if any(np.abs(p["targets"][k]["POSITION"]).max() > 1e-6 for p in prims)]
+            for prim in prims:
+                prim["targets"] = [prim["targets"][k] for k in used]
+                prim["target_names"] = [names[k] for k in used]
         self.glb.mesh(name, prims, skin=self.skin)
 
     def emit_rigid(self, name, items, bone=None, follow=False):
         """Жёсткий меш. bone — привязать целиком к кости (шлем к голове), иначе — без скина (оружие).
         follow — деталь сдвигается вместе с лицом (глаза): цели формы берутся с ближайшей кожи."""
+        if self.fine:
+            return  # жёсткие детали не подразделяются
         prims = []
         for (v, tris, uv), mat in items:
             n = glbwrite.vertex_normals(v, tris)
@@ -360,6 +475,8 @@ class Builder:
 
     def rigid_bake(self, mesh, size, shader, name, **kw):
         """Запекание для жёсткой детали: позиции берутся из её собственных координат."""
+        if self.fine:
+            return self._mats[name]
         v, tris, uv = mesh
         n = glbwrite.vertex_normals(v, tris)
         img, hit = bake.rasterize(uv, tris, np.c_[v, n], size)
@@ -810,13 +927,19 @@ def split_part(bld, part, pick):
     np.add.at(acc, part.src, n)
     n = acc[part.src]
     n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9)
-    sel = np.array([bool(pick(rest[tr].mean(0))) for tr in tris])
+    if bld.fine:
+        # Тот же раздел, что у крупной детали: по треугольнику крупной сетки.
+        chosen = bld._splits.pop(0)
+        sel = np.array([tuple(sorted(p)) in chosen for p in part.tri_parent.tolist()], dtype=bool)
+    else:
+        sel = np.array([bool(pick(rest[tr].mean(0))) for tr in tris])
+        bld._splits.append({tuple(sorted(part.src[tr].tolist())) for tr, s in zip(tris, sel) if s})
 
     def sub(ts, box):
         used, inv = np.unique(ts, return_inverse=True)
         uv = part.uv[used]
         if box:
-            lo, hi = uv.min(0), uv.max(0)
+            lo, hi = bld.uv_box(uv)
             uv = (uv - lo) / np.maximum(hi - lo, 1e-9) * 0.98 + 0.01
         pos = None if part.pos is None else np.asarray(part.pos)[used]
         W = None if part.W is None else np.asarray(part.W)[used]
@@ -916,10 +1039,63 @@ def supersampled(fn, P, n=4, width=1.0):
     return acc / tot
 
 
+def reuse_textures(glb, path):
+    """MRPG_REUSE_TEXTURES=старый.glb: картинки материалов берутся из готового glb байт в байт
+    (по имени картинки), а не из запекания. Так можно пересобрать геометрию без доступа к
+    фото ambientCG — фото-детали подменяются пустышками, их результат всё равно не пишется."""
+    import json
+    import struct
+
+    data = open(path, "rb").read()
+    jl = struct.unpack("<I", data[12:16])[0]
+    j = json.loads(data[20:20 + jl])
+    binc = data[20 + jl + 8:]
+    old = {}
+    for im in j["images"]:
+        bv = j["bufferViews"][im["bufferView"]]
+        o = bv.get("byteOffset", 0)
+        old[im["name"]] = (binc[o:o + bv["byteLength"]], im["mimeType"])
+    photo._load = lambda *a: np.ones((64, 64), np.float32)
+    photo._rgb = lambda *a: np.full((64, 64, 3), 0.5, np.float32)
+
+    def image(key, img):
+        if key in glb.images:
+            return glb.images[key]
+        if key not in old:
+            raise RuntimeError(f"в {path} нет картинки {key}: её надо запечь заново (без MRPG_REUSE_TEXTURES)")
+        raw, mime = old[key]
+        view = glb._view(raw)
+        glb.j["images"].append({"bufferView": view, "mimeType": mime, "name": key})
+        glb.j["textures"].append({"sampler": 0, "source": len(glb.j["images"]) - 1})
+        glb.images[key] = len(glb.j["textures"]) - 1
+        return glb.images[key]
+
+    glb.image = image
+    print("текстуры берутся из", path)
+
+
 def build():
     bld = Builder()
+    if os.environ.get("MRPG_REUSE_TEXTURES"):
+        reuse_textures(bld.glb, os.environ["MRPG_REUSE_TEXTURES"])
     rig = bld.rig
     bld.skin = bld.glb.skeleton(BONES, humanrig.PARENT, [rig.rest_offsets()[n] for n in BONES], rig.inverse_binds())
+    people(bld)
+    # Ближняя ступень: те же детали из подразделённой сетки (текстуры — из первого прохода).
+    bld.fine = True
+    people(bld)
+    assert not bld._bakes and not bld._uvboxes and not bld._splits, "проходы разошлись"
+
+    out = os.path.join(ROOT, "assets", "models", "humans.glb")
+    bld.glb.save(out)
+    print("записано", out, os.path.getsize(out) // 1024, "КБ")
+    write_dims(rig)
+    return bld
+
+
+def people(bld):
+    """Тело, волосы, одежда и (в первом проходе) шлемы и оружие."""
+    rig = bld.rig
     rest = bld.rest
 
     # --- Тело: голова (с шеей), кисти и остальное (оно всегда под одеждой).
@@ -1071,7 +1247,7 @@ def build():
     bld.emit("tunic.court", [(top, m_top), (sk, m_sk)])
 
     # Хламида комита поверх туники.
-    chlamys.build(bld, TEX, wool, srgb, BODY_MORPHS)
+    bld.coarse_only(chlamys.build, bld, TEX, wool, srgb, BODY_MORPHS)
 
     # Под юбкой туники (подол 0.50–0.60 м) штаны чуть утоплены внутрь ноги: снаружи их там не
     # видно, а на шаге и в приседе бедро в них больше не прорывает юбку.
@@ -1118,14 +1294,8 @@ def build():
 
     import props  # noqa: E402
 
-    props.build_headgear(bld)
-    props.build_weapons(bld)
-
-    out = os.path.join(ROOT, "assets", "models", "humans.glb")
-    bld.glb.save(out)
-    print("записано", out, os.path.getsize(out) // 1024, "КБ")
-    write_dims(rig)
-    return bld
+    bld.coarse_only(props.build_headgear, bld)
+    bld.coarse_only(props.build_weapons, bld)
 
 
 def write_dims(rig):
