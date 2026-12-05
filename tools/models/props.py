@@ -151,9 +151,9 @@ def build_headgear(bld):
 
     import build_humans as bh  # noqa: E402
 
-    m_dome = bld.rigid_bake(dome, 1024, spangen_shader, "helm_spangen", normal_strength=3.0)
-    m_band = bld.rigid_bake(geom.merge(band, finial), 1024, bronze_shader, "helm_band", normal_strength=3.0 * 2)
-    m_cheek = bld.rigid_bake(geom.merge(*cheeks), 1024, iron_shader, "helm_cheeks", normal_strength=2.0 * 2, double=True)
+    m_dome = bld.rigid_bake(dome, 2048, spangen_shader, "helm_spangen", normal_strength=6.0)
+    m_band = bld.rigid_bake(geom.merge(band, finial), 2048, bronze_shader, "helm_band", normal_strength=3.0 * 4)
+    m_cheek = bld.rigid_bake(geom.merge(*cheeks), 2048, iron_shader, "helm_cheeks", normal_strength=2.0 * 4, double=True)
     m_mail = bld.rigid_bake(aventail, 1024, bh.mail_shader, "helm_aventail", normal_strength=4.0, double=True)
     bld.emit_rigid("helm.spangen", [(dome, m_dome), (geom.merge(band, finial), m_band), (geom.merge(*cheeks), m_cheek), (aventail, m_mail)], bone="head")
 
@@ -184,8 +184,8 @@ def build_headgear(bld):
         col = srgb(0.28, 0.2, 0.13) * (0.5 + 0.8 * n)[..., None]
         return pack(col, 0.9 + 0.0 * n, np.zeros_like(n), n * 2)
 
-    bld.emit_rigid("cap.felt", [(cap, bld.rigid_bake(cap, 1024, felt_shader, "cap_felt", normal_strength=2.0 * 2, metallic=0.0)),
-                                (brim, bld.rigid_bake(brim, 1024, fur_shader, "cap_fur", normal_strength=3.0 * 2, metallic=0.0))], bone="head")
+    bld.emit_rigid("cap.felt", [(cap, bld.rigid_bake(cap, 2048, felt_shader, "cap_felt", normal_strength=2.0 * 4, metallic=0.0)),
+                                (brim, bld.rigid_bake(brim, 2048, fur_shader, "cap_fur", normal_strength=3.0 * 4, metallic=0.0))], bone="head")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -283,7 +283,7 @@ def build_weapons(bld):
         col = col * (1 + 0.3 * edge)[..., None]
         return pack(col, rough - 0.15 * edge, metal, h)
 
-    bld.emit_rigid("axe.blade", [(axe_head, bld.rigid_bake(axe_head, 1024, axe_shader, "axe_head", normal_strength=2.0 * 2))])
+    bld.emit_rigid("axe.blade", [(axe_head, bld.rigid_bake(axe_head, 2048, axe_shader, "axe_head", normal_strength=2.0 * 4))])
     bld.emit_rigid("axe.hilt", [(haft, bld.rigid_bake(haft, 1024, lambda P, N, h: pack(*wood(P, 161, (0.5, 0.36, 0.22))), "axe_haft", normal_strength=2.0, metallic=0.0))])
 
     # --- Контос: древко ~2,55 м, листовидный наконечник; начало координат — у передней руки.
@@ -419,7 +419,7 @@ def build_shields(bld):
     grip_bar = geom.box(0.03, 0.2, 0.02, (0, -0.02, 0.07 - 0.0))
     grip_bar = geom.transform(grip_bar, np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], float).T, (0, 0, 0))
     m_oval = bld.rigid_bake(oval, 2048, oval_shader, "shield_oval", normal_strength=2.0, metallic=0.0, double=True)
-    m_boss = bld.rigid_bake(geom.merge(boss, grip_bar), 1024, lambda P, N, h: pack(*iron(P, 193)), "shield_boss", normal_strength=2.0 * 2)
+    m_boss = bld.rigid_bake(geom.merge(boss, grip_bar), 2048, lambda P, N, h: pack(*iron(P, 193)), "shield_boss", normal_strength=2.0 * 4)
     bld.emit_rigid("shield_oval.body", [(oval, m_oval)])
     bld.emit_rigid("shield_oval.boss", [(geom.merge(boss, grip_bar), m_boss)])
 
