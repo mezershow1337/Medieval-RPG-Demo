@@ -601,7 +601,7 @@ def build(bld, tex, wool, srgb, morph_names):
     out_dir = np.array([pin[0], 0.35, pin[2] - AXIS_Z])
     pin = pin + out_dir / np.linalg.norm(out_dir) * 0.009
     fv, ft, fuv = fibula(pin, out_dir)
-    fmat = bld.rigid_bake((fv, ft, fuv), 256, fibula_shader, "chlamys_fibula", normal_strength=1.0)
+    fmat = bld.rigid_bake((fv, ft, fuv), 1024, fibula_shader, "chlamys_fibula", normal_strength=1.0 * 4)
 
     names = list(morph_names)
     # Сидя (комит в кресле) ткань лежит по симуляции из Blender: морф «sit», его вес игра

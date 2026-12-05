@@ -1124,10 +1124,10 @@ def build():
     boots = flatten_sole(tights(lambda c: c[1] < 0.3 and abs(c[0]) < 0.2, lambda r: 0.007 + 0.006 * smooth(0.2, 0.28, r[:, 1]), 4), 0)
     bld.emit("boots", [(boots, bld.material("boots", bld.bake(boots, TEX, boots_shader), normal_strength=2.0, metallic=0.0))])
     shoes = flatten_sole(tights(lambda c: c[1] < 0.115 and abs(c[0]) < 0.2, 0.006, 4), 0)
-    bld.emit("shoes", [(shoes, bld.material("shoes", bld.bake(shoes, TEX // 2, boots_shader), normal_strength=2.0, metallic=0.0))])
+    bld.emit("shoes", [(shoes, bld.material("shoes", bld.bake(shoes, TEX, boots_shader), normal_strength=2.0 * 2, metallic=0.0))])
 
     belt = tights(lambda c: 0.965 < c[1] < 1.005 and abs(c[0]) < 0.17, lambda r: 0.026 + 0.0 * r[:, 1], 2)
-    bld.emit("belt", [(belt, bld.material("belt", bld.bake(belt, TEX // 2, belt_shader), normal_strength=2.0))])
+    bld.emit("belt", [(belt, bld.material("belt", bld.bake(belt, TEX, belt_shader), normal_strength=2.0 * 2))])
 
     # Кольчуга: до середины бедра, короткие рукава.
     mail_top = tights(lambda c: c[1] > 0.9 and not collar(c, 0.074) and (abs(c[0]) < 0.15 or c[1] > 1.17), lambda r: 0.02 + 0.006 * smooth(1.1, 0.9, r[:, 1]), 3)
