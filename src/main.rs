@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod alchemy_fx;
+mod npc_motion;
 mod appearance;
 mod start_kit;
 mod audio;
@@ -266,6 +267,8 @@ fn main() {
                 }
             }
         }
+        // Серия кадров движений людей («было / стало») без загрузки города: `motion-shots папка`.
+        Some("motion-shots") => npc_motion::run_studio(args.get(1).map(String::as_str).unwrap_or("motion_shots")),
         Some("server") => {
             let port = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
             let socket = server::bind_socket(port).expect("порт занят");

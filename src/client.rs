@@ -45,6 +45,13 @@ pub struct RemoteActor {
     shown_gear: Gear,
     /// Сглаженное положение оружия (рукоять, направление) — без рывков между фазами удара.
     weapon_smooth: Option<(Vec3, Vec3)>,
+    /// Последние места из снимков сервера: рисуем между ними, чуть в прошлом (`npc_motion`).
+    track: crate::npc_motion::Track,
+}
+
+/// Время сервера по номеру снимка, с.
+fn snapshot_time(tick: u32) -> f64 {
+    tick as f64 / SNAPSHOT_RATE_HZ
 }
 
 /// Скелет с телом (дочерняя сущность бойца или тела на земле).
@@ -199,6 +206,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::torch::TorchPlugin)
         .add_plugins(crate::daylight::DaylightPlugin)
         .add_plugins(crate::civil_client::CivilClientPlugin)
+        .add_plugins(crate::npc_motion::MotionShowcasePlugin)
         .add_plugins(crate::trade_client::TradeClientPlugin)
         .add_plugins((crate::lore_client::LoreClientPlugin, crate::lore_client::DevShotPlugin, crate::medicine_client::MedicineClientPlugin, crate::brewing_client::BrewingClientPlugin, crate::alchemy_fx::AlchemyFxPlugin))
         .add_plugins(crate::smithing_client::SmithingClientPlugin)
@@ -224,6 +232,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins((crate::settings::SettingsPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
         .add_plugins(level::LevelCollidersPlugin)
         .insert_resource(RemoteIndex::default())
+        .init_resource::<crate::npc_motion::SnapClock>()
         .insert_resource(PlayerNames::default())
         .insert_resource(CorpseIndex::default())
         .insert_resource(ArrowIndex::default())
@@ -486,8 +495,10 @@ fn spawn_remote_shield(p: &mut ChildSpawnerCommands, kind: ShieldKind) {
 /// Где левая рука держит щит: поперечная рукоять за умбоном (shields.glb, обратная сторона).
 pub(crate) const SHIELD_GRIP: Vec3 = Vec3::new(0.0, 0.0, -0.012);
 
-fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot) {
+fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSnapshot, server_t: f64) {
     let pos: Vec3 = snap.pos.into();
+    let mut track = crate::npc_motion::Track::default();
+    track.push(server_t, pos, snap.yaw);
     // Облик приходит в первых снимках бойца. Если они потерялись — пока без вещей, оденется со следующим.
     let gear = snap.gear.unwrap_or_default();
     let mut fighter = Fighter::new(snap.weapon, snap.max_hp, snap.shield);
@@ -512,6 +523,7 @@ fn spawn_remote(commands: &mut Commands, index: &mut RemoteIndex, snap: &ActorSn
                 gear,
                 shown_gear: gear,
                 weapon_smooth: None,
+                track,
             },
             Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(snap.yaw)),
             Visibility::default(),
@@ -753,6 +765,7 @@ fn receive_snapshots(
     mut arrows: Query<(&mut ArrowVisual, &mut Transform)>,
     arrow_assets: Res<ArrowAssets>,
     mut applied: Local<Option<(u64, u32)>>,
+    (time, mut snap_clock): (Res<Time>, ResMut<crate::npc_motion::SnapClock>),
 ) {
     let mut latest: Option<Snapshot> = None;
     while let Some(bytes) = client.receive_message(CH_UNRELIABLE) {
@@ -775,6 +788,8 @@ fn receive_snapshots(
         return;
     }
     *applied = Some((my_id, snapshot.tick));
+    let server_t = snapshot_time(snapshot.tick);
+    snap_clock.note(time.elapsed_secs_f64(), server_t);
     let mut seen = Vec::new();
     for a in &snapshot.actors {
         if a.id == my_id {
@@ -788,6 +803,8 @@ fn receive_snapshots(
             Some(mut r) => {
                 r.target_pos = a.pos.into();
                 r.target_yaw = a.yaw;
+                let (p, y) = (r.target_pos, r.target_yaw);
+                r.track.push(server_t, p, y);
                 r.pitch = a.pitch;
                 r.crouching = a.crouching;
                 // Берём действие с сервера, но не откатываем таймер назад внутри того же действия.
@@ -805,7 +822,7 @@ fn receive_snapshots(
                     r.gear = gear;
                 }
             }
-            None if !index.0.contains_key(&a.id) => spawn_remote(&mut commands, &mut index, a),
+            None if !index.0.contains_key(&a.id) => spawn_remote(&mut commands, &mut index, a, server_t),
             None => {}
         }
     }
@@ -1157,7 +1174,7 @@ fn duel_showcase(mut commands: Commands, mut index: ResMut<RemoteIndex>, mut cam
             gear: Some(if kind == ActorKind::Player { gear(shield) } else { Gear::default() }),
             own: None,
         };
-        spawn_remote(&mut commands, &mut index, &snap);
+        spawn_remote(&mut commands, &mut index, &snap, 0.0);
         if let Some(e) = index.0.get(&id) {
             commands.entity(*e).insert(Frozen(action));
         }
@@ -1383,10 +1400,12 @@ fn animate_remote(
     mut blades: Query<(&Blade, &mut MeshMaterial3d<StandardMaterial>)>,
     mut tints: ResMut<rig::BladeTints>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    snap_clock: Res<crate::npc_motion::SnapClock>,
 ) {
     let dt = time.delta_secs();
     let now = time.elapsed_secs();
     let t = 1.0 - (-15.0 * dt).exp();
+    let render_t = snap_clock.render_time(time.elapsed_secs_f64());
     let _ = models;
     for (mut r, mut transform, children, frozen) in &mut remotes {
         // Застывший для снимка боец не живёт по таймеру: иначе замах сам переходит в удар.
@@ -1394,13 +1413,28 @@ fn animate_remote(
             Some(f) => r.fighter.action = f.0,
             None => { r.fighter.tick(dt); }
         }
-        if transform.translation.distance(r.target_pos) > 5.0 {
-            transform.translation = r.target_pos;
-            r.last_pos = r.target_pos;
-        } else {
-            transform.translation = transform.translation.lerp(r.target_pos, t);
+        // Место — между двумя снимками сервера, чуть в прошлом: движение ровное, как на сервере,
+        // без рывков «догнал — ждёт снимка». Без снимков (витрина) — как раньше, догоняя цель.
+        match render_t.and_then(|rt| r.track.sample(rt)) {
+            Some((pos, yaw)) => {
+                if transform.translation.distance(pos) > 5.0 {
+                    r.last_pos = pos;
+                }
+                transform.translation = pos;
+                // Поворот слегка сглаживаем: сервер поворачивает бойца рывками на кадрах ИИ.
+                let k = 1.0 - (-20.0 * dt).exp();
+                transform.rotation = transform.rotation.slerp(Quat::from_rotation_y(yaw), k);
+            }
+            None => {
+                if transform.translation.distance(r.target_pos) > 5.0 {
+                    transform.translation = r.target_pos;
+                    r.last_pos = r.target_pos;
+                } else {
+                    transform.translation = transform.translation.lerp(r.target_pos, t);
+                }
+                transform.rotation = transform.rotation.slerp(Quat::from_rotation_y(r.target_yaw), t);
+            }
         }
-        transform.rotation = transform.rotation.slerp(Quat::from_rotation_y(r.target_yaw), t);
 
         // Шаг: фаза идёт по пройденному пути, назад — в обратную сторону.
         let moved = transform.translation - r.last_pos;
