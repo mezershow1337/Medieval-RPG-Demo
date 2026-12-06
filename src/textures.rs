@@ -34,9 +34,10 @@ impl Plugin for TexturesPlugin {
 /// видеокарта рисует заглушку).
 static MIPS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Сколько картинок и мешей ещё не ушли в видеокарту (экран загрузки ждёт, пока не станет 0).
+/// Сколько картинок и мешей ещё не ушли в видеокарту (экран загрузки ждёт, пока не станет 0),
+/// вместе с текстурами моделей рядом с камерой, чьи крупные уровни ещё подгружаются.
 pub fn mips_pending() -> usize {
-    MIPS_PENDING.load(std::sync::atomic::Ordering::Relaxed) + crate::gpu_upload::uploads_pending()
+    MIPS_PENDING.load(std::sync::atomic::Ordering::Relaxed) + crate::gpu_upload::uploads_pending() + crate::tex_stream::pending()
 }
 
 /// Картинки моделей в работе: задачи пула сжатия и готовые, ждущие своей очереди в видеокарту.

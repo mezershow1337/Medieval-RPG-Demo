@@ -10,8 +10,9 @@ serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 serde_json = "1"
 # Тот же wgpu, что у Bevy, плюс OpenGL: запасной способ рисования для старых видеокарт
-# без Vulkan и DirectX 12 (см. gpu.rs). Сам по себе OpenGL не выбирается.
-wgpu = { version = "30", default-features = false, features = ["gles"] }
+# без Vulkan и DirectX 12 (см. gpu.rs). Сам по себе OpenGL не выбирается. `counters` — счётчики
+# объектов драйвера (буферы, текстуры, конвейеры) для отчёта о памяти (vram_report.rs).
+wgpu = { version = "30", default-features = false, features = ["gles", "counters"] }
 # Сжатие текстур в BC7 при загрузке (tex_compress.rs): кодировщик Intel ISPC, готовые
 # библиотеки для Windows и Linux лежат в самом крейте. Хеш — ключ кэша сжатых текстур.
 intel_tex_2 = "0.5"

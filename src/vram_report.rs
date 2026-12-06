@@ -4,12 +4,16 @@
 //! - сколько видеопамяти выделено через wgpu (Vulkan и DX12) и сколько из неё занято;
 //! - самые крупные группы выделений по меткам (текстуры, буферы мешей, тени, скины);
 //! - текстуры по размеру и формату: сколько их и сколько они весят вместе с мипами;
-//! - сколько мешей, картинок и материалов в основном мире.
+//! - сколько мешей, картинок и материалов в основном мире;
+//! - сколько вариантов шейдеров (конвейеров) собрано и чем они отличаются: каждый вариант
+//!   драйвер компилирует отдельно и держит в оперативной памяти;
+//! - сколько памяти занимает сам процесс.
 //!
 //! Так по файлу от игрока видно, куда уходит видеопамять, если игра упирается в её предел.
 
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::{CachedPipelineState, PipelineCache, PipelineDescriptor};
 use bevy::render::renderer::RenderDevice;
 use bevy::render::texture::GpuImage;
 use bevy::render::{Render, RenderApp, RenderSystems};
@@ -30,6 +34,10 @@ static MAIN_VERTS: AtomicU64 = AtomicU64::new(0);
 static MAIN_IMAGES: AtomicU64 = AtomicU64::new(0);
 static MAIN_MATERIALS: AtomicU64 = AtomicU64::new(0);
 static MAIN_ENTITIES: AtomicU64 = AtomicU64::new(0);
+/// Байт данных мешей и картинок, которые ещё лежат в основном мире (не отданы видеокарте
+/// или нужны и там, и там).
+static MAIN_MESH_BYTES: AtomicU64 = AtomicU64::new(0);
+static MAIN_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl Plugin for VramReportPlugin {
     fn build(&self, app: &mut App) {
@@ -129,9 +137,13 @@ fn count_main(world: &mut World, mut last: Local<Option<Instant>>) {
         // Меши, уже отданные видеокарте (только мир отрисовки), вершин в основном мире не держат.
         let verts: usize = meshes.iter().filter_map(|(_, m)| m.try_attributes().ok()?.next().map(|(_, v)| v.len())).sum();
         MAIN_VERTS.store(verts as u64, Ordering::Relaxed);
+        let bytes: u64 = meshes.iter().filter_map(|(_, m)| mesh_bytes(m)).map(|(b, _)| b).sum();
+        MAIN_MESH_BYTES.store(bytes, Ordering::Relaxed);
     }
     if let Some(images) = world.get_resource::<Assets<Image>>() {
         MAIN_IMAGES.store(images.len() as u64, Ordering::Relaxed);
+        let bytes: u64 = images.iter().filter_map(|(_, i)| i.data.as_ref()).map(|d| d.len() as u64).sum();
+        MAIN_IMAGE_BYTES.store(bytes, Ordering::Relaxed);
     }
     if let Some(m) = world.get_resource::<Assets<StandardMaterial>>() {
         MAIN_MATERIALS.store(m.len() as u64, Ordering::Relaxed);
@@ -314,7 +326,7 @@ fn mb(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0)
 }
 
-fn report(device: Res<RenderDevice>, images: Res<RenderAssets<GpuImage>>, mut last: Local<Option<Instant>>, mut started: Local<Option<Instant>>) {
+fn report(device: Res<RenderDevice>, images: Res<RenderAssets<GpuImage>>, pipelines: Res<PipelineCache>, mut last: Local<Option<Instant>>, mut started: Local<Option<Instant>>) {
     let t0 = *started.get_or_insert_with(Instant::now);
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
         return;
@@ -342,6 +354,10 @@ fn report(device: Res<RenderDevice>, images: Res<RenderAssets<GpuImage>>, mut la
     for ((w, h, l, f), (n, size)) in top.iter().take(14) {
         out += &format!("  {:>8.1} МБ  {n:>5} шт  {w}×{h}×{l} {f}\n", mb(*size));
     }
+    let (n, resident, full) = crate::tex_stream::stats();
+    if n > 0 {
+        out += &format!("Подгрузка текстур моделей: {n} шт, в видеокарте {:.0} МБ из {:.0} МБ полных\n", mb(resident), mb(full));
+    }
     out += &format!(
         "Основной мир: сущностей {}, мешей {} ({} вершин), картинок {}, материалов {}\n",
         MAIN_ENTITIES.load(Ordering::Relaxed),
@@ -350,5 +366,149 @@ fn report(device: Res<RenderDevice>, images: Res<RenderAssets<GpuImage>>, mut la
         MAIN_IMAGES.load(Ordering::Relaxed),
         MAIN_MATERIALS.load(Ordering::Relaxed)
     );
+    out += &format!(
+        "Данные в основном мире: мешей {:.0} МБ, картинок {:.0} МБ\n",
+        mb(MAIN_MESH_BYTES.load(Ordering::Relaxed)),
+        mb(MAIN_IMAGE_BYTES.load(Ordering::Relaxed))
+    );
+    out += &process_memory();
+    out += &heap_summary();
+    out += &counters_summary(device.wgpu_device());
+    out += &pipeline_summary(&pipelines);
     write(&out);
+    timeline(t0.elapsed().as_secs_f32(), device.wgpu_device(), &pipelines);
+}
+
+/// Живая куча Rust по размерам кусков.
+fn heap_summary() -> String {
+    if !crate::alloc_stats::enabled() {
+        return String::new();
+    }
+    let snap = crate::alloc_stats::snapshot();
+    let total: i64 = snap.iter().map(|c| c.0).sum();
+    let mut out = format!("Куча игры (Rust): живых {:.0} МБ;", total as f64 / (1024.0 * 1024.0));
+    for (c, (bytes, n)) in snap.iter().enumerate() {
+        out += &format!(" {} — {:.0} МБ ({n} шт);", crate::alloc_stats::class_name(c), *bytes as f64 / (1024.0 * 1024.0));
+    }
+    out + "\n"
+}
+
+/// Счётчики объектов wgpu: сколько буферов, текстур, групп привязок, конвейеров у драйвера.
+fn counters_summary(device: &wgpu::Device) -> String {
+    let c = device.get_internal_counters().hal;
+    format!(
+        "Объекты драйвера: буферов {} ({:.0} МБ), текстур {} ({:.0} МБ), видов {}, групп привязок {}, конвейеров {}+{}, \
+         кодировщиков команд {}, модулей шейдеров {}, выделений памяти {}\n",
+        c.buffers.read(),
+        c.buffer_memory.read() as f64 / (1024.0 * 1024.0),
+        c.textures.read(),
+        c.texture_memory.read() as f64 / (1024.0 * 1024.0),
+        c.texture_views.read(),
+        c.bind_groups.read(),
+        c.render_pipelines.read(),
+        c.compute_pipelines.read(),
+        c.command_encoders.read(),
+        c.shader_modules.read(),
+        c.memory_allocations.read()
+    )
+}
+
+/// Короткая строка раз в 5 с в `mem.txt`: по ней видно, что растёт вместе с памятью процесса.
+fn timeline(t: f32, device: &wgpu::Device, pipelines: &PipelineCache) {
+    let path = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("mem.txt")));
+    let Some(path) = path else { return };
+    let first = !path.exists();
+    let m = crate::mem_stats::process();
+    let heap: i64 = crate::alloc_stats::snapshot().iter().map(|c| c.0).sum();
+    let c = device.get_internal_counters().hal;
+    let (n_ok, n_wait) = pipelines.pipelines().fold((0, 0), |(ok, w), p| match p.state {
+        CachedPipelineState::Ok(_) => (ok + 1, w),
+        _ => (ok, w + 1),
+    });
+    let gpu = device.generate_allocator_report().map_or(0, |r| r.total_allocated_bytes);
+    let mut line = String::new();
+    if first {
+        line += "t_с\tрабочий_МБ\tчастная_МБ\tкуча_МБ\tвидеопамять_МБ\tбуферов\tбуфер_МБ\tтекстур\tтекстур_МБ\tвидов\tгрупп_привязок\t\
+                 конвейеров\tв_работе\tкодировщиков\tвыделений\tсущностей\tмеши_осн_МБ\tкартинки_осн_МБ\tподгрузка_МБ\n";
+    }
+    line += &format!(
+        "{t:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{}\t{:.0}\t{}\t{:.0}\t{}\t{}\t{n_ok}\t{n_wait}\t{}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\n",
+        m.as_ref().map_or(0.0, |m| mb(m.working_set)),
+        m.as_ref().map_or(0.0, |m| mb(m.private)),
+        heap as f64 / (1024.0 * 1024.0),
+        mb(gpu),
+        c.buffers.read(),
+        c.buffer_memory.read() as f64 / (1024.0 * 1024.0),
+        c.textures.read(),
+        c.texture_memory.read() as f64 / (1024.0 * 1024.0),
+        c.texture_views.read(),
+        c.bind_groups.read(),
+        c.command_encoders.read(),
+        c.memory_allocations.read(),
+        MAIN_ENTITIES.load(Ordering::Relaxed),
+        mb(MAIN_MESH_BYTES.load(Ordering::Relaxed)),
+        mb(MAIN_IMAGE_BYTES.load(Ordering::Relaxed)),
+        mb(crate::tex_stream::stats().1),
+    );
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Память процесса: рабочий набор и частная (выделенная) память.
+fn process_memory() -> String {
+    match crate::mem_stats::process() {
+        Some(m) => format!("Процесс: рабочий набор {:.0} МБ, частная память {:.0} МБ\n", mb(m.working_set), mb(m.private)),
+        None => String::new(),
+    }
+}
+
+/// Варианты шейдеров: сколько собрано и в работе, по меткам, и какие определения их делят.
+fn pipeline_summary(cache: &PipelineCache) -> String {
+    let (mut ok, mut waiting, mut failed) = (0u32, 0u32, 0u32);
+    let mut by_label: HashMap<String, u32> = HashMap::new();
+    let mut defs: HashMap<String, u32> = HashMap::new();
+    let mut render = 0u32;
+    for p in cache.pipelines() {
+        match &p.state {
+            CachedPipelineState::Ok(_) => ok += 1,
+            CachedPipelineState::Err(_) => failed += 1,
+            _ => waiting += 1,
+        }
+        let PipelineDescriptor::RenderPipelineDescriptor(d) = &p.descriptor else { continue };
+        render += 1;
+        let shader = |h: &Handle<Shader>| h.path().map(|p| p.to_string()).unwrap_or_else(|| format!("{:?}", h.id()));
+        let frag = d.fragment.as_ref().map_or_else(|| "без фрагментного".to_string(), |f| shader(&f.shader));
+        let attrs: usize = d.vertex.buffers.iter().map(|b| b.attributes.len()).sum();
+        let label = d.label.as_deref().unwrap_or("?");
+        *by_label.entry(format!("{label} | {frag} | атрибутов {attrs}")).or_default() += 1;
+        let frag_defs = d.fragment.iter().flat_map(|f| f.shader_defs.iter());
+        let mut seen = std::collections::HashSet::new();
+        for def in d.vertex.shader_defs.iter().chain(frag_defs) {
+            let name = match def {
+                bevy::shader::ShaderDefVal::Bool(n, v) => format!("{n}={v}"),
+                bevy::shader::ShaderDefVal::Int(n, v) => format!("{n}={v}"),
+                bevy::shader::ShaderDefVal::UInt(n, v) => format!("{n}={v}"),
+            };
+            if seen.insert(name.clone()) {
+                *defs.entry(name).or_default() += 1;
+            }
+        }
+    }
+    let mut out = format!("Конвейеры (варианты шейдеров): готово {ok}, в работе {waiting}, с ошибкой {failed}; для отрисовки {render}\n");
+    let mut top: Vec<_> = by_label.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1));
+    for (label, n) in top.iter().take(30) {
+        out += &format!("  {n:>5}  {label}\n");
+    }
+    // Определения, которые есть не у всех: они и множат варианты.
+    let mut split: Vec<_> = defs.into_iter().filter(|(_, n)| *n < render).collect();
+    split.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out += "  определения (сколько вариантов с ним):";
+    for (name, n) in split.iter().take(80) {
+        out += &format!(" {name}:{n}");
+    }
+    out += "\n";
+    out
 }

@@ -12,7 +12,9 @@
 //!   потоков столько же, сколько ядер, — в памяти одновременно лишь несколько несжатых
 //!   картинок, сколько бы их ни грузилось;
 //! - готовая текстура уходит в видеокарту без копии в оперативной памяти и порциями (см.
-//!   `gpu_upload`), с учётом настройки «Текстуры» (лишние верхние мип-уровни не грузятся).
+//!   `gpu_upload`), с учётом настройки «Текстуры» (лишние верхние мип-уровни не грузятся);
+//! - крупные уровни текстур моделей подгружаются по расстоянию до камеры (`tex_stream`): сразу
+//!   грузятся уровни до 512, с диска читается лишь их часть файла кэша.
 //!
 //! Карта нормалей — по имени файла (`…_n.mtex.*`): у неё мип-уровни с перенормировкой.
 
@@ -46,23 +48,44 @@ pub fn is_normal_map(path: &str) -> bool {
 /// Из сжатых байтов файла — готовая текстура: из кэша или распаковка, мип-уровни и BC7.
 /// `ext` — "jpg" или "png".
 pub fn build_texture(bytes: &[u8], ext: &str, srgb: bool, normal: bool) -> Result<Image, ModelTextureError> {
+    load_texture(bytes, ext, srgb, normal, false).map(|(img, _)| img)
+}
+
+/// Как [`build_texture`], а при `stream` (текстура подгружается по расстоянию, см. `tex_stream`)
+/// — только уровни не крупнее [`crate::tex_stream::START`] и сведения для подгрузки остальных из
+/// кэша. Без файла в кэше (диск полон, кэш выключен) подгрузки нет: текстура целиком.
+pub fn load_texture(bytes: &[u8], ext: &str, srgb: bool, normal: bool, stream: bool) -> Result<(Image, Option<crate::tex_stream::StreamInfo>), ModelTextureError> {
     let bc = crate::tex_compress::enabled();
     let q = crate::tex_compress::quality();
     let key = bc.then(|| crate::tex_compress::key(&[bytes], &format!("mtex|{ext}|{srgb}|n{normal}|q{q:?}")));
-    if let Some(c) = key.and_then(crate::tex_compress::load) {
-        return Ok(c.into_image());
+    if let Some(k) = key {
+        if stream {
+            if let Some(t) = crate::tex_compress::load_tail(k, crate::tex_stream::START) {
+                let info = crate::tex_stream::StreamInfo::new(k, t.full_width, t.full_height);
+                return Ok((t.cached.into_image(), info));
+            }
+        } else if let Some(c) = crate::tex_compress::load(k) {
+            return Ok((c.into_image(), None));
+        }
     }
     let img = Image::from_buffer(bytes, ImageType::Extension(ext), CompressedImageFormats::NONE, srgb, ImageSampler::Default, RenderAssetUsages::RENDER_WORLD).map_err(|e| ModelTextureError(format!("не читается: {e}")))?;
     let format = if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm };
     let mut img = if img.texture_descriptor.format == format { img } else { img.convert(format).ok_or_else(|| ModelTextureError(format!("формат {:?} не переводится в RGBA8", img.texture_descriptor.format)))? };
     crate::textures::generate_mips(&mut img, normal);
+    let mut info = None;
     if let Some(k) = key
         && crate::tex_compress::compress(&mut img, q)
+        && crate::tex_compress::store(k, &img)
+        && stream
     {
-        crate::tex_compress::store(k, &img);
+        let size = img.texture_descriptor.size;
+        info = crate::tex_stream::StreamInfo::new(k, size.width, size.height);
+        if info.is_some() {
+            crate::textures::cap_size(&mut img, crate::tex_stream::START);
+        }
     }
     img.asset_usage = RenderAssetUsages::RENDER_WORLD;
-    Ok(img)
+    Ok((img, info))
 }
 
 impl AssetLoader for ModelTextureLoader {
@@ -80,9 +103,14 @@ impl AssetLoader for ModelTextureLoader {
         let normal = is_normal_map(&path);
         let srgb = settings.is_srgb && !normal;
         let repeat = !matches!(&settings.sampler, ImageSampler::Descriptor(d) if d.address_mode_u == ImageAddressMode::ClampToEdge);
-        let task = crate::tex_compress::pool().spawn(async move { build_texture(&bytes, ext, srgb, normal) });
-        let mut img = task.await.map_err(|e| ModelTextureError(format!("{path}: {e}")))?;
-        crate::textures::cap_size(&mut img, crate::textures::texture_cap());
+        let stream = crate::tex_stream::enabled();
+        let task = crate::tex_compress::pool().spawn(async move { load_texture(&bytes, ext, srgb, normal, stream) });
+        let (mut img, info) = task.await.map_err(|e| ModelTextureError(format!("{path}: {e}")))?;
+        match info {
+            // Крупные уровни подгрузит tex_stream, когда модель окажется близко к камере.
+            Some(info) => crate::tex_stream::register(&path, info),
+            None => crate::textures::cap_size(&mut img, crate::textures::texture_cap()),
+        }
         img.sampler = crate::textures::quality_sampler(repeat);
         img.asset_usage = RenderAssetUsages::RENDER_WORLD;
         Ok(img)

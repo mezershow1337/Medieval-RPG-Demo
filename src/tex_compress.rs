@@ -11,7 +11,10 @@
 //! Сжимаем при загрузке кодировщиком Intel ISPC (`intel_tex_2`: SSE4/AVX2, десятки мегапикселей
 //! в секунду на поток) в своём пуле потоков с пониженным приоритетом — кадрам игры он не мешает.
 //! Результат кладём в кэш на диске (см. [`cache_dir`]): со второго запуска готовая сжатая
-//! текстура читается с диска, без мип-уровней и сжатия. Кэш сам удаляет старое сверх 4 ГБ.
+//! текстура читается с диска, без мип-уровней и сжатия. Кэш сам удаляет старое сверх 10 ГБ
+//! (все текстуры игры в 2048 — около 6,5 ГБ). Уровни лежат в файле подряд, от крупного к
+//! мелкому, поэтому младшие уровни читаются отдельно ([`load_tail`]) — так подгружает текстуры
+//! моделей `tex_stream`.
 //!
 //! Видеокарта без BC (редкие старые, OpenGL без расширений) получает текстуры без сжатия,
 //! как раньше, с прежними пределами размера (см. [`crate::textures::texture_cap`]).
@@ -28,8 +31,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// Версия сжатия и мип-уровней: сменилась — старый кэш не подходит (у ключа другой «соль»).
 const PIPELINE_VERSION: u32 = 1;
 /// Предел кэша на диске; сверх него удаляются давно не нужные файлы до [`CACHE_KEEP`].
-const CACHE_LIMIT: u64 = 4 << 30;
-const CACHE_KEEP: u64 = 3 << 30;
+/// Все текстуры игры в 2048 с мип-уровнями — около 6,5 ГБ на одно качество сжатия: при
+/// меньшем пределе кэш вытеснял бы сам себя и при каждом запуске часть текстур сжималась заново.
+const CACHE_LIMIT: u64 = 10 << 30;
+const CACHE_KEEP: u64 = 8 << 30;
 
 static SUPPORT: AtomicU8 = AtomicU8::new(0);
 
@@ -262,13 +267,18 @@ pub fn load(k: Key) -> Option<Cached> {
     let path = entry(k)?;
     let bytes = std::fs::read(&path).ok()?;
     let c = parse(&bytes)?;
-    if let Ok(f) = std::fs::File::options().write(true).open(&path) {
-        let _ = f.set_modified(std::time::SystemTime::now());
-    }
+    touch(&path);
     Some(c)
 }
 
-fn parse(bytes: &[u8]) -> Option<Cached> {
+fn touch(path: &Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Заголовок файла кэша: формат, ширина, высота, слои, мип-уровни.
+fn parse_header(bytes: &[u8]) -> Option<(TextureFormat, u32, u32, u32, u32)> {
     if bytes.len() < HEADER || &bytes[..8] != MAGIC {
         return None;
     }
@@ -282,22 +292,68 @@ fn parse(bytes: &[u8]) -> Option<Cached> {
     if w == 0 || h == 0 || layers == 0 || levels == 0 || levels > 16 {
         return None;
     }
-    let per_layer: usize = (0..levels).map(|l| bc7_level_bytes((w >> l).max(1), (h >> l).max(1))).sum();
-    if bytes.len() != HEADER + per_layer * layers as usize {
+    Some((format, w, h, layers, levels))
+}
+
+fn chain_bytes(w: u32, h: u32, levels: std::ops::Range<u32>) -> usize {
+    levels.map(|l| bc7_level_bytes((w >> l).max(1), (h >> l).max(1))).sum()
+}
+
+fn parse(bytes: &[u8]) -> Option<Cached> {
+    let (format, w, h, layers, levels) = parse_header(bytes)?;
+    if bytes.len() != HEADER + chain_bytes(w, h, 0..levels) * layers as usize {
         return None;
     }
     Some(Cached { format, size: Extent3d { width: w, height: h, depth_or_array_layers: layers }, levels, data: bytes[HEADER..].to_vec() })
 }
 
+/// Младшие уровни текстуры из кэша и полный размер, который лежит в файле.
+pub struct Tail {
+    /// Уровни, начиная с первого, у которого большая сторона не больше запрошенной.
+    pub cached: Cached,
+    pub full_width: u32,
+    pub full_height: u32,
+    pub full_levels: u32,
+}
+
+/// Из кэша — только уровни, у которых большая сторона не больше `max_side` (0 — все): с диска
+/// читается лишь эта часть файла. Только для текстур в один слой (модели).
+pub fn load_tail(k: Key, max_side: u32) -> Option<Tail> {
+    let path = entry(k)?;
+    let t = load_tail_from(&path, max_side)?;
+    touch(&path);
+    Some(t)
+}
+
+fn load_tail_from(path: &Path, max_side: u32) -> Option<Tail> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; HEADER];
+    f.read_exact(&mut head).ok()?;
+    let (format, w, h, layers, levels) = parse_header(&head)?;
+    if layers != 1 || f.metadata().ok()?.len() != (HEADER + chain_bytes(w, h, 0..levels)) as u64 {
+        return None;
+    }
+    let mut skip = 0;
+    while max_side > 0 && skip + 1 < levels && (w >> skip).max(h >> skip) > max_side {
+        skip += 1;
+    }
+    f.seek(SeekFrom::Start((HEADER + chain_bytes(w, h, 0..skip)) as u64)).ok()?;
+    let mut data = vec![0u8; chain_bytes(w, h, skip..levels)];
+    f.read_exact(&mut data).ok()?;
+    let size = Extent3d { width: (w >> skip).max(1), height: (h >> skip).max(1), depth_or_array_layers: 1 };
+    Some(Tail { cached: Cached { format, size, levels: levels - skip, data }, full_width: w, full_height: h, full_levels: levels })
+}
+
 /// Положить сжатую (BC7) текстуру в кэш. Пишем во временный файл и переименовываем — при
-/// обрыве на диске не останется половины файла.
-pub fn store(k: Key, img: &Image) {
-    let Some(path) = entry(k) else { return };
-    let Some(data) = img.data.as_ref() else { return };
+/// обрыве на диске не останется половины файла. `true` — файл на месте.
+pub fn store(k: Key, img: &Image) -> bool {
+    let Some(path) = entry(k) else { return false };
+    let Some(data) = img.data.as_ref() else { return false };
     let fmt = match img.texture_descriptor.format {
         TextureFormat::Bc7RgbaUnormSrgb => 0u32,
         TextureFormat::Bc7RgbaUnorm => 1,
-        _ => return,
+        _ => return false,
     };
     let size = img.texture_descriptor.size;
     let mut bytes = Vec::with_capacity(HEADER + data.len());
@@ -306,14 +362,22 @@ pub fn store(k: Key, img: &Image) {
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     bytes.extend_from_slice(data);
-    let Some(dir) = path.parent() else { return };
+    let Some(dir) = path.parent() else { return false };
     if std::fs::create_dir_all(dir).is_err() {
-        return;
+        return false;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+    // У каждого потока свой временный файл: одну текстуру могут сжимать два потока сразу.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("tmp{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::write(&tmp, &bytes).is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return false;
     }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return path.exists();
+    }
+    true
 }
 
 /// Кэш больше предела — удаляем самые давно нужные файлы.
@@ -450,6 +514,19 @@ mod tests {
         assert_eq!(c.levels, 5);
         assert_eq!(c.data, *img.data.as_ref().unwrap());
         assert!(parse(&bytes[..bytes.len() - 1]).is_none(), "обрезанный файл не принимается");
+        // Младшие уровни: с 4×4 (третий уровень из пяти) — ровно хвост цепочки.
+        let t = load_tail_from(&path, 4).expect("хвост читается");
+        assert_eq!((t.full_width, t.full_height, t.full_levels), (16, 16, 5));
+        assert_eq!((t.cached.size.width, t.cached.size.height, t.cached.levels), (4, 4, 3));
+        let skip = bc7_level_bytes(16, 16) + bc7_level_bytes(8, 8);
+        assert_eq!(t.cached.data, img.data.as_ref().unwrap()[skip..]);
+        // Без предела — вся цепочка; предел меньше самого мелкого уровня — последний уровень.
+        assert_eq!(load_tail_from(&path, 0).unwrap().cached.data, *img.data.as_ref().unwrap());
+        assert_eq!(load_tail_from(&path, 0).unwrap().cached.levels, 5);
+        let last = load_tail_from(&path, 0).map(|_| load_tail_from(&path, 1).unwrap().cached).unwrap();
+        assert_eq!((last.size.width, last.levels), (1, 1));
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(load_tail_from(&path, 4).is_none(), "обрезанный файл не принимается");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
