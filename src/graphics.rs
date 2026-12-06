@@ -451,6 +451,7 @@ pub type SurfaceMaterial = ExtendedMaterial<StandardMaterial, SurfaceExt>;
 
 /// Параметры поверхности (см. shaders/surface.wesl): процедурный узор + фотоматериал.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
+#[bind_group_data(SurfaceKey)]
 pub struct SurfaceExt {
     /// Второй цвет: шов кладки, волокна дерева, тёмная плитка и т. п.
     #[uniform(100)]
@@ -506,6 +507,81 @@ pub struct SurfaceExt {
     pub road_b: Vec4,
 }
 
+/// Какая ветка surface.wesl нужна материалу: шейдер собирается отдельным вариантом на каждую
+/// (определения SURF_*), и в вариант попадает только своя ветка. Единый шейдер на все виды
+/// поверхностей выходил в 135 тыс. инструкций на все 256 регистров: у драйвера AMD (RX 580)
+/// его сборка не заканчивалась и съедала память, пока игра не падала, а где собирался — шёл
+/// с одной волной на блок видеокарты (медленно). Вид считается из тех же полей, по которым
+/// ветвится шейдер, поэтому картинка та же; поменяли поля — вид пересчитается.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SurfaceKey {
+    pub kind: SurfaceKind,
+    /// Дальняя земля (`far.x` > 0,5): её свет, дымка и обрезка под старой картой.
+    pub far: bool,
+}
+
+/// Узоры по развёртке (`uv_kind` в surface.wesl).
+const UV_KINDS: [i32; 10] = [5, 6, 7, 8, 9, 12, 20, 21, 22, 33];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SurfaceKind {
+    /// Процедурный узор (без фото или мозаика).
+    Procedural,
+    /// Узоры по развёртке: знамя, черепица, солома, брёвна, завеса, металл, вода, угли, икона.
+    Uv,
+    /// Фотоматериал: кладка, штукатурка, дерево, плиты, полотно, керамика, ковёр.
+    Photo,
+    /// Рельеф с фото у города (трава, земля, скала, дороги, берег, дно).
+    Terrain,
+    /// Дальняя земля вблизи: рельеф с фото и горы.
+    FarNear,
+    /// Дальняя земля вдали: средние цвета слоёв и горы.
+    FarPlain,
+}
+
+impl From<&SurfaceExt> for SurfaceKey {
+    fn from(m: &SurfaceExt) -> Self {
+        // Ровно те же условия, что в surface.wesl (`uv_kind`, `photo_kind`, `surface.far.x`).
+        let kind = (m.params.x + 0.5) as i32;
+        let uv = UV_KINDS.contains(&kind);
+        let photo = !uv && m.photo.x >= 0.0 && kind != 17;
+        let far = m.far.x;
+        let kind = if uv {
+            SurfaceKind::Uv
+        } else if !photo {
+            SurfaceKind::Procedural
+        } else if kind != 19 {
+            SurfaceKind::Photo
+        } else if far < 0.5 {
+            SurfaceKind::Terrain
+        } else if far < 1.5 {
+            SurfaceKind::FarNear
+        } else {
+            SurfaceKind::FarPlain
+        };
+        SurfaceKey { kind, far: far > 0.5 }
+    }
+}
+
+impl SurfaceKey {
+    /// Определения для варианта surface.wesl.
+    fn shader_defs(self) -> Vec<bevy::shader::ShaderDefVal> {
+        let kind = match self.kind {
+            SurfaceKind::Procedural => "SURF_PROC",
+            SurfaceKind::Uv => "SURF_UV",
+            SurfaceKind::Photo => "SURF_PHOTO",
+            SurfaceKind::Terrain => "SURF_TERRAIN",
+            SurfaceKind::FarNear => "SURF_FAR1",
+            SurfaceKind::FarPlain => "SURF_FAR2",
+        };
+        let mut defs = vec!["SURF_SPLIT".into(), kind.into()];
+        if self.far {
+            defs.push("SURF_FARX".into());
+        }
+        defs
+    }
+}
+
 impl MaterialExtension for SurfaceExt {
     fn vertex_shader() -> ShaderRef {
         "embedded://medieval_rpg/shaders/surface_vertex.wesl".into()
@@ -515,6 +591,20 @@ impl MaterialExtension for SurfaceExt {
     }
     fn fragment_shader() -> ShaderRef {
         "embedded://medieval_rpg/shaders/surface.wesl".into()
+    }
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        // Только основной проход: в предпроходе и тенях фрагментный шейдер свой, Bevy.
+        if let Some(fragment) = descriptor.fragment.as_mut()
+            && !fragment.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE"))
+        {
+            fragment.shader_defs.extend(key.bind_group_data.shader_defs());
+        }
+        Ok(())
     }
 }
 
@@ -1324,6 +1414,33 @@ fn attach_sky_light(mut commands: Commands, env: Option<Res<crate::sky::SkyEnvir
 #[cfg(test)]
 mod tests {
     use crate::surface_layers::*;
+
+    /// Вариант шейдера выбирается по тем же условиям, что и ветка в surface.wesl.
+    #[test]
+    fn surface_variant_matches_shader() {
+        use super::{SurfaceExt, SurfaceKey, SurfaceKind};
+        let src = include_str!("shaders/surface.wesl");
+        let line = src.lines().map(str::trim).find(|l| l.starts_with("let uv_kind")).expect("uv_kind в surface.wesl");
+        let mut kinds: Vec<i32> = line.split("kind ==").skip(1).map(|t| t.trim().trim_end_matches(';').split_whitespace().next().unwrap().parse().unwrap()).collect();
+        kinds.sort();
+        assert_eq!(kinds, super::UV_KINDS.to_vec());
+        let key = |kind: f32, photo: f32, far: f32| {
+            let mut m = SurfaceExt::default();
+            m.params.x = kind;
+            m.photo.x = photo;
+            m.far.x = far;
+            SurfaceKey::from(&m)
+        };
+        assert_eq!(key(5.0, 3.0, 0.0), SurfaceKey { kind: SurfaceKind::Uv, far: false });
+        assert_eq!(key(0.0, -1.0, 0.0).kind, SurfaceKind::Procedural);
+        assert_eq!(key(0.0, 3.0, 0.0).kind, SurfaceKind::Photo);
+        assert_eq!(key(17.0, 3.0, 0.0).kind, SurfaceKind::Procedural);
+        assert_eq!(key(19.0, 0.0, 0.0), SurfaceKey { kind: SurfaceKind::Terrain, far: false });
+        assert_eq!(key(19.0, 0.0, 1.0), SurfaceKey { kind: SurfaceKind::FarNear, far: true });
+        assert_eq!(key(19.0, 0.0, 2.0), SurfaceKey { kind: SurfaceKind::FarPlain, far: true });
+        let defs: Vec<String> = key(19.0, 0.0, 2.0).shader_defs().into_iter().map(|d| format!("{d:?}")).collect();
+        assert!(defs.iter().any(|d| d.contains("\"SURF_FAR2\"")) && defs.iter().any(|d| d.contains("\"SURF_FARX\"")) && defs.iter().any(|d| d.contains("\"SURF_SPLIT\"")), "{defs:?}");
+    }
 
     /// Шейдер рельефа берёт почву и гальку по номерам слоёв напрямую.
     #[test]

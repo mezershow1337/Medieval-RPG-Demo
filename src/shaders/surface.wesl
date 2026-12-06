@@ -258,21 +258,26 @@ fn photo_top(layer: i32, inv: f32, wp: vec3<f32>, n: vec3<f32>, relief: f32, sy:
     let gate = pom_gate;
     let grid = layer_has_grid(layer);
     let k = select(smoothstep(0.35, 0.65, fbm(wp.xz * 0.11)), 0.0, grid);
-    pom_gate = gate * (1.0 - k);
-    let a = photo_plane(layer, vec2<f32>(wp.x, -wp.z * sy) * inv, vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, sy), n, relief, inv);
-    pom_gate = gate * k;
     let r = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
-    let q = r * vec2<f32>(wp.x, -wp.z * sy) * inv * 0.61 + vec2<f32>(0.37, 0.71);
     let tb = r * vec2<f32>(1.0, 0.0);
     let bb = r * vec2<f32>(0.0, 1.0);
-    let b = photo_plane(layer, q, vec3<f32>(tb.x, 0.0, -tb.y * sy), vec3<f32>(bb.x, 0.0, -bb.y * sy), n, relief, inv * 0.61);
-    pom_gate = gate;
     // Обе выборки читаются всегда (номер слоя зависит от нормали — ветвиться по нему нельзя),
-    // у слоёв с рисунком просто берём только первую.
+    // у слоёв с рисунком просто берём только первую. Выборки — в цикле, а не двумя вызовами:
+    // `photo_plane` с рельефом большая, и каждая её копия раздувала шейдер (см. `n_oct`).
     var o: Photo;
-    o.albedo = mix(a.albedo, b.albedo, k);
-    o.n = mix(a.n, b.n, k);
-    o.rough = mix(a.rough, b.rough, k);
+    for (var i = 0; i < n_two; i++) {
+        let second = i == 1;
+        let wt = select(1.0 - k, k, second);
+        pom_gate = gate * wt;
+        let uv = select(vec2<f32>(wp.x, -wp.z * sy) * inv, r * vec2<f32>(wp.x, -wp.z * sy) * inv * 0.61 + vec2<f32>(0.37, 0.71), second);
+        let t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(tb.x, 0.0, -tb.y * sy), second);
+        let b = select(vec3<f32>(0.0, 0.0, sy), vec3<f32>(bb.x, 0.0, -bb.y * sy), second);
+        let p = photo_plane(layer, uv, t, b, n, relief, select(inv, inv * 0.61, second));
+        o.albedo += p.albedo * wt;
+        o.n += p.n * wt;
+        o.rough += p.rough * wt;
+    }
+    pom_gate = gate;
     return o;
 }
 
@@ -285,21 +290,55 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
     let sx = select(-1.0, 1.0, n.x >= 0.0);
     let sy = select(-1.0, 1.0, n.y >= 0.0);
     let sz = select(-1.0, 1.0, n.z >= 0.0);
-    // Картинка «вверх» — мировой +Y на стенах; v в текстуре растёт вниз, отсюда минус.
-    // Рельеф считаем только для проекций, которые здесь действительно видны.
-    pom_gate = smoothstep(0.1, 0.4, w.x);
-    let px = photo_plane(side, vec2<f32>(-wp.z * sx, -wp.y) * inv_side, vec3<f32>(0.0, 0.0, -sx), vec3<f32>(0.0, 1.0, 0.0), n, relief, inv_side);
-    pom_gate = smoothstep(0.1, 0.4, w.z);
-    let pz = photo_plane(side, vec2<f32>(wp.x * sz, -wp.y) * inv_side, vec3<f32>(sz, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), n, relief, inv_side);
-    pom_gate = smoothstep(0.1, 0.4, w.y);
+    // Сверху — как в `photo_top`: обычная выборка и повёрнутая крупнее, смешанные по шуму.
     let layer = select(side, top, n.y > 0.0);
     let inv = select(inv_side, inv_top, n.y > 0.0);
-    let py = photo_top(layer, inv, wp, n, relief, sy);
-    pom_gate = 1.0;
+    let k = select(smoothstep(0.35, 0.65, fbm(wp.xz * 0.11)), 0.0, layer_has_grid(layer));
+    let r = mat2x2<f32>(0.8, 0.6, -0.6, 0.8);
+    let tb = r * vec2<f32>(1.0, 0.0);
+    let bb = r * vec2<f32>(0.0, 1.0);
+    // Четыре выборки одним циклом (одна копия `photo_plane` вместо четырёх, см. `n_oct`):
+    // 0 — стена по x, 1 — стена по z, 2 и 3 — сверху. Картинка «вверх» — мировой +Y на стенах;
+    // v в текстуре растёт вниз, отсюда минус. Рельеф считаем только для проекций, которые
+    // здесь действительно видны (вес проекции — в `pom_gate`).
     var o: Photo;
-    o.albedo = px.albedo * w.x + py.albedo * w.y + pz.albedo * w.z;
-    o.n = normalize(px.n * w.x + py.n * w.y + pz.n * w.z);
-    o.rough = px.rough * w.x + py.rough * w.y + pz.rough * w.z;
+    for (var i = 0; i < n_four; i++) {
+        var lay = side;
+        var uv = vec2<f32>(-wp.z * sx, -wp.y) * inv_side;
+        var t = vec3<f32>(0.0, 0.0, -sx);
+        var b = vec3<f32>(0.0, 1.0, 0.0);
+        var sc = inv_side;
+        var wt = w.x;
+        pom_gate = smoothstep(0.1, 0.4, w.x);
+        if i == 1 {
+            uv = vec2<f32>(wp.x * sz, -wp.y) * inv_side;
+            t = vec3<f32>(sz, 0.0, 0.0);
+            wt = w.z;
+            pom_gate = smoothstep(0.1, 0.4, w.z);
+        } else if i == 2 {
+            lay = layer;
+            uv = vec2<f32>(wp.x, -wp.z * sy) * inv;
+            t = vec3<f32>(1.0, 0.0, 0.0);
+            b = vec3<f32>(0.0, 0.0, sy);
+            sc = inv;
+            wt = w.y * (1.0 - k);
+            pom_gate = smoothstep(0.1, 0.4, w.y) * (1.0 - k);
+        } else if i == 3 {
+            lay = layer;
+            uv = r * vec2<f32>(wp.x, -wp.z * sy) * inv * 0.61 + vec2<f32>(0.37, 0.71);
+            t = vec3<f32>(tb.x, 0.0, -tb.y * sy);
+            b = vec3<f32>(bb.x, 0.0, -bb.y * sy);
+            sc = inv * 0.61;
+            wt = w.y * k;
+            pom_gate = smoothstep(0.1, 0.4, w.y) * k;
+        }
+        let p = photo_plane(lay, uv, t, b, n, relief, sc);
+        o.albedo += p.albedo * wt;
+        o.n += p.n * wt;
+        o.rough += p.rough * wt;
+    }
+    pom_gate = 1.0;
+    o.n = normalize(o.n);
     return o;
 }
 
@@ -307,6 +346,26 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
 fn retint(albedo: vec3<f32>, mean: vec3<f32>, target_c: vec3<f32>, amount: f32) -> vec3<f32> {
     let recolored = albedo * target_c / max(mean, vec3<f32>(0.01));
     return mix(albedo, recolored, amount);
+}
+
+// ---------- счётчики циклов ----------
+// Число октав шума, соседей у ячеек Вороного и выборок фото берём не литералом, а из этих
+// переменных (`init_loops` в начале фрагментного шейдера). С литералом компилятор видеокарты
+// разворачивает цикл в каждом месте вызова — у `fbm` их больше сотни, — и шейдер раздувался
+// до 135 тыс. инструкций на все 256 регистров: у драйвера AMD (RX 580) его сборка не
+// заканчивалась и съедала память, пока игра не падала. Значения те же, что были литералами;
+// условие `off` никогда не выполняется — просто компилятор не может вычислить его заранее.
+var<private> n_oct: i32;
+var<private> n_vor: i32;
+var<private> n_two: i32;
+var<private> n_four: i32;
+
+fn init_loops() {
+    let off = surface.road_b.w < -1.0e30;
+    n_oct = select(4, 0, off);
+    n_vor = select(1, 0, off);
+    n_two = select(2, 0, off);
+    n_four = select(4, 0, off);
 }
 
 // ---------- шум ----------
@@ -337,7 +396,7 @@ fn fbm(p: vec2<f32>) -> f32 {
     var v = 0.0;
     var a = 0.5;
     var q = p;
-    for (var i = 0; i < 4; i++) {
+    for (var i = 0; i < n_oct; i++) {
         v += a * vnoise(q);
         q = q * 2.03 + vec2<f32>(1.7, 9.2);
         a *= 0.5;
@@ -394,8 +453,8 @@ fn voronoi(p: vec2<f32>) -> vec3<f32> {
     var d1 = 8.0;
     var d2 = 8.0;
     var id = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
+    for (var y = -n_vor; y <= n_vor; y++) {
+        for (var x = -n_vor; x <= n_vor; x++) {
             let g = vec2<f32>(f32(x), f32(y));
             let o = hash22(i + g) * 0.8 + 0.1;
             let r = g + o - f;
@@ -1033,6 +1092,7 @@ fn fragment(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
+    init_loops();
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     let kind = i32(surface.params.x + 0.5);
     let variation = surface.params.z;
@@ -1041,7 +1101,7 @@ fn fragment(
     let grime_amount = surface.params2.y;
     let glow = surface.params2.z;
     let wp = in.world_position.xyz;
-@if(VERTEX_UVS_A) {
+@if(VERTEX_UVS_A && (!SURF_SPLIT || SURF_FARX)) {
     // Дальняя земля, ушедшая под землю старой карты (surface_vertex.wesl): её закрывает ближняя
     // земля, и считать её незачем — а с `discard` в шейдере видеокарта сначала красит, потом
     // проверяет глубину.
@@ -1108,7 +1168,13 @@ fn fragment(
     }
 }
 
-    if kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 22 || kind == 33 {
+    let uv_kind = kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 22 || kind == 33;
+    let photo_kind = !uv_kind && surface.photo.x >= 0.0 && kind != 17;
+    // Виды поверхностей собираются отдельными вариантами шейдера (SURF_*, см. `SurfaceKey` в
+    // graphics.rs): в вариант попадает только своя ветка — узоры по UV, фото, рельеф, дальняя
+    // земля или процедурный узор. Без SURF_SPLIT в шейдере все ветки, как раньше.
+@if(!SURF_SPLIT || SURF_UV) {
+    if uv_kind {
         // Узоры, завязанные на UV или особые.
         var uv = vec2<f32>(0.0);
         @if(VERTEX_UVS_A) {
@@ -1404,7 +1470,10 @@ fn fragment(
                 emissive = base_b * glow * (crack * 0.8 + 0.25) * pulse;
             }
         }
-    } else if surface.photo.x >= 0.0 && kind != 17 {
+    }
+}
+@if(!SURF_SPLIT || SURF_PHOTO || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2) {
+    if photo_kind {
         // Фотоматериал: настоящая текстура камня, дерева, земли с картами нормалей и шероховатости.
         let top = i32(surface.photo.x + 0.5);
         let side = i32(surface.photo.z + 0.5);
@@ -1412,7 +1481,9 @@ fn fragment(
         let tint = surface.photo_mean.w;
         var ph: Photo;
         var mean = surface.photo_mean.rgb;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2) {
         if kind == 19 {
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1) {
             if surface.far.x < 1.5 {
                 // Рельеф: трава и сухая почва на пологих местах, скала на крутых, галька у воды.
                 let slope = 1.0 - clamp(n.y, 0.0, 1.0);
@@ -1499,6 +1570,7 @@ fn fragment(
                 // мягкими пятнами; цвет тёмно-оливковый: почти чёрный мох в тени читался синими кляксами.
                 let moss = smoothstep(0.66, 0.86, normalize(mix(n, rock.n, 0.5)).y) * smoothstep(0.35, 0.75, fbm(wp.xz * 1.3 + vec2<f32>(3.1, wp.y)));
                 var rock_cc = rock_c * crag;
+@if(!SURF_SPLIT || SURF_TERRAIN) {
                 if surface.far.x < 0.5 && rk > 0.01 {
                     // Дальше сотни метров мелкий рисунок фото сливается, и обрыв становился
                     // бледной размазанной заливкой: поверх — крупный рисунок того же камня
@@ -1513,6 +1585,7 @@ fn fragment(
                     }
                     rock_cc *= mix(1.0, 0.8, smoothstep(110.0, 260.0, wp.y));
                 }
+}
                 rock_cc = mix(rock_cc, (rock_cc * 0.55 + vec3<f32>(0.035, 0.04, 0.022)) * vec3<f32>(0.9, 1.0, 0.72), lichen * 0.6);
                 rock_cc = mix(rock_cc, vec3<f32>(0.06, 0.075, 0.03) * (0.6 + rock_a.g / max(surface.photo_mean_b.g, 0.02) * 0.5), moss * 0.6);
                 ph.albedo = mix(ph.albedo, rock_cc, rk);
@@ -1652,12 +1725,17 @@ fn fragment(
                     ph.n = normalize(mix(ph.n, sea_n, under));
                     ph.rough = mix(ph.rough, sea_r, under);
                 }
-            } else {
+            }
+}
+@if(!SURF_SPLIT || SURF_FAR2) {
+            if !(surface.far.x < 1.5) {
                 // Дальняя земля вдали: тот же рисунок, что у рельефа с фото, но по средним
                 // цветам слоёв — фото на таком расстоянии всё равно сливается в один тон.
                 ph = far_plain(wp, n, base_a, base_b, mean);
                 rock_fill = far_rock_k;
             }
+}
+@if(!SURF_SPLIT || SURF_FAR1 || SURF_FAR2) {
             if surface.far.x > 0.5 {
                 // Горы: альпийские луга выше леса, серая скала, снег, бор вдали. Вблизи —
                 // фото снега и сланца (слои snow, alprock в surface_layers.rs), вдали — их средний цвет.
@@ -1694,8 +1772,12 @@ fn fragment(
                     ph.rough = mix(ph.rough, 0.12, sea_k);
                 }
             }
+}
             color = ph.albedo;
-        } else {
+        }
+}
+@if(!SURF_SPLIT || SURF_PHOTO) {
+        if kind != 19 {
             if kind == 15 {
                 // Смешанная кладка (opus mixtum): камень, а через каждые 1,6 м — пояс плинфы.
                 ph = photo_triplanar(top, top, inv_top, inv_top, wp, n, relief);
@@ -1852,6 +1934,7 @@ fn fragment(
             color = pat * weave * (0.88 + 0.24 * fbm(wp.xz * 3.1 + wp.y * 1.7));
             ph.rough = max(ph.rough, 0.9);
         }
+}
         // Крупные пятна выцветания и потемнения — ломают повтор тайла.
         let macro_v = fbm(wp.xz * 0.07 + wp.y * 0.05) - 0.5;
         color *= 1.0 + macro_v * variation * 1.2;
@@ -1875,7 +1958,10 @@ fn fragment(
         let ground = 1.0 - smoothstep(0.0, 1.4, wp.y - floor_y + fbm(wp.xz * 0.8 + wp.zx) * 0.6);
         let streaks = smoothstep(0.45, 0.85, fbm(vec2<f32>(wp.x + wp.z, wp.y * 0.08) * 1.7)) * (1.0 - up);
         color *= 1.0 - (ground * 0.35 + streaks * 0.2) * grime_amount;
-    } else {
+    }
+}
+@if(!SURF_SPLIT || SURF_PROC) {
+    if !uv_kind && !photo_kind {
         let s = triplanar(kind, wp, n);
         var tone = s.tone;
         color = base_a * (1.0 + (tone - 0.5) * variation * 2.0);
@@ -1983,6 +2069,7 @@ fn fragment(
         color *= 1.0 - (ground * 0.45 + streaks * 0.25) * grime_amount;
         rough = mix(rough, 0.35, ground * grime_amount * 0.5);
     }
+}
 
     // Дождь: камень и земля темнеют и блестят, на ровном — лужи (params2.w — мокрость города,
     // color_b.w — насколько этот материал вообще мокнет; под крышей полы не мокнут).
@@ -2031,6 +2118,7 @@ fn fragment(
     // тучи лежит на мелководье чёрным пятном, особенно если смотреть сверху сквозь воду).
     let sea_fill = select(0.0, smoothstep(0.2, 1.5, SEA_Y - wp.y), !water);
     pbr_input.diffuse_occlusion = pbr_input.diffuse_occlusion * (1.0 + 0.8 * rock_fill + 3.0 * ground_fill + 1.3 * sea_fill) * (1.0 - 0.8 * contact);
+@if(!SURF_SPLIT || SURF_FARX) {
     if surface.far.x > 0.5 {
         // На низком солнце свет неба на дальних горах слабее: теневые склоны глубже, а не
         // белёсые (на закате и днём освещённое и теневое должны различаться).
@@ -2043,18 +2131,23 @@ fn fragment(
         pbr_input.material.base_color = vec4<f32>(pbr_input.material.base_color.rgb * mix(1.0, cav, 0.45), 1.0);
 }
     }
+}
     out.color = apply_pbr_lighting(pbr_input);
+@if(!SURF_SPLIT || SURF_FARX) {
     if surface.far.x > 0.5 {
 @if(VERTEX_UVS_B) {
         out.color = far_light(out.color, pbr_input.N, in.uv_b, wp);
 }
         out.color = far_haze(out.color, wp, in.position.xy);
     }
+}
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }
     // Дальняя земля под землёй старой карты (ближе купола) не нужна.
+@if(!SURF_SPLIT || SURF_FARX) {
     if surface.far.x > 0.5 && far_hidden(wp, length(view.world_position.xyz - wp), 3.0) {
         discard;
     }
+}
     return out;
 }
