@@ -14,10 +14,13 @@
    Цвет вершин — затенение: у земли и в гуще темнее.
 
 Запуск в Blender: exec этого файла, затем `build_all(OUT_DIR)`; результат в OUT_DIR.
+Без интерфейса (Blender как модуль Python): `python3 blender_herbs.py atlas <папка>` — только атлас.
+Размер клетки — `MRPG_CELL` (256 по умолчанию; 512 даёт атлас 2048×2048 с тем же рисунком:
+листья — плоская геометрия, рендер просто чётче).
 Высоты — в метрах, в игре модель масштабируется под нужную высоту (src/vegetation.rs).
 """
-import bmesh
-import bpy
+import bpy  # до bmesh: в модуле bpy из pip bmesh появляется только после него
+import bmesh  # noqa: E402
 import math
 import os
 import random
@@ -26,7 +29,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 OUT_DIR = os.environ.get("MRPG_HERBS_OUT", r"E:\Downloads\mrpg_herbs")
-CELL = 256
+CELL = int(os.environ.get("MRPG_CELL") or 256)
 SS = 2
 ATLAS = CELL * 4
 
@@ -719,7 +722,7 @@ def downsample(a, k):
     return pre
 
 
-def bleed(a, iters=24):
+def bleed(a, iters=24 * CELL // 256):
     """Цвет прозрачных пикселей — от ближайших непрозрачных (альфа не трогается)."""
     rgb = a[..., :3].copy()
     known = a[..., 3] > 0.05
@@ -1354,3 +1357,12 @@ def build_all(out_dir=OUT_DIR):
     atlas = build_atlas(out_dir)
     path, report = build_models(out_dir)
     return {"atlas": atlas, "glb": path, "models": report}
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) >= 3 and sys.argv[1] == "atlas":
+        print(build_atlas(sys.argv[2]))
+    else:
+        print(build_all(sys.argv[1] if len(sys.argv) > 1 else OUT_DIR))
