@@ -11,11 +11,15 @@
 """
 import io
 import json
+import os
 import struct
 import sys
 
 import numpy as np
 from PIL import Image
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models"))
+import externalize_textures  # noqa: E402
 
 ROCKS = ["rock_07", "rock_09", "stone_01", "namaqualand_boulder_02", "rock_face_01"]
 # Средний цвет (sRGB) и доля родной окраски скана, которая остаётся.
@@ -46,8 +50,18 @@ def process(path):
             prim["attributes"].pop("COLOR_0", None)
     for m in j["materials"]:
         img = j["images"][j["textures"][m["pbrMetallicRoughness"]["baseColorTexture"]["index"]]["source"]]
-        views[img["bufferView"]] = tone(views[img["bufferView"]])
-        img["mimeType"] = "image/jpeg"
+        file = externalize_textures.image_file(path, img)
+        if file is None:
+            views[img["bufferView"]] = tone(views[img["bufferView"]])
+            img["mimeType"] = "image/jpeg"
+            continue
+        # Картинка вынесена рядом в tex/ (externalize_textures.py): тонируем файл, он — JPEG.
+        toned = tone(file.read_bytes())
+        if not file.name.endswith(".jpg"):
+            file.unlink()
+            file = file.with_name(file.name.rsplit(".", 1)[0] + ".jpg")
+            img["uri"] = img["uri"].rsplit(".", 1)[0] + ".jpg"
+        file.write_bytes(toned)
     blob = bytearray()
     for v, data in zip(j["bufferViews"], views):
         blob += b"\0" * (-len(blob) % 4)

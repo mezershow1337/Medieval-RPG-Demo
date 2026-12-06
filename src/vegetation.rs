@@ -131,24 +131,50 @@ struct WindMaterials(Vec<(Handle<FoliageMaterial>, WindKind)>);
 #[derive(Resource)]
 pub struct PendingPlants(pub Vec<Plant>);
 
-/// Читает картинку из assets/ сразу (без загрузчика), с мип-уровнями; у листвы — с сохранением
-/// доли непрозрачных пикселей на мипах, чтобы крона вдали не редела.
+/// Читает картинку из assets/ сразу (без загрузчика), с мип-уровнями и сжатием BC7 (через кэш
+/// на диске); у листвы — с сохранением доли непрозрачных пикселей на мипах, чтобы крона вдали не
+/// редела.
 pub(crate) fn load_image(images: &mut Assets<Image>, rel: &str, srgb: bool, foliage: bool) -> Handle<Image> {
+    load_image_with(images, rel, srgb, foliage, None)
+}
+
+/// То же с правкой пикселей до сжатия (на всех мип-уровнях): `edit` — имя правки (для ключа
+/// кэша) и сама правка.
+pub(crate) fn load_image_with(images: &mut Assets<Image>, rel: &str, srgb: bool, foliage: bool, edit: Option<(&str, &dyn Fn(&mut Image))>) -> Handle<Image> {
     let path = bevy::asset::io::file::FileAssetReader::get_base_path().join("assets").join(rel);
-    let ext = if rel.ends_with(".png") { "png" } else { "jpg" };
-    let img = std::fs::read(&path)
-        .map_err(|e| warn!("нет картинки {}: {e}", path.display()))
-        .ok()
-        .and_then(|bytes| Image::from_buffer(&bytes, ImageType::Extension(ext), CompressedImageFormats::NONE, srgb, ImageSampler::Default, RenderAssetUsages::RENDER_WORLD).ok());
-    let Some(img) = img else {
+    let Some(bytes) = std::fs::read(&path).map_err(|e| warn!("нет картинки {}: {e}", path.display())).ok() else {
         return images.add(Image::default());
     };
-    let img = img.convert(if srgb { bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb } else { bevy::render::render_resource::TextureFormat::Rgba8Unorm }).unwrap_or(img.clone());
-    let mut img = img;
-    crate::textures::generate_mips(&mut img, false);
-    if foliage {
-        keep_alpha_coverage(&mut img, 0.45);
-    }
+    let q = crate::tex_compress::quality();
+    let key = crate::tex_compress::enabled().then(|| crate::tex_compress::key(&[&bytes], &format!("file|{rel}|{srgb}|{foliage}|{}|q{q:?}", edit.map_or("", |e| e.0))));
+    let mut img = match key.and_then(crate::tex_compress::load) {
+        Some(c) => c.into_image(),
+        None => {
+            let ext = if rel.ends_with(".png") { "png" } else { "jpg" };
+            let Some(img) = Image::from_buffer(&bytes, ImageType::Extension(ext), CompressedImageFormats::NONE, srgb, ImageSampler::Default, RenderAssetUsages::RENDER_WORLD).ok() else {
+                warn!("картинка {} не читается", path.display());
+                return images.add(Image::default());
+            };
+            let mut img = img.convert(if srgb { bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb } else { bevy::render::render_resource::TextureFormat::Rgba8Unorm }).unwrap_or(img.clone());
+            crate::textures::generate_mips(&mut img, false);
+            if foliage {
+                keep_alpha_coverage(&mut img, 0.45);
+            }
+            if let Some((_, f)) = edit {
+                f(&mut img);
+            }
+            if let Some(k) = key
+                && crate::tex_compress::compress(&mut img, q)
+            {
+                crate::tex_compress::store(k, &img);
+            }
+            img
+        }
+    };
+    // Растительность и раньше грузилась целиком (1024): предел настройки «Текстуры» — не ниже этого.
+    let cap = crate::textures::texture_cap();
+    crate::textures::cap_size(&mut img, if cap == 0 { 0 } else { cap.max(1024) });
+    img.asset_usage = RenderAssetUsages::RENDER_WORLD;
     img.sampler = crate::textures::quality_sampler(!foliage);
     images.add(img)
 }

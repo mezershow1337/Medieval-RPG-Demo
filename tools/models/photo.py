@@ -108,11 +108,11 @@ def color_path(asset):
     """Путь к JPG цвета материала ambientCG (для узлов-картинок Blender) и его средняя яркость."""
     src = os.environ.get("MRPG_AMBIENTCG_DIR")
     if src:
-        p = os.path.join(src, asset + "_1K-JPG_Color.jpg")
+        p = os.path.join(src, f"{asset}_{bst.RES}-JPG_Color.jpg")
         if os.path.exists(p):
             return p, _mean(p)
     cache = os.path.expanduser("~/.cache/mrpg-ambientcg")
-    p = os.path.join(cache, asset + "_Color.jpg")
+    p = os.path.join(cache, f"{asset}_{bst.RES}_Color.jpg")
     if not os.path.exists(p):
         m = bst.fetch(asset, src)
         os.makedirs(cache, exist_ok=True)
@@ -134,8 +134,8 @@ def _map(asset, kind, meters, texel):
     if key in _cache:
         return _cache[key]
     src = os.environ.get("MRPG_AMBIENTCG_DIR")
-    paths = [os.path.join(src, asset + "_1K-JPG.zip")] if src else []
-    paths.append(os.path.join(os.path.expanduser("~/.cache/mrpg-ambientcg"), asset + "_1K-JPG.zip"))
+    paths = [os.path.join(src, f"{asset}_{bst.RES}-JPG.zip")] if src else []
+    paths.append(os.path.join(os.path.expanduser("~/.cache/mrpg-ambientcg"), f"{asset}_{bst.RES}-JPG.zip"))
     zp = next((p for p in paths if os.path.exists(p)), None)
     if zp is None:
         bst.fetch(asset, src)  # скачивает архив в кэш

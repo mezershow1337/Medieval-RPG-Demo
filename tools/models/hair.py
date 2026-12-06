@@ -34,7 +34,7 @@ C_HEAD = np.array([0.0, 1.655, -0.045])
 DOWN = np.array([0.0, -1.0, 0.0])
 MOUTH = np.array([0.0, 1.568, -0.158])
 SHEET = 2048
-NORMAL_SHEET = 1024
+NORMAL_SHEET = 2048
 
 
 def unit(v):

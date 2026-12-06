@@ -4,9 +4,9 @@
 Источники — ambientCG (https://ambientcg.com) и Poly Haven (https://polyhaven.com, id в нижнем
 регистре), все материалы там под лицензией CC0 (общественное достояние); слои roof и thatch —
 свои (Blender). Скрипт:
-  1. берёт (или скачивает) архивы <Id>_1K-JPG.zip, либо карты <id>_Color/NormalGL/Roughness/
+  1. берёт (или скачивает) архивы <Id>_2K-JPG.zip, либо карты <id>_Color/NormalGL/Roughness/
      AmbientOcclusion.(jpg|png) из папки;
-  2. для каждого слоя собирает две картинки 1024×1024:
+  2. для каждого слоя собирает две картинки 2048×2048:
        <layer>_albedo.jpg — цвет × мягкая AO (sRGB);
        <layer>_nrm.jpg    — R,G = нормаль (OpenGL, +Y вверх), B = шероховатость;
   3. пишет assets/textures/surface/*.jpg и src/surface_layers.rs
@@ -15,6 +15,9 @@
 
 Запуск:  python3 tools/textures/build_surface_textures.py [папка_с_zip_или_jpg] [--only слой,слой]
 Без папки архивы качаются с ambientCG в ~/.cache/mrpg-ambientcg.
+MRPG_SIZE=1024 — размер картинок слоёв (по умолчанию 2048), MRPG_PHOTO_RES=1K — архивы
+ambientCG 1K (по умолчанию 2K: фото не мельче картинки слоя; тем же архивом пользуются
+генераторы моделей через tools/models/photo.py).
 --only пересобирает только названные слои: остальные картинки не трогаются, а их средний
 цвет берётся из прежнего src/surface_layers.rs (так добавляют новый слой, не меняя старых).
 Нужны только Pillow и numpy.
@@ -26,7 +29,8 @@ from PIL import Image
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, "assets", "textures", "surface")
 RS = os.path.join(ROOT, "src", "surface_layers.rs")
-SIZE = 1024
+SIZE = int(os.environ.get("MRPG_SIZE") or 2048)
+RES = os.environ.get("MRPG_PHOTO_RES") or "2K"
 
 # (слой, id ambientCG, метров на тайл, что это)
 LAYERS = [
@@ -113,14 +117,16 @@ VARIANTS = {
 
 def flatten(lin, k):
     lum = lin.mean(-1)
-    n = SIZE // 16
-    small = lum.reshape(n, 16, n, 16).mean((1, 3))
+    # Сетка 64×64 клеток на тайл при любом размере картинки: «низкие частоты» — те же доли тайла.
+    n = 64
+    b = SIZE // n
+    small = lum.reshape(n, b, n, b).mean((1, 3))
     for _ in range(3):  # сглаживание с заворотом краёв — тайл остаётся бесшовным
         small = (small + np.roll(small, 1, 0) + np.roll(small, -1, 0) + np.roll(small, 1, 1) + np.roll(small, -1, 1)) / 5
     pad = 2
     big = Image.fromarray(np.pad(small, pad, mode="wrap").astype(np.float32), "F")
-    big = big.resize(((n + 2 * pad) * 16,) * 2, Image.BILINEAR)
-    low = np.asarray(big)[pad * 16 + 8 - 8:pad * 16 + SIZE, pad * 16:pad * 16 + SIZE][:SIZE, :SIZE]
+    big = big.resize(((n + 2 * pad) * b,) * 2, Image.BILINEAR)
+    low = np.asarray(big)[pad * b:pad * b + SIZE, pad * b:pad * b + SIZE][:SIZE, :SIZE]
     gain = (lum.mean() / np.maximum(low, 1e-4)) ** k
     return lin * gain[..., None]
 
@@ -135,7 +141,7 @@ def fetch(asset, src):
                 for k, v in names.items():
                     if f.endswith("_" + k + ".jpg") or f.endswith("_" + k + ".png"):
                         maps[v] = Image.open(os.path.join(src, f))
-        zp = os.path.join(src, asset + "_1K-JPG.zip")
+        zp = os.path.join(src, f"{asset}_{RES}-JPG.zip")
         if not maps and os.path.exists(zp):
             maps = from_zip(open(zp, "rb").read(), names)
     if not maps and asset.islower():
@@ -143,9 +149,9 @@ def fetch(asset, src):
     if not maps:
         cache = os.path.expanduser("~/.cache/mrpg-ambientcg")
         os.makedirs(cache, exist_ok=True)
-        zp = os.path.join(cache, asset + "_1K-JPG.zip")
-        if not os.path.exists(zp):
-            url = "https://ambientcg.com/get?file=%s_1K-JPG.zip" % asset
+        zp = os.path.join(cache, f"{asset}_{RES}-JPG.zip")
+        if not os.path.exists(zp) or os.path.getsize(zp) == 0:
+            url = f"https://ambientcg.com/get?file={asset}_{RES}-JPG.zip"
             print("скачиваю", url)
             req = urllib.request.Request(url, headers={"User-Agent": "mrpg-texture-builder"})
             open(zp, "wb").write(urllib.request.urlopen(req, timeout=120).read())

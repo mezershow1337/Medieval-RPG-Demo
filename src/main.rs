@@ -122,6 +122,7 @@ mod smoke;
 mod static_bounds;
 mod surface_layers;
 mod textures;
+mod tex_compress;
 mod towns;
 mod towns_client;
 mod towns_server;
@@ -150,6 +151,12 @@ mod life_client;
 mod night_lights;
 mod torch;
 mod perf_log;
+mod vram_report;
+mod gpu_upload;
+mod model_textures;
+mod tex_stream;
+mod mem_stats;
+mod alloc_stats;
 mod torch_server;
 
 use protocol::DEFAULT_PORT;
@@ -248,6 +255,11 @@ fn main() {
     }
     // Флаги видеокарты (`--safe`, `--gpu=gl`) разбирает gpu.rs, остальное — команды игры.
     let args: Vec<String> = gpu::take_flags(std::env::args().skip(1).collect());
+    // Учёт кучи — только когда пишется отчёт о памяти (`MRPG_VRAM=1`, `--perf`). После
+    // разбора флагов: `--perf` известен только после `take_flags`.
+    if vram_report::enabled() {
+        alloc_stats::enable();
+    }
     launcher::install_crash_report();
     if !args.is_empty() {
         launcher::attach_parent_console();

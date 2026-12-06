@@ -27,7 +27,9 @@ OUT_ICONS = os.path.join(ROOT, "assets", "icons", "items")
 # Пикселей на клетку инвентаря в файле иконки (в игре клетка 44 px; запас под 4K).
 ICON_PX_PER_CELL = 128
 ICON_SAMPLES = 160
-BAKE_SIZE = 1024
+# Текстуры предмета (цвет, ORM, нормали) — 2048: в игре они сжимаются в BC7, а мелкие мип-уровни
+# дальних предметов строит сама игра. MRPG_BAKE_SIZE=1024 — быстрее, для проверки.
+BAKE_SIZE = int(os.environ.get("MRPG_BAKE_SIZE") or 2048)
 
 
 # =========================================================================== сцена
@@ -504,25 +506,24 @@ class Nodes:
 
 
 def _char_texture_from_glb(name):
-    """Текстуры персонажей (кольчуга) теперь лежат только внутри humans.glb: «mail_color» —
-    картинка «mail.base», «mail_mr» — «mail.mr», «mail_normal» — «mail.normal». Достаём в кэш."""
-    import json
-    import struct
+    """Текстуры персонажей (кольчуга) берутся из модели людей: «mail_color» — картинка
+    «mail.base», «mail_mr» — «mail.mr», «mail_normal» — «mail.normal» (встроенная в humans.glb
+    или вынесенная рядом, в tex/). Достаём в кэш."""
+    from pathlib import Path
+
+    import externalize_textures
+
     part, kind = name.rsplit("_", 1)
     want = f"{part}.{ {'color': 'base'}.get(kind, kind) }"
     cache = os.path.expanduser("~/.cache/mrpg-char-tex")
     os.makedirs(cache, exist_ok=True)
-    data = open(os.path.join(ROOT, "assets", "models", "humans.glb"), "rb").read()
-    jlen = struct.unpack("<I", data[12:16])[0]
-    j = json.loads(data[20:20 + jlen])
-    b0 = 20 + jlen + 8
+    glb = Path(ROOT) / "assets" / "models" / "humans.glb"
+    j, binc = externalize_textures.read_glb(glb)
     for im in j["images"]:
         if im.get("name") == want:
-            bv = j["bufferViews"][im["bufferView"]]
-            ext = ".png" if im.get("mimeType") == "image/png" else ".jpg"
-            out = os.path.join(cache, name + ext)
-            o = b0 + bv.get("byteOffset", 0)
-            open(out, "wb").write(data[o:o + bv["byteLength"]])
+            blob, mime = externalize_textures.image_bytes(glb, j, binc, im)
+            out = os.path.join(cache, name + (".png" if mime == "image/png" else ".jpg"))
+            open(out, "wb").write(blob)
             return out
     raise FileNotFoundError(f"нет текстуры {name} ни в {CHAR_TEX}, ни в humans.glb")
 
@@ -1000,7 +1001,9 @@ def bake_and_export(key, pose, bake_size=BAKE_SIZE, squash=1.0):
             tex_nodes.append((m, t))
 
         scene.cycles.samples = 16
-        scene.render.bake.margin = 6
+        # Заливка за краем островов UV: 6 пикселей на каждые 1024 — в мип-уровнях дальних видов
+        # у швов остаётся столько же заливки, сколько у прежних текстур 1024.
+        scene.render.bake.margin = 6 * max(1, bake_size // 1024)
         bpy.ops.object.select_all(action="DESELECT")
         body.select_set(True)
         bpy.context.view_layer.objects.active = body
@@ -1133,4 +1136,9 @@ def bake_and_export(key, pose, bake_size=BAKE_SIZE, squash=1.0):
         export_jpeg_quality=88,
         export_materials="EXPORT",
     )
+    # Картинки — отдельными файлами (tex/*.mtex.jpg): игра грузит их из кэша сжатых текстур.
+    import externalize_textures
+    from pathlib import Path
+
+    externalize_textures.externalize(Path(path))
     return path

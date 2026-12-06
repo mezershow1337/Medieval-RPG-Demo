@@ -205,9 +205,9 @@ def build_ridge_helm(bld):
     def iron_shader(P, N, hit):
         return props.pack(*props.iron(P, 182))
 
-    m_dome = bld.rigid_bake(dome, 1024 if not bh.FAST else 512, dome_shader, "helm_ridge", normal_strength=3.0)
-    m_ridge = bld.rigid_bake(geom.merge(ridge, band), 512, ridge_shader, "helm_ridge_band", normal_strength=2.5)
-    m_cheek = bld.rigid_bake(geom.merge(*cheeks, neck, nasal), 512, iron_shader, "helm_ridge_cheeks", normal_strength=2.0, double=True)
+    m_dome = bld.rigid_bake(dome, 2048 if not bh.FAST else 1024, dome_shader, "helm_ridge", normal_strength=3.0 * (1 if bh.FAST else 2))
+    m_ridge = bld.rigid_bake(geom.merge(ridge, band), 2048, ridge_shader, "helm_ridge_band", normal_strength=2.5 * 4)
+    m_cheek = bld.rigid_bake(geom.merge(*cheeks, neck, nasal), 2048, iron_shader, "helm_ridge_cheeks", normal_strength=2.0 * 4, double=True)
     bld.emit_rigid("helm.ridge", [(dome, m_dome), (geom.merge(ridge, band), m_ridge), (geom.merge(*cheeks, neck, nasal), m_cheek)], bone="head")
 
 
@@ -242,17 +242,17 @@ def build():
         return c[1] < wy + 0.075 and abs(c[0]) > 0.14 and c[1] > 0.55
     gl = bld.extract("body", is_glove)
     gl = bld.shell(gl, lambda r: 0.0022 + 0.022 * smooth(wy - 0.005, wy + 0.035, r[:, 1]), 1)
-    bld.emit("gloves", [(gl, bld.material("gloves", bld.bake(gl, TEX, gloves_shader), normal_strength=2.0, metallic=0.0))])
+    bld.emit("gloves", [(gl, bld.material("gloves", bld.bake(gl, TEX, gloves_shader), normal_strength=2.0 * bh.NS, metallic=0.0))])
 
     # --- Наручи: от запястья почти до локтя, поверх рукава туники.
     vb = tights(lambda c: wy + 0.005 < c[1] < wy + 0.23 and abs(c[0]) > 0.15, 0.03, 2)
     vb_c = side_centers(bld, vb, wy, wy + 0.25)
-    bld.emit("vambraces", [(vb, bld.material("vambraces", bld.bake(vb, TEX, make_vambrace_shader(vb_c)), normal_strength=3.0))])
+    bld.emit("vambraces", [(vb, bld.material("vambraces", bld.bake(vb, TEX, make_vambrace_shader(vb_c)), normal_strength=3.0 * bh.NS))])
 
     # --- Поножи: голень от щиколотки до колена, поверх обмоток (9–13 мм).
     gr = tights(lambda c: 0.1 < c[1] < 0.465 and abs(c[0]) < 0.17, lambda r: 0.02 + 0.004 * smooth(0.15, 0.3, r[:, 1]), 2)
     gr_c = side_centers(bld, gr, 0.1, 0.47)
-    bld.emit("greaves", [(gr, bld.material("greaves", bld.bake(gr, TEX, make_greave_shader(gr_c)), normal_strength=3.0))])
+    bld.emit("greaves", [(gr, bld.material("greaves", bld.bake(gr, TEX, make_greave_shader(gr_c)), normal_strength=3.0 * bh.NS))])
 
     build_ridge_helm(bld)
 

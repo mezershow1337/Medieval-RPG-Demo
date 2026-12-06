@@ -3,7 +3,8 @@
 
 Запуск: в Blender (Scripting → Run Script, или через BlenderMCP), либо
     blender --background --python tools/textures/blender_byz_roof.py -- <папка_вывода>
-Пишет MrpgByzRoof_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (1024²),
+Пишет MrpgByzRoof_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (2048²,
+MRPG_SIZE=1024 — меньше),
 дальше их забирает tools/textures/build_surface_textures.py (слой "roof").
 
 Тайл — 1.5×1.5 м: 3 ряда по скату × 3 колонны. Геометрия выходит за края тайла и повторяется
@@ -20,7 +21,7 @@ OUT = globals().get("MRPG_OUT") or (sys.argv[sys.argv.index("--") + 1] if "--" i
 os.makedirs(OUT, exist_ok=True)
 SEED = int(globals().get("MRPG_SEED") or os.environ.get("MRPG_SEED") or 0)
 NAME = "MrpgByzRoof" + (str(SEED) if SEED else "")
-SIZE = 1024
+SIZE = int(globals().get("MRPG_SIZE") or os.environ.get("MRPG_SIZE") or 2048)
 PERIOD = 1.5
 PITCH = 0.5   # шаг колонн поперёк ската и рядов по скату (тегула 0.58 м, нахлёст 0.08)
 N = 3
@@ -84,7 +85,7 @@ def imbrex(r0=0.085, r1=0.1, L=0.56, th=0.016, seg=24):
     return me
 
 
-PHOTO = globals().get("MRPG_PHOTO") or os.path.join(os.path.dirname(OUT.rstrip("/\\")), "ph", "maps")
+PHOTO = globals().get("MRPG_PHOTO") or os.environ.get("MRPG_PHOTO") or os.path.join(os.path.dirname(OUT.rstrip("/\\")), "ph", "maps")
 
 
 def photo(name):

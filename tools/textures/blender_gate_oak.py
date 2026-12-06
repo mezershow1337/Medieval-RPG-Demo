@@ -4,9 +4,11 @@
 Запуск: в Blender (Scripting → Run Script, или через BlenderMCP с глобалами MRPG_OUT и
 MRPG_SRC), либо
     blender --background --python tools/textures/blender_gate_oak.py -- <папка_вывода> <папка_фото>
-В папке фото нужны Wood060_1K-JPG_{Color,NormalGL,Roughness}.jpg (ambientCG, CC0) — волокно
+В папке фото нужны Wood060_2K-JPG_{Color,NormalGL,Roughness}.jpg (ambientCG, CC0; MRPG_PHOTO_RES=1K —
+архив 1K) — волокно
 дерева; всё остальное (доски, фаски, щели, гвозди, ржавчина) — своё.
-Пишет MrpgGateOak_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (1024²),
+Пишет MrpgGateOak_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (2048²,
+MRPG_SIZE=1024 — меньше),
 дальше их забирает tools/textures/build_surface_textures.py (слой "gate").
 
 Тайл — 1.2×1.2 м: шесть досок шириной 17–23 см (дуб VI века кололи и тесали, доски неровные),
@@ -24,7 +26,8 @@ ARGS = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 OUT = globals().get("MRPG_OUT") or (ARGS[0] if ARGS else os.path.join(os.path.expanduser("~"), "mrpg_gate"))
 SRC = globals().get("MRPG_SRC") or (ARGS[1] if len(ARGS) > 1 else OUT)
 os.makedirs(OUT, exist_ok=True)
-SIZE = 1024
+SIZE = int(globals().get("MRPG_SIZE") or os.environ.get("MRPG_SIZE") or 2048)
+RES = os.environ.get("MRPG_PHOTO_RES") or "2K"
 PERIOD = 1.2
 GAP = 0.004
 ROWS = [0.15, 0.45, 0.75, 1.05]
@@ -40,7 +43,7 @@ if bpy.context.window:
 
 
 def photo(kind, non_color):
-    path = os.path.join(SRC, "Wood060_1K-JPG_%s.jpg" % kind)
+    path = os.path.join(SRC, "Wood060_%s-JPG_%s.jpg" % (RES, kind))
     im = bpy.data.images.load(path, check_existing=True)
     if non_color:
         im.colorspace_settings.name = 'Non-Color'
@@ -88,10 +91,14 @@ for (nx, ny) in nails:
     streak = np.where(dy < 0.004, np.exp(-(dx * dx) / (2 * wide ** 2)) * np.exp(-below / length), 0.0)
     rust[np.ix_(iy % SIZE, ix % SIZE)] += ((halo * 0.9 + streak * 1.15) * strength).astype(np.float32)
 # Потёк неровный: полосы вдоль волокна (по X мелко, по Y плавно), с заворотом краёв.
-cols = nr.random(SIZE).astype(np.float32)
+# Полосы считаются на сетке 1024 столбцов при любом размере картинки: рисунок потёков тот же,
+# у картинки 2048 он просто вдвое глаже.
+cols = nr.random(1024).astype(np.float32)
 for _ in range(3):
     cols = (cols + np.roll(cols, 1) + np.roll(cols, -1)) / 3
 cols = (cols - cols.min()) / (cols.max() - cols.min())
+if SIZE != 1024:
+    cols = np.interp((np.arange(SIZE) + 0.5) * 1024 / SIZE - 0.5, np.arange(1024), cols, period=1024).astype(np.float32)
 noise = cols[None, :] * (0.75 + 0.25 * np.sin(yy * (2 * np.pi / PERIOD) * 9 + cols[None, :] * 6))
 rust = np.clip(rust * (0.55 + 0.6 * noise), 0, 1)
 mask = bpy.data.images.get("gate_rust") or bpy.data.images.new("gate_rust", SIZE, SIZE, alpha=False, float_buffer=True)

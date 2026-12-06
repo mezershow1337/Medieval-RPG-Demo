@@ -265,15 +265,16 @@ def main(out):
     print("покрытие", [(atlas[y * CELL:(y + 1) * CELL, x * CELL:(x + 1) * CELL, 3] > 110).mean().round(3) for y in range(2) for x in range(2)])
 
 
-def export_maps(out_dir):
+def export_maps(out_dir, size=2048):
     """Карты листьев для рендера в Blender (tools/vegetation/blender_vine_leaves.py):
-    leaf_<k>_albedo.png (RGBA, черешок внизу) и leaf_<k>_height.png, 1024×1024."""
+    leaf_<k>_albedo.png (RGBA, черешок внизу) и leaf_<k>_height.png, size×size — вдвое крупнее
+    ячейки атласа (2048 для атласа 2048; прежний атлас 1024 рендерился из карт 1024)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     rnd = random.Random(510)
     for k, (tint, dry) in enumerate([(GREENS[0], 0.0), (GREENS[1], 0.15), (GREENS[2], 0.45), (GREENS[3], 0.05)]):
         maps = {}
-        im = draw_leaf(rnd, 1024, tint, dry, maps)
+        im = draw_leaf(rnd, size, tint, dry, maps)
         im.save(out / f"leaf_{k}_albedo.png")
         Image.fromarray((maps["height"] * 255).astype(np.uint8), "L").save(out / f"leaf_{k}_height.png")
         print("лист", k)
@@ -281,6 +282,6 @@ def export_maps(out_dir):
 
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--maps":
-        export_maps(sys.argv[2])
+        export_maps(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 2048)
     else:
         main(sys.argv[1] if len(sys.argv) > 1 else "assets/textures/vegetation/vine_atlas.png")

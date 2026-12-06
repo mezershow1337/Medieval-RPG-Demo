@@ -18,7 +18,8 @@ import bmesh
 import numpy as np
 from mathutils import Euler, Matrix, Vector
 
-CELL = 512
+# Ячейка атласа: 1024 — атлас 2048 (MRPG_CELL=512 — прежний 1024; карты листьев — вдвое крупнее ячейки).
+CELL = int(os.environ.get("MRPG_CELL") or 1024)
 SCENE = "mrpg_vine_leaves"
 
 
