@@ -342,14 +342,14 @@ def cover_cards(cov, length, spacing=0.0085, width=0.011, tiles=("short_dense", 
 
 def hang_cards(roots, length, spacing=0.008, width=0.012, tiles=("beard_short", "beard_long"), seed=23, gravity=0.85,
                clear=None, steer=None, segs=4, lift=(0.0008, 0.003), cut=None, twist=0.4, flow=None, hug_until=None, face=None,
-               slide=False):
+               slide=False, fall=None, lift_jitter=0.0008):
     """Свисающие пряди (с низа челюсти, концы бороды, длинные волосы): двусторонние, видны всегда."""
     if clear is None:
         clear = lambda P: 0.004 + 0.012 * sm(1.52, 1.47, P[:, 1]) + 0.03 * sm(1.47, 1.40, P[:, 1])
     return Cards(roots=roots, spacing=spacing, length=length, tiles=tiles, width=width, segs=segs, lift=lift,
-                 lift_jitter=0.0008, hug_until=hug_until or (lambda P: np.zeros(len(P), bool)),
+                 lift_jitter=lift_jitter, hug_until=hug_until or (lambda P: np.zeros(len(P), bool)),
                  gravity=lambda f, P: gravity + 0 * f, cut=cut or (lambda P: P[:, 1] - 1.2), twist=twist, drape=True,
-                 seed=seed, clear=clear, steer=steer, flow=flow, face=face, slide=slide)
+                 seed=seed, clear=clear, steer=steer, flow=flow, face=face, slide=slide, fall=fall)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -360,20 +360,35 @@ def jaw_under(P, N, y_top=1.565, front=-0.035):
     return sm(y_top, y_top - 0.02, P[:, 1]) * sm(front, front - 0.02, P[:, 2]) * sm(0.15, -0.35, N[:, 1])
 
 
-def beard_style(name, area, moustache=None, thick_cheek=0.0028, thick_chin=0.0042, hang=0.0, hang_jaw=None, pointed=None,
+# Борода свисает с челюсти вниз и чуть вперёд, а не ложится на горло.
+BEARD_FALL = (0.0, -1.0, -0.35)
+
+
+def beard_clear(drop=0.03, base=0.004):
+    """Зазор свисающей бороды от кожи: под челюстью борода быстро отходит от шеи (между бородой
+    и горлом — тень, как у настоящей), ниже — над одеждой на груди."""
+    def f(P):
+        y = P[:, 1]
+        cloth = 0.004 + 0.012 * sm(1.52, 1.47, y) + 0.03 * sm(1.47, 1.40, y)
+        return np.maximum(cloth, base + drop * sm(1.556, 1.505, y))
+    return f
+
+
+def beard_style(name, area, moustache=None, thick_cheek=0.0034, thick_chin=0.0055, hang=0.0, hang_jaw=None, pointed=None,
                 cover_len=(0.02, 0.012), sheet="beards_a", curl=0.35, tiles_cover=("beard_short", "curly"),
-                tiles_hang=("beard_short", "beard_long"), hang_spacing=0.0075, gravity=0.85, lip_cards=True, seed=0):
+                tiles_hang=("beard_short", "beard_long"), hang_spacing=0.0058, gravity=0.85, lip_cards=True, seed=0,
+                drop=0.03, hang_lift=(0.001, 0.009), cover_spacing=0.0085):
     """Борода: area — область (м, > 0 внутри), moustache — область усов или None, hang — на сколько свисает
     с подбородка (м), hang_jaw — с боков челюсти (по умолчанию половина), pointed — точка, к которой сходятся
-    концы (клин)."""
+    концы (клин), drop — насколько борода внизу отходит от шеи (м)."""
     def cov(P):
         c = area(P)
         return np.maximum(c, moustache(P)) if moustache is not None else c
     thick = lambda r: thick_cheek + (thick_chin - thick_cheek) * sm(1.6, 1.53, r[:, 1])
     flow = beard_moustache_flow(seed=5 + seed) if moustache is not None else beard_flow(seed=5 + seed)
     cards = [
-        cover_cards(area, lambda P: cover_len[0] + cover_len[1] * sm(1.6, 1.55, P[:, 1]), spacing=0.012, width=0.009,
-                    tiles=tiles_cover, seed=21 + seed, over=0.004, lift=(0.0006, 0.0024), segs=2),
+        cover_cards(area, lambda P: cover_len[0] + cover_len[1] * sm(1.6, 1.55, P[:, 1]), spacing=cover_spacing, width=0.0105,
+                    tiles=tiles_cover, seed=21 + seed, over=0.004, lift=(0.0008, 0.004), segs=2),
         edge_cards(area, spacing=0.0072, length=0.011, width=0.007, tiles=("wisp", "beard_short"), seed=24 + seed,
                    over=0.004, band=(-0.001, 0.002, 0.009, 0.003),
                    region=lambda P: sm(1.53, 1.55, P[:, 1]) * sm(1.0, 1.3, face_dist(P, MOUTH, 0.04, 0.02))),
@@ -384,10 +399,13 @@ def beard_style(name, area, moustache=None, thick_cheek=0.0028, thick_chin=0.004
         if pointed is not None:
             tgt = np.asarray(pointed, float)
             steer = lambda P: (unit(tgt - P), 0.55 * sm(P[:, 1].max() * 0 + 1.56, 1.5, P[:, 1]))
+        # Свисающая часть: от низа челюсти и подбородка падает вниз-вперёд и отходит от шеи
+        # (beard_clear), слои лент на разной высоте над кожей дают объём.
         cards.append(hang_cards(lambda P, N: sm(0.0, 0.004, area(P)) * jaw_under(P, N),
                                 lambda P: hj + (hang - hj) * sm(0.045, 0.0, np.abs(P[:, 0])), spacing=hang_spacing,
-                                width=0.012 if hang < 0.06 else 0.016, tiles=tiles_hang, seed=23 + seed, gravity=gravity,
-                                steer=steer, segs=4 if hang < 0.06 else 6))
+                                width=0.014 if hang < 0.06 else 0.018, tiles=tiles_hang, seed=23 + seed, gravity=gravity,
+                                steer=steer, segs=4 if hang < 0.06 else 6, clear=beard_clear(drop), lift=hang_lift,
+                                lift_jitter=0.0015, slide=True, fall=BEARD_FALL))
     if moustache is not None and lip_cards:
         cards.append(Cards(roots=lambda P: sm(0.0, 0.003, moustache(P)), spacing=0.0055,
                            length=lambda P: 0.015 + 0.006 * sm(0.0, 0.03, np.abs(P[:, 0])), tiles=("beard_short",),
@@ -399,29 +417,30 @@ def beard_style(name, area, moustache=None, thick_cheek=0.0028, thick_chin=0.004
 
 def beard_short():
     """Короткая подстриженная борода с усами: ровно по челюсти, на подбородке чуть длиннее."""
-    return beard_style("short", lambda P: beard_area(P, neck=1.507, mouth="open", cheek=0.003), lambda P: moustache_area(P, droop=0.0),
-                       thick_cheek=0.0018, thick_chin=0.0026, hang=0.012, hang_jaw=0.008, cover_len=(0.012, 0.006),
-                       sheet="beards_a", curl=0.4, lip_cards=False, seed=1)
+    return beard_style("short", lambda P: beard_area(P, neck=1.522, mouth="open", cheek=0.003), lambda P: moustache_area(P, droop=0.0),
+                       thick_cheek=0.0022, thick_chin=0.0034, hang=0.016, hang_jaw=0.01, cover_len=(0.012, 0.006),
+                       sheet="beards_a", curl=0.4, lip_cards=False, seed=1, drop=0.012, hang_lift=(0.001, 0.005),
+                       hang_spacing=0.0062)
 
 
 def beard_full():
     """Полная борода: щёки, челюсть и шея, свисает с подбородка на 3 см."""
-    return beard_style("full", lambda P: beard_area(P, neck=1.503, mouth="full"), lambda P: moustache_area(P, droop=0.2),
-                       hang=0.032, sheet="beards_a", seed=0)
+    return beard_style("full", lambda P: beard_area(P, neck=1.528, mouth="full"), lambda P: moustache_area(P, droop=0.2),
+                       hang=0.045, sheet="beards_a", seed=0, hang_spacing=0.005)
 
 
 def beard_long():
     """Длинная борода до груди (у старцев, священников и знати)."""
-    return beard_style("long", lambda P: beard_area(P, neck=1.50, mouth="full"), lambda P: moustache_area(P, droop=0.35),
-                       thick_chin=0.005, hang=0.13, hang_jaw=0.075, tiles_hang=("beard_long", "wavy"), hang_spacing=0.0072,
-                       gravity=0.92, sheet="beards_b", curl=0.25, seed=2)
+    return beard_style("long", lambda P: beard_area(P, neck=1.528, mouth="full"), lambda P: moustache_area(P, droop=0.35),
+                       thick_chin=0.0065, hang=0.14, hang_jaw=0.085, tiles_hang=("beard_long", "wavy"), hang_spacing=0.0052,
+                       gravity=0.92, sheet="beards_b", curl=0.25, seed=2, drop=0.035, hang_lift=(0.001, 0.012))
 
 
 def beard_pointed():
     """Клином: концы сходятся к точке под подбородком."""
-    return beard_style("pointed", lambda P: beard_area(P, neck=1.505, mouth="full", cheek=0.004), lambda P: moustache_area(P, droop=0.25),
-                       hang=0.075, hang_jaw=0.03, pointed=(0.0, 1.43, -0.145), tiles_hang=("beard_long", "beard_short"),
-                       sheet="beards_b", seed=3)
+    return beard_style("pointed", lambda P: beard_area(P, neck=1.528, mouth="full", cheek=0.004), lambda P: moustache_area(P, droop=0.25),
+                       hang=0.08, hang_jaw=0.035, pointed=(0.0, 1.43, -0.175), tiles_hang=("beard_long", "beard_short"),
+                       sheet="beards_b", seed=3, hang_spacing=0.0054, gravity=0.6)
 
 
 def goatee_area(P):
