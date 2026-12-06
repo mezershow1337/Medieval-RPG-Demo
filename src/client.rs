@@ -189,6 +189,8 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::gpu::GpuWatchPlugin)
         .add_plugins((RenetClientPlugin, NetcodeClientPlugin, PlayerPlugin, fight::FightPlugin, crate::self_body::SelfBodyPlugin, hud::HudPlugin, graphics::GraphicsPlugin, crate::textures::TexturesPlugin))
         .add_plugins(crate::perf_log::PerfLogPlugin)
+        .add_plugins(crate::vram_report::VramReportPlugin)
+        .add_plugins(crate::gpu_upload::GpuUploadPlugin)
         .add_plugins(rig::RigPlugin)
         .add_plugins(crate::vegetation::VegetationPlugin)
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))

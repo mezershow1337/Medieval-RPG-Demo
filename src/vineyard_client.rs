@@ -419,16 +419,13 @@ fn setup_vine_assets(
     for (key, photo, tint, rough, metal) in TOOL_MATS {
         let (albedo, normal) = match photo {
             Some(ph) => {
-                let albedo = tex(&mut images, &format!("{ph}_albedo.jpg"), true);
                 // Рукояти и лыко гладкие, залощенные: поры фото бруса вблизи выглядели губкой —
-                // контраст фото вдвое ниже, без рельефа.
+                // контраст фото вдвое ниже, без рельефа (правка до сжатия текстуры).
                 if matches!(*key, "wood" | "bast") {
-                    if let Some(mut img) = images.get_mut(&albedo) {
-                        soften(&mut img, 0.5);
-                    }
-                    (Some(albedo), None)
+                    let soft: &dyn Fn(&mut Image) = &|img| soften(img, 0.5);
+                    (Some(crate::vegetation::load_image_with(&mut images, &format!("textures/{ph}_albedo.jpg"), true, false, Some(("soften0.5", soft)))), None)
                 } else {
-                    (Some(albedo), Some(tex(&mut images, &format!("{ph}_nrm.jpg"), false)))
+                    (Some(tex(&mut images, &format!("{ph}_albedo.jpg"), true)), Some(tex(&mut images, &format!("{ph}_nrm.jpg"), false)))
                 }
             }
             None => (None, None),

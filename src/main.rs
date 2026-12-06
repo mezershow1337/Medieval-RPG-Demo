@@ -122,6 +122,7 @@ mod smoke;
 mod static_bounds;
 mod surface_layers;
 mod textures;
+mod tex_compress;
 mod towns;
 mod towns_client;
 mod towns_server;
@@ -150,6 +151,9 @@ mod life_client;
 mod night_lights;
 mod torch;
 mod perf_log;
+mod vram_report;
+mod gpu_upload;
+mod model_textures;
 mod torch_server;
 
 use protocol::DEFAULT_PORT;

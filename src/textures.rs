@@ -7,26 +7,43 @@
 //! поверхности под острым углом (пол, мостовая, стены вдоль улицы) остаются чёткими.
 //!
 //! Для фотоматериалов уровня (камень, дерево, земля…) см. `surface_textures`.
+//!
+//! Готовые мип-уровни сжимаются в BC7 и кладутся в кэш на диске (`tex_compress`): текстуры
+//! 2048 занимают в видеопамяти столько же, сколько прежние 1024 без сжатия.
 
 use bevy::asset::{AssetEvent, RenderAssetUsages};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
-use bevy::tasks::{AsyncComputeTaskPool, Task};
+use bevy::tasks::Task;
 
 pub struct TexturesPlugin;
 
 impl Plugin for TexturesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PostUpdate, mip_model_images);
+        // После рассылки событий ассетов: новая картинка видна системе в том же кадре, что и
+        // извлечению в мир отрисовки, — успеваем спрятать её от видеокарты до первой выгрузки
+        // (иначе сырая картинка без мипов сначала уходила в видеокарту целиком, а потом ещё раз).
+        app.add_systems(PostUpdate, mip_model_images.after(bevy::asset::AssetEventSystems));
+        // Текстуры моделей отдельными файлами (`*.mtex.jpg`): из кэша без распаковки.
+        app.register_asset_loader(crate::model_textures::ModelTextureLoader);
     }
 }
 
-/// Сколько картинок моделей ещё ждут мип-уровней (пока их нет, видеокарта рисует заглушку).
+/// Сколько картинок моделей ещё ждут мип-уровней или своей очереди в видеокарту (пока их нет,
+/// видеокарта рисует заглушку).
 static MIPS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Сколько картинок и мешей ещё не ушли в видеокарту (экран загрузки ждёт, пока не станет 0).
 pub fn mips_pending() -> usize {
-    MIPS_PENDING.load(std::sync::atomic::Ordering::Relaxed)
+    MIPS_PENDING.load(std::sync::atomic::Ordering::Relaxed) + crate::gpu_upload::uploads_pending()
+}
+
+/// Картинки моделей в работе: задачи пула сжатия и готовые, ждущие своей очереди в видеокарту.
+#[derive(Default)]
+struct MipQueue {
+    tasks: Vec<(AssetId<Image>, bool, Task<Image>)>,
+    ready: std::collections::VecDeque<(AssetId<Image>, bool, Image)>,
 }
 
 /// Сэмплер с трилинейной и анизотропной фильтрацией.
@@ -44,17 +61,62 @@ pub fn quality_sampler(repeat: bool) -> ImageSampler {
     })
 }
 
-/// Картинки моделей (assets/models/**) получают мип-уровни и анизотропию сразу после загрузки.
+/// Самая большая сторона текстур моделей и фотоматериалов по настройке «Текстуры» (0 — без
+/// ограничения). Со сжатием BC7 текстура 2048 весит в видеопамяти как прежняя 1024 без сжатия,
+/// поэтому «средние» и «высокие» — полные 2048, «низкие» — 1024 (как прежние 512). Без сжатия
+/// (видеокарта не умеет BC) — прежние пределы: 512, 1024 и полные.
+pub fn texture_cap() -> u32 {
+    let level = crate::settings::startup().textures;
+    if crate::tex_compress::enabled() {
+        if level == 0 { 1024 } else { 0 }
+    } else {
+        match level {
+            0 => 512,
+            1 => 1024,
+            _ => 0,
+        }
+    }
+}
+
+/// Мип-уровни, сжатие BC7 (через кэш на диске) и предел размера — в фоновом пуле сжатия.
+/// `salt` — всё, кроме пикселей, что меняет результат (вид текстуры, правки картинки).
+pub fn prepare_texture(img: &mut Image, normal: bool, salt: &str) {
+    let cap = texture_cap();
+    let bc = crate::tex_compress::enabled();
+    let q = crate::tex_compress::quality();
+    let key = bc.then(|| {
+        let d = &img.texture_descriptor;
+        let desc = format!("{salt}|{:?}|{}x{}x{}|n{}|q{:?}", d.format, d.size.width, d.size.height, d.size.depth_or_array_layers, normal, q);
+        crate::tex_compress::key(&[img.data.as_deref().unwrap_or(&[])], &desc)
+    });
+    if let Some(c) = key.and_then(crate::tex_compress::load) {
+        c.apply(img);
+    } else {
+        generate_mips(img, normal);
+        if let Some(k) = key
+            && crate::tex_compress::compress(img, q)
+        {
+            crate::tex_compress::store(k, img);
+        }
+    }
+    cap_size(img, cap);
+}
+
+/// Картинки моделей (assets/models/**) и текстуры, загруженные через `AssetServer`
+/// (assets/textures/**), получают мип-уровни, анизотропию и сжатие BC7 сразу после загрузки.
 ///
 /// Картинок у моделей сотни (люди, одежда, оружие, все предметы), и приходят они пачками по
 /// сотне-две за кадр: считать мипы прямо в кадре — заморозка на секунду. Поэтому пикселы
-/// уходят в фоновую задачу, а картинку до конца расчёта не отдаём видеокарте (без
-/// `RENDER_WORLD` её не извлекают): модель появляется на долю секунды позже, уже с мипами.
-fn mip_model_images(mut events: MessageReader<AssetEvent<Image>>, server: Res<AssetServer>, mut images: ResMut<Assets<Image>>, mut pending: Local<Vec<(AssetId<Image>, bool, Task<Image>)>>) {
+/// уходят в фоновую задачу (пул сжатия с пониженным приоритетом), а картинку до конца расчёта
+/// не отдаём видеокарте (без `RENDER_WORLD` её не извлекают): модель появляется на долю секунды
+/// позже, уже с мипами. Со второго запуска сжатая текстура берётся из кэша на диске.
+fn mip_model_images(world_ready: Option<Res<bevy::image::CompressedImageFormatSupport>>, mut events: MessageReader<AssetEvent<Image>>, server: Res<AssetServer>, mut images: ResMut<Assets<Image>>, mut queue: Local<MipQueue>) {
+    // Сжимать ли (видеокарта умеет BC) — узнаём, как только устройство отрисовки готово.
+    crate::tex_compress::detect_from(world_ready.as_deref());
     for ev in events.read() {
         let AssetEvent::Added { id } = ev else { continue };
-        let from_models = server.get_path(*id).is_some_and(|p| p.path().starts_with("models") || p.path().starts_with("textures/library"));
-        if !from_models || pending.iter().any(|p| p.0 == *id) {
+        let from_models = server.get_path(*id).is_some_and(|p| p.path().starts_with("models") || p.path().starts_with("textures"));
+        if !from_models || queue.tasks.iter().any(|p| p.0 == *id) || queue.ready.iter().any(|p| p.0 == *id) {
             continue;
         }
         let Some(img) = images.get(*id) else { continue };
@@ -68,32 +130,41 @@ fn mip_model_images(mut events: MessageReader<AssetEvent<Image>>, server: Res<As
         let mut work = img.clone();
         work.data = data;
         img.asset_usage = RenderAssetUsages::MAIN_WORLD;
-        let cap = crate::settings::startup().texture_cap();
-        let task = AsyncComputeTaskPool::get().spawn(async move {
+        let task = crate::tex_compress::pool().spawn(async move {
             // Карты нормалей и шероховатости из glTF не отличить по имени (метки вида «Texture3»),
             // поэтому линейные картинки просто усредняются: нормали вдали чуть сглаживаются — это и нужно.
-            generate_mips(&mut work, false);
             // Настройка «Текстуры»: лишние верхние уровни не грузим в видеопамять.
-            cap_size(&mut work, cap);
+            prepare_texture(&mut work, false, "model");
             work
         });
-        pending.push((*id, repeat, task));
+        queue.tasks.push((*id, repeat, task));
     }
-    pending.retain_mut(|(id, repeat, task)| {
+    let MipQueue { tasks, ready } = &mut *queue;
+    tasks.retain_mut(|(id, repeat, task)| {
         if !task.is_finished() {
             return true;
         }
-        let work = bevy::tasks::block_on(task);
-        let Some(mut img) = images.get_mut(*id) else { return false };
-        img.data = work.data;
-        img.texture_descriptor.size = work.texture_descriptor.size;
-        img.texture_descriptor.mip_level_count = work.texture_descriptor.mip_level_count;
-        img.sampler = quality_sampler(*repeat);
-        // Теперь — в видеокарту, а копию в оперативной памяти после загрузки отпускаем.
-        img.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        ready.push_back((*id, *repeat, bevy::tasks::block_on(task)));
         false
     });
-    MIPS_PENDING.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
+    // Готовые — в видеокарту, но в пределах общего бюджета кадра (см. `gpu_upload`): каждая
+    // выгрузка идёт через промежуточный буфер в общей памяти, а сотни текстур в одном кадре —
+    // гигабайты таких буферов разом.
+    while let Some((_, _, work)) = ready.front() {
+        if !crate::gpu_upload::try_spend(work.data.as_ref().map_or(0, |d| d.len() as u64)) {
+            break;
+        }
+        let Some((id, repeat, work)) = ready.pop_front() else { break };
+        let Some(mut img) = images.get_mut(id) else { continue };
+        img.data = work.data;
+        img.texture_descriptor.format = work.texture_descriptor.format;
+        img.texture_descriptor.size = work.texture_descriptor.size;
+        img.texture_descriptor.mip_level_count = work.texture_descriptor.mip_level_count;
+        img.sampler = quality_sampler(repeat);
+        // Теперь — в видеокарту, а копию в оперативной памяти после загрузки отпускаем.
+        img.asset_usage = RenderAssetUsages::RENDER_WORLD;
+    }
+    MIPS_PENDING.store(tasks.len() + ready.len(), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Отбрасывает верхние мип-уровни, пока большая сторона не станет не больше `cap`
@@ -113,7 +184,8 @@ pub fn cap_size(img: &mut Image, cap: u32) {
         return;
     }
     let Some(data) = img.data.take() else { return };
-    let level_bytes = |l: u32| (((w >> l).max(1)) * ((h >> l).max(1)) * 4) as usize;
+    let fmt = img.texture_descriptor.format;
+    let level_bytes = |l: u32| crate::tex_compress::level_bytes(fmt, (w >> l).max(1), (h >> l).max(1));
     let per_layer: usize = (0..levels).map(level_bytes).sum();
     if data.len() != per_layer * layers {
         img.data = Some(data);

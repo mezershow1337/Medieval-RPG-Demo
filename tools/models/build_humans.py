@@ -19,6 +19,7 @@ hair_styles.py): основа с прядями по направлению ро
 
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -963,18 +964,13 @@ def reuse_textures(glb, path):
     """MRPG_REUSE_TEXTURES=старый.glb: картинки материалов берутся из готового glb байт в байт
     (по имени картинки), а не из запекания. Так можно пересобрать геометрию без доступа к
     фото ambientCG — фото-детали подменяются пустышками, их результат всё равно не пишется."""
-    import json
-    import struct
+    import externalize_textures
 
-    data = open(path, "rb").read()
-    jl = struct.unpack("<I", data[12:16])[0]
-    j = json.loads(data[20:20 + jl])
-    binc = data[20 + jl + 8:]
+    j, binc = externalize_textures.read_glb(Path(path))
     old = {}
     for im in j["images"]:
-        bv = j["bufferViews"][im["bufferView"]]
-        o = bv.get("byteOffset", 0)
-        old[im["name"]] = (binc[o:o + bv["byteLength"]], im["mimeType"])
+        # Картинка встроена или вынесена рядом в tex/ (externalize_textures.py) — байты те же.
+        old[im["name"]] = externalize_textures.image_bytes(path, j, binc, im)
     # Одинаковые по байтам картинки хранятся один раз под именем первой (glbwrite.Glb.image):
     # картинку второго материала находим через его текстуру.
     names = [im["name"] for im in j["images"]]

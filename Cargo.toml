@@ -12,10 +12,25 @@ serde_json = "1"
 # Тот же wgpu, что у Bevy, плюс OpenGL: запасной способ рисования для старых видеокарт
 # без Vulkan и DirectX 12 (см. gpu.rs). Сам по себе OpenGL не выбирается.
 wgpu = { version = "30", default-features = false, features = ["gles"] }
+# Сжатие текстур в BC7 при загрузке (tex_compress.rs): кодировщик Intel ISPC, готовые
+# библиотеки для Windows и Linux лежат в самом крейте. Хеш — ключ кэша сжатых текстур.
+intel_tex_2 = "0.5"
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 
 # Системный буфер обмена (Ctrl+V адреса в меню). Только Windows: в Linux он тянет wayland-библиотеки.
 [target.'cfg(windows)'.dependencies]
 bevy = { version = "0.20.1", features = ["system_clipboard"] }
+# Потоки сжатия текстур — с пониженным приоритетом (tex_compress.rs).
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Распаковка BC7 в тестах сжатия текстур.
+bcdec_rs = "0.2"
+# PNG для тестов загрузчика текстур моделей (тот же крейт, что внутри Bevy).
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Собираем зависимости с оптимизацией даже в debug, иначе Bevy очень медленный.
 [profile.dev]
