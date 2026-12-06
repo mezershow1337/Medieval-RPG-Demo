@@ -6,7 +6,7 @@
 
 use crate::level::{Resident, Role};
 use crate::appearance::{Folk, Look, Shape};
-use crate::rig::{Beard, FootGear, Hair, HeadGear, LegGear, NeedsRig, Outfit, Tunic};
+use crate::rig::{Beard, Brows, FootGear, Hair, HeadGear, LegGear, NeedsRig, Outfit, Tunic};
 use bevy::prelude::*;
 
 pub struct ResidentsPlugin;
@@ -157,24 +157,40 @@ pub fn outfit(role: Role, seed: u64) -> Outfit {
     match role {
         // Риг пока один на всех: женщин отличают длинные волосы, бритое лицо и крашеная туника.
         Role::Housewife | Role::Weaver | Role::Cook => Outfit {
-            hair: Hair::Long,
+            hair: if h(8) < 0.35 { Hair::Braid } else { Hair::Long },
             beard: Beard::None,
+            brows: [Brows::Thin, Brows::Arched, Brows::Natural][(h(9) * 3.0) as usize % 3],
             tunic_color: dyed,
             // Мягкие черты, тоньше кость.
             shape: Shape { rugged: -0.8, longnose: plain.shape.longnose.min(0.3) - 0.3, square: plain.shape.square.min(0.0) - 0.4, brow: 0.0, heavy: plain.shape.heavy * 0.5, ..plain.shape },
             ..plain
         },
-        Role::Child => Outfit { beard: Beard::None, hair: if plain.hair == Hair::Balding { Hair::Short } else { plain.hair }, shape: Shape { heavy: 0.0, aged: 0.0, brow: plain.shape.brow * 0.3, ..plain.shape }, ..plain },
+        Role::Child => Outfit {
+            beard: Beard::None,
+            hair: if matches!(plain.hair, Hair::Balding | Hair::Tonsure) { Hair::Short } else { plain.hair },
+            shape: Shape { heavy: 0.0, aged: 0.0, brow: plain.shape.brow * 0.3, ..plain.shape },
+            ..plain
+        },
         // Ученики — юноши: в лучшем случае пушок над губой.
         Role::Student => Outfit { beard: if h(6) < 0.3 { Beard::Moustache } else { Beard::None }, hair: Hair::Short, ..plain },
         // Клир по обычаю носит бороду и длинные волосы.
-        Role::Priest => Outfit { beard: Beard::Full, hair: Hair::Long, tunic_color: Color::srgb(0.85, 0.82, 0.74), ..plain },
+        Role::Priest => Outfit { beard: if h(6) < 0.5 { Beard::Long } else { Beard::Full }, hair: Hair::Long, tunic_color: Color::srgb(0.85, 0.82, 0.74), ..plain },
         // Монахи: борода и тонзура (выбритая макушка).
-        Role::Monk => Outfit { beard: Beard::Full, hair: Hair::Balding, tunic_color: Color::srgb(0.16, 0.13, 0.12), ..plain },
-        // Учёные и врачи — люди в летах, по-философски бородатые.
-        Role::Physician | Role::Scholar => Outfit { beard: if h(6) < 0.7 { Beard::Full } else { Beard::Short }, tunic_color: Color::srgb(0.78, 0.74, 0.62), ..plain },
+        Role::Monk => Outfit { beard: if h(6) < 0.4 { Beard::Long } else { Beard::Full }, hair: Hair::Tonsure, tunic_color: Color::srgb(0.16, 0.13, 0.12), ..plain },
+        // Учёные и врачи — люди в летах, по-философски бородатые: окладистая, длинная, клином.
+        Role::Physician | Role::Scholar => Outfit {
+            beard: [Beard::Full, Beard::Full, Beard::Long, Beard::Pointed, Beard::Short][(h(6) * 5.0) as usize % 5],
+            tunic_color: Color::srgb(0.78, 0.74, 0.62),
+            ..plain
+        },
         // Знать бреется по столичной моде (как Анастасий на солидах) или носит холёную бородку.
-        Role::Noble => Outfit { beard: if h(6) < 0.6 { Beard::None } else { Beard::Short }, tunic_color: dyed, feet: FootGear::Boots, legs: LegGear::Trousers, ..plain },
+        Role::Noble => Outfit {
+            beard: [Beard::None, Beard::None, Beard::None, Beard::Short, Beard::Goatee, Beard::Pointed][(h(6) * 6.0) as usize % 6],
+            tunic_color: dyed,
+            feet: FootGear::Boots,
+            legs: LegGear::Trousers,
+            ..plain
+        },
         // Гарнизон в туниках, крашенных мареной: и днём, и при факеле видно, что одет.
         Role::Soldier => Outfit { head: HeadGear::Spangenhelm, legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.46, 0.2, 0.14), ..plain },
         Role::Officer => Outfit { legs: LegGear::Trousers, feet: FootGear::Boots, tunic_color: Color::srgb(0.55, 0.12, 0.1), ..plain },
@@ -191,7 +207,7 @@ pub fn outfit(role: Role, seed: u64) -> Outfit {
             ..plain
         },
         // Секретарь — грамотный чиновник: светлая туника с синими клавами, бородка.
-        Role::Secretary => Outfit { tunic_color: Color::srgb(0.86, 0.84, 0.8), beard: Beard::Short, hair: Hair::Short, ..plain },
+        Role::Secretary => Outfit { tunic_color: Color::srgb(0.86, 0.84, 0.8), beard: if h(6) < 0.6 { Beard::Short } else { Beard::Goatee }, hair: Hair::Short, ..plain },
         Role::Sailor => Outfit { head: HeadGear::FeltCap, legs: LegGear::Trousers, ..plain },
         Role::Farmer => Outfit { head: HeadGear::FeltCap, ..plain },
         _ => plain,

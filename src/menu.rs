@@ -1016,7 +1016,7 @@ fn slots_body(p: &mut ChildSpawnerCommands, fonts: &UiFonts, saving: bool) {
     ornament(p);
 }
 
-/// Окно облика: причёска, борода, цвет волос и кожи, сложение, лицо. Справа — сам персонаж.
+/// Окно облика: причёска, борода, брови, цвет волос и кожи, сложение, лицо. Справа — сам персонаж.
 fn look_body(p: &mut ChildSpawnerCommands, fonts: &UiFonts, look: &Look, zoom: bool) {
     tabs(p, fonts, false);
     for f in LookField::ALL {

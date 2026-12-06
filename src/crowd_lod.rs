@@ -1,12 +1,12 @@
 //! Люди вдали проще (ЛОД толпы): на агоре, в порту и на главной улице в кадре бывает по
 //! сотне жителей, а каждый — до 16 отдельных деталей (голова, кисти, глаза, брови, пояс,
-//! туника, штаны, обувь, по три слоя волос и бороды) и до 70 тыс. треугольников. Всё это
+//! туника, штаны, обувь, волосы и борода с прядями-лентами) и до 70 тыс. треугольников. Всё это
 //! рисовалось и в кадр, и в предпроход, и в каждый каскад теней — отсюда просадки FPS.
 //!
 //! Что меняется с расстоянием от камеры (с запасом, чтобы детали не мигали на границе):
 //! - ближе [`SHELL_FAR`] — человек целиком;
-//! - дальше — без верхних слоёв волос и бороды (`.l1`, `.l2`): с такого расстояния
-//!   объём причёски не разглядеть, остаётся нижний слой того же цвета;
+//! - дальше — без прижатых прядей-лент волос и бороды (`.l1`): с такого расстояния их не
+//!   разглядеть, остаётся основа причёски того же цвета и свисающие пряди (`.drape`);
 //! - дальше [`FINE_FAR`] — без глаз, бровей, пояса и щетины (это пара пикселей);
 //! - дальше [`SHADOW_FAR`] — тело не отбрасывает тень (её там почти не видно, а каскад
 //!   теней рисует каждого заново).
@@ -37,7 +37,7 @@ const HYST: f32 = 1.5;
 pub enum PartLod {
     /// Тело, одежда, доспех, шлем, нижний слой волос и бороды.
     Core,
-    /// Верхние слои волос и бороды.
+    /// Прижатые пряди-ленты волос и бороды (материалы `*.l1`).
     Shell,
     /// Глаза, брови, пояс, щетина.
     Fine,
@@ -48,7 +48,7 @@ impl PartLod {
     pub fn of(part: &str, material: &str) -> Self {
         if material.ends_with(".l1") || material.ends_with(".l2") {
             PartLod::Shell
-        } else if matches!(part, "eyes" | "brows" | "belt" | "beard.stubble") {
+        } else if matches!(part, "eyes" | "belt" | "beard.stubble") || part.starts_with("brows") {
             PartLod::Fine
         } else {
             PartLod::Core
@@ -199,6 +199,10 @@ mod tests {
         assert_eq!(PartLod::of("beard.full", "beard_full.l2"), PartLod::Shell);
         assert_eq!(PartLod::of("eyes", "eyes"), PartLod::Fine);
         assert_eq!(PartLod::of("beard.stubble", "beard_stubble"), PartLod::Fine);
+        assert_eq!(PartLod::of("brows.thick", "brows_thick"), PartLod::Fine);
+        // Свисающие пряди (концы бороды, длинные волосы, коса) видны всегда, прижатые — вблизи.
+        assert_eq!(PartLod::of("beard.long", "beard_long.drape"), PartLod::Core);
+        assert_eq!(PartLod::of("hair.bowl", "hair_bowl.l1"), PartLod::Shell);
         assert_eq!(PartLod::of("tunic.byz", "tunic_byz.skirt"), PartLod::Core);
         assert!(!PartLod::Shell.shown(1) && PartLod::Shell.shown(0));
         assert!(PartLod::Fine.shown(1) && !PartLod::Fine.shown(2));

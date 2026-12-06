@@ -43,7 +43,7 @@ pub fn outfit(c: Courtier, base: Outfit) -> Outfit {
         Courtier::Sacellarius => Outfit {
             tunic_color: Color::srgb(0.22, 0.34, 0.22),
             hair: Hair::Balding,
-            beard: Beard::Full,
+            beard: Beard::Long,
             shape: crate::appearance::Shape { aged: 0.8, heavy: 0.6, ..o.shape },
             ..o
         },
@@ -57,7 +57,7 @@ pub fn outfit(c: Courtier, base: Outfit) -> Outfit {
             ..o
         },
         Courtier::Guard(_) => Outfit { head: HeadGear::Ridge, armor: BodyArmor::Mail, tunic_color: Color::srgb(0.85, 0.82, 0.74), ..o },
-        Courtier::Protevon => Outfit { tunic_color: Color::srgb(0.45, 0.15, 0.12), beard: Beard::Full, feet: FootGear::Boots, ..o },
+        Courtier::Protevon => Outfit { tunic_color: Color::srgb(0.45, 0.15, 0.12), beard: Beard::Pointed, feet: FootGear::Boots, ..o },
         Courtier::Presbyter | Courtier::Cook | Courtier::Petitioner(_) => o,
     }
 }

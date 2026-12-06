@@ -126,7 +126,9 @@ class Glb:
             mime = "image/png"
         else:
             buf = io.BytesIO()
-            if img.mode == "RGBA":
+            if img.mode in ("RGBA", "LA"):
+                # С прозрачностью — PNG без потерь (края прядей и вырезы). «LA» — серый с
+                # прозрачностью (волосы: цвет даёт игра), вдвое меньше RGBA в файле.
                 img.save(buf, "PNG", optimize=True)
                 mime = "image/png"
             else:
@@ -146,7 +148,7 @@ class Glb:
         self.images[key] = len(self.j["textures"]) - 1
         return self.images[key]
 
-    def material(self, name, color=(1, 1, 1, 1), base=None, mr=None, normal=None, metallic=0.0, roughness=1.0, alpha_cutoff=None, double=False, normal_scale=1.0):
+    def material(self, name, color=(1, 1, 1, 1), base=None, mr=None, normal=None, metallic=0.0, roughness=1.0, alpha_cutoff=None, double=False, normal_scale=1.0, blend=False):
         m = {"name": name, "pbrMetallicRoughness": {"baseColorFactor": list(color), "metallicFactor": metallic, "roughnessFactor": roughness}}
         if base is not None:
             m["pbrMetallicRoughness"]["baseColorTexture"] = {"index": self.image(name + ".base", base) if not isinstance(base, int) else base}
@@ -154,7 +156,9 @@ class Glb:
             m["pbrMetallicRoughness"]["metallicRoughnessTexture"] = {"index": self.image(name + ".mr", mr) if not isinstance(mr, int) else mr}
         if normal is not None:
             m["normalTexture"] = {"index": self.image(name + ".normal", normal) if not isinstance(normal, int) else normal, "scale": normal_scale}
-        if alpha_cutoff is not None:
+        if blend:
+            m["alphaMode"] = "BLEND"
+        elif alpha_cutoff is not None:
             m["alphaMode"] = "MASK"
             m["alphaCutoff"] = alpha_cutoff
         if double:
