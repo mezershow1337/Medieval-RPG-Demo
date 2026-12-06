@@ -653,10 +653,19 @@ fn spawn_plants(
         *counts.entry(plant.kind).or_default() += 1;
         let (bucket, reach) = reach_bucket(plant_reach(plant));
         let key = ((plant.pos.x / CELL).floor() as i32, (plant.pos.z / CELL).floor() as i32, bucket);
-        let cell = cells.entry(key).or_insert_with(|| PlantCell { min: Vec2::splat(f32::MAX), max: Vec2::splat(f32::MIN), reach, plants: Vec::new(), live: false });
+        let cell = cells.entry(key).or_insert_with(|| PlantCell {
+            min: Vec2::splat(f32::MAX),
+            max: Vec2::splat(f32::MIN),
+            reach,
+            near_reach: 0.0,
+            plants: Vec::new(),
+            live: false,
+            near: Vec::new(),
+        });
         let xz = plant.pos.xz();
         cell.min = cell.min.min(xz);
         cell.max = cell.max.max(xz);
+        cell.near_reach = cell.near_reach.max(plant_near_reach(plant));
         cell.plants.push(plant.clone());
     }
     // Ячейки: растения одной клетки карты с похожей дальностью. Сущности растений есть только
@@ -715,13 +724,23 @@ const CELL: f32 = 96.0;
 
 /// Ячейка растительности: прямоугольник растений (по корням), докуда видно самое дальнее,
 /// сами растения и есть ли сейчас их сущности.
+///
+/// У деревьев сущности в две ступени: дальняя (импостер) живёт, пока ячейка ближе своей
+/// дальности (до ~930 м), ближняя (стволы и кроны LOD0 и LOD1, грозди) — только ближе
+/// `near_reach` (до ~210 м). Дальше ближние ступени всё равно не рисуются (их растворяет
+/// дальность видимости), а сущностей у дерева было пять вместо одной: каждый кадр их
+/// перебирали проверки видимости, дальностей, теней и подготовки материалов.
 #[derive(Component)]
 struct PlantCell {
     min: Vec2,
     max: Vec2,
     reach: f32,
+    /// Докуда видна ближняя ступень хоть одного дерева ячейки (0 — деревьев нет).
+    near_reach: f32,
     plants: Vec<Plant>,
     live: bool,
+    /// Сущности ближних ступеней деревьев (пусто — не созданы).
+    near: Vec<Entity>,
 }
 
 /// Докуда (м от камеры) видно хоть один LOD растения — те же дальности, что в `spawn_plant`
@@ -739,6 +758,17 @@ fn plant_reach(plant: &Plant) -> f32 {
         // У лозы `height` — масштаб модели, а не рост: берём самую большую дальность.
         PlantKind::Vine => 900.0 + 30.0,
         _ => 900.0 * (plant.height / 8.0).clamp(0.35, 1.0) + 30.0,
+    }
+}
+
+/// Докуда (м от камеры) видна ближняя ступень дерева (стволы и кроны LOD0/LOD1, грозди) — по
+/// тем же дальностям, что в [`spawn_plant`], с запасом. У камней и трав ступеней нет — 0.
+fn plant_near_reach(plant: &Plant) -> f32 {
+    match plant.kind {
+        PlantKind::Herb | PlantKind::Rock => 0.0,
+        // У лозы рост — масштаб × высота модели: берём самую большую дальность.
+        PlantKind::Vine => 120.0 * 1.5 + 15.0 + 10.0,
+        _ => 120.0 * (plant.height / 8.0).clamp(0.35, 1.5) + 15.0 + 10.0,
     }
 }
 
@@ -776,7 +806,7 @@ fn stream_plant_cells(
         // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка живёт дольше).
         let d = (c.clamp(cell.min, cell.max) - c).length();
         if !cell.live && (all || d < cell.reach + 15.0) {
-            let mut ents = Vec::with_capacity(cell.plants.len() * 4);
+            let mut ents = Vec::with_capacity(cell.plants.len() * 2);
             for plant in &cell.plants {
                 if plant.kind == PlantKind::Herb {
                     let Some((mesh, mat, s)) = meshes.herbs.pick(plant.variant, plant.height) else { continue };
@@ -789,7 +819,7 @@ fn stream_plant_cells(
                     ents.push(h.id());
                     continue;
                 }
-                spawn_plant(&mut commands, &lib, plant, None, &mut |p| ents.push(p));
+                spawn_plant_parts(&mut commands, &lib, plant, None, PlantParts::Far, &mut |p| ents.push(p));
             }
             commands.entity(e).add_children(&ents);
             cell.live = true;
@@ -797,7 +827,21 @@ fn stream_plant_cells(
         } else if cell.live && !all && d > cell.reach + 45.0 {
             commands.entity(e).despawn_related::<Children>();
             cell.live = false;
+            cell.near.clear();
             gone += 1;
+        }
+        // Ближние ступени деревьев — только вблизи (с тем же запасом на вход и выход).
+        if cell.live && cell.near.is_empty() && cell.near_reach > 0.0 && (all || d < cell.near_reach + 15.0) {
+            let mut ents = Vec::with_capacity(cell.plants.len() * 4);
+            for plant in cell.plants.iter().filter(|p| plant_near_reach(p) > 0.0) {
+                spawn_plant_parts(&mut commands, &lib, plant, None, PlantParts::Near, &mut |p| ents.push(p));
+            }
+            commands.entity(e).add_children(&ents);
+            cell.near = ents;
+        } else if !cell.near.is_empty() && !all && d > cell.near_reach + 45.0 {
+            for n in cell.near.drain(..) {
+                commands.entity(n).despawn();
+            }
         }
         live += cell.live as usize;
     }
@@ -901,7 +945,23 @@ pub struct PlantModels {
 /// Ставит одно растение (сущности — по LOD). `far_end` — докуда рисовать импостер (по
 /// умолчанию — по росту растения); `out` получает каждую созданную сущность.
 pub fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, out: &mut dyn FnMut(Entity)) {
+    spawn_plant_parts(commands, lib, plant, far_end, PlantParts::All, out);
+}
+
+/// Какие ступени дерева ставить: все, только ближние (LOD0, LOD1, грозди) или только дальнюю
+/// (импостер). Камни — целиком в дальней.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PlantParts {
+    All,
+    Near,
+    Far,
+}
+
+fn spawn_plant_parts(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, parts: PlantParts, out: &mut dyn FnMut(Entity)) {
     if plant.kind == PlantKind::Rock {
+        if parts == PlantParts::Near {
+            return;
+        }
         let Some(r) = lib.rocks.get(plant.variant as usize % lib.rocks.len().max(1)) else { return };
         let s = plant.height / r.size;
         let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::new(s, s * 0.8, s));
@@ -943,6 +1003,12 @@ pub fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, fa
     let near = VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false };
     let mid = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
     let far = VisibilityRange { start_margin: d1..d1 + 15.0, end_margin: d2..d2 + 30.0, use_aabb: false };
+    if parts != PlantParts::Near {
+        spawn_plant_far(commands, m, t, far, out);
+    }
+    if parts == PlantParts::Far {
+        return;
+    }
     out(commands.spawn((Mesh3d(m.lod0.0.clone()), MeshMaterial3d(m.bark.clone()), t, near.clone())).id());
     out(commands.spawn((Mesh3d(m.lod0.1.clone()), MeshMaterial3d(m.leaf.clone()), t, near)).id());
     out(commands.spawn((Mesh3d(m.lod1.0.clone()), MeshMaterial3d(m.bark.clone()), t, mid.clone())).id());
@@ -960,6 +1026,10 @@ pub fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, fa
         out(commands.spawn((Mesh3d(f0.clone()), MeshMaterial3d(mat.clone()), t, near_fruit(d0), tag)).id());
         out(commands.spawn((Mesh3d(f1.clone()), MeshMaterial3d(mat), t, fruit_far, NotShadowCaster, tag)).id());
     }
+}
+
+/// Дальняя ступень дерева: импостер (у кустов — облегчённая листва).
+fn spawn_plant_far(commands: &mut Commands, m: &TreeModel, t: Transform, far: VisibilityRange, out: &mut dyn FnMut(Entity)) {
     match &m.imp {
         // Кусты и лозы часто видны сверху (с холма, со стены), а импостер — плоский крест и сверху
         // превращается в тёмную кляксу. Вдали у куста остаётся облегчённая листва (~450 треугольников).

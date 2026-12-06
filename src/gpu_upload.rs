@@ -16,7 +16,7 @@
 use bevy::asset::{AssetEvent, AssetEventSystems, RenderAssetUsages};
 use bevy::prelude::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Сколько байт мешей и текстур отдаём видеокарте за кадр (всего, на всех).
 pub const BYTES_PER_FRAME: u64 = 128 << 20;
@@ -28,21 +28,35 @@ const SMALL_IMAGE: u64 = 1 << 20;
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// Сколько байт уже отдано в этом кадре.
 static SPENT: AtomicU64 = AtomicU64::new(0);
+/// Отдана ли в этом кадре картинка или меш крупнее всего бюджета кадра.
+static BIG: AtomicBool = AtomicBool::new(false);
 
 /// Сколько мешей и картинок ещё ждут своей очереди в видеокарту.
 pub fn uploads_pending() -> usize {
     PENDING.load(Ordering::Relaxed)
 }
 
-/// Можно ли отдать в видеокарту ещё `bytes` в этом кадре. Первое в кадре — всегда можно
-/// (иначе одна большая текстура встала бы навсегда); дальше — пока хватает бюджета.
+/// Можно ли отдать в видеокарту ещё `bytes` в этом кадре. Первое в кадре — всегда можно;
+/// дальше — пока хватает бюджета. Крупнее всего бюджета (массивы фотоматериалов 2048 —
+/// по 245 МБ) — одна такая в кадр сверх бюджета: «первой в кадре» её всегда опережала бы
+/// мелочь других очередей (уровни текстур моделей подгружаются каждый кадр), и массив
+/// не уходил в видеокарту никогда — стены и земля оставались без материала.
 pub fn try_spend(bytes: u64) -> bool {
-    if !fits(SPENT.load(Ordering::Relaxed), bytes) {
+    let big = bytes > BYTES_PER_FRAME;
+    if big {
+        if BIG.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+    } else if !fits(SPENT.load(Ordering::Relaxed), bytes) {
         return false;
     }
     SPENT.fetch_add(bytes.max(1), Ordering::Relaxed);
     true
 }
+
+/// Очереди этого модуля отпускаются первыми в кадре (раньше подгрузки уровней текстур).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UploadPacing;
 
 fn fits(spent: u64, bytes: u64) -> bool {
     spent == 0 || spent + bytes <= BYTES_PER_FRAME
@@ -55,8 +69,11 @@ impl Plugin for GpuUploadPlugin {
         // После рассылки событий ассетов и до извлечения в мир отрисовки: то, что добавлено в
         // этом кадре, прячем раньше, чем его увидит извлечение.
         app.init_resource::<UploadQueue>()
-            .add_systems(First, || SPENT.store(0, Ordering::Relaxed))
-            .add_systems(PostUpdate, (pace_meshes, pace_images).chain().after(AssetEventSystems));
+            .add_systems(First, || {
+                SPENT.store(0, Ordering::Relaxed);
+                BIG.store(false, Ordering::Relaxed);
+            })
+            .add_systems(PostUpdate, (pace_meshes, pace_images).chain().in_set(UploadPacing).after(AssetEventSystems));
     }
 }
 
@@ -158,16 +175,32 @@ mod tests {
 
     /// Бюджет кадра: первое — всегда (даже больше бюджета), дальше — пока хватает, порядок
     /// очереди сохраняется.
-    /// Бюджет одного кадра (свой счётчик, не общий на процесс).
+    /// Бюджет одного кадра (свой счётчик, не общий на процесс) — те же правила, что у `try_spend`.
     fn frame() -> impl FnMut(u64) -> bool {
-        let mut spent = 0u64;
+        let (mut spent, mut big) = (0u64, false);
         move |bytes| {
-            if !fits(spent, bytes) {
+            if bytes > BYTES_PER_FRAME {
+                if big {
+                    return false;
+                }
+                big = true;
+            } else if !fits(spent, bytes) {
                 return false;
             }
             spent += bytes.max(1);
             true
         }
+    }
+
+    /// Массив крупнее бюджета уходит, даже если в кадре уже ушла мелочь другой очереди
+    /// (раньше он ждал «первого места в кадре» вечно), но только один такой за кадр.
+    #[test]
+    fn oversized_item_is_not_starved_by_small_uploads() {
+        let mut budget = frame();
+        assert!(budget(5 << 20), "уровни текстуры модели");
+        assert!(budget(BYTES_PER_FRAME * 2), "массив фотоматериалов");
+        assert!(!budget(BYTES_PER_FRAME * 2), "второй крупный — в следующем кадре");
+        assert!(!budget(10), "бюджет кадра исчерпан");
     }
 
     #[test]

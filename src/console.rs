@@ -29,8 +29,12 @@ pub struct ConsolePlugin;
 
 impl Plugin for ConsolePlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(WireframePlugin::default())
-            .insert_resource(Console::default())
+        // Каркас — только по флагу `MRPG_WIREFRAME=1`: с ним Bevy каждый кадр перебирает
+        // все меши мира (проверка «меш изменился» для каркаса), ~2 мс на кадр впустую.
+        if std::env::var("MRPG_WIREFRAME").is_ok_and(|v| v == "1") {
+            app.add_plugins(WireframePlugin::default());
+        }
+        app.insert_resource(Console::default())
             .insert_resource(DevMove::default())
             .insert_resource(DevView::default())
             .add_systems(PreUpdate, console_input.after(bevy::input::InputSystems))
@@ -439,7 +443,7 @@ fn execute_commands(
                     w.global = parse_toggle(args.get(1).map(String::as_str), w.global).unwrap_or(!w.global);
                     console.ok(format!("Каркас: {}", if w.global { "вкл" } else { "выкл" }));
                 }
-                None => console.err("Видеокарта не умеет рисовать каркас."),
+                None => console.err("Каркас выключен: запусти игру с MRPG_WIREFRAME=1 (или видеокарта не умеет рисовать каркас)."),
             },
             "screenshot" | "shot" | "bug" => {
                 let Some((pos, yaw, pitch)) = me else {

@@ -28,7 +28,7 @@ use bevy::asset::{AssetEvent, AssetEventSystems};
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use bevy::tasks::Task;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -43,7 +43,8 @@ const MARGIN: f32 = 8.0;
 const PLAN_EVERY: f32 = 0.1;
 /// Сколько нужда в крупных уровнях должна отсутствовать, чтобы их отпустить.
 const DROP_AFTER: f32 = 4.0;
-/// Как часто заново сопоставлять материалы и текстуры (материалы появляются и меняются).
+/// Не чаще чем раз в столько секунд заново сопоставлять материалы и текстуры (когда материалы
+/// или текстуры появились, пропали или изменились).
 const REMAP_EVERY: f32 = 1.0;
 
 /// Что нужно знать о текстуре, чтобы подгружать её уровни: ключ файла в кэше и полный размер.
@@ -120,7 +121,7 @@ pub struct TexStreamPlugin;
 
 impl Plugin for TexStreamPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Streamer>().add_systems(PostUpdate, (track, plan, apply).chain().after(AssetEventSystems));
+        app.init_resource::<Streamer>().add_systems(PostUpdate, (track, watch, plan, apply).chain().after(AssetEventSystems).after(crate::gpu_upload::UploadPacing));
     }
 }
 
@@ -138,14 +139,34 @@ struct Tex {
     failed: bool,
 }
 
+/// Сущность с `StandardMaterial`: центр и радиус в мире и материал.
+struct Watch {
+    entity: Entity,
+    center: Vec3,
+    radius: f32,
+    mat: AssetId<StandardMaterial>,
+    /// Номер материала в [`Streamer::mats`]; `u32::MAX` — у материала нет подгружаемых текстур.
+    mi: u32,
+}
+
 #[derive(Resource, Default)]
 struct Streamer {
     tex: HashMap<AssetId<Image>, Tex>,
-    /// Материал → его текстуры, которые подгружаются.
-    mats: HashMap<AssetId<StandardMaterial>, Vec<AssetId<Image>>>,
+    /// Материалы с подгружаемыми текстурами (по номеру) и их текстуры.
+    mats: Vec<(AssetId<StandardMaterial>, Vec<AssetId<Image>>)>,
+    mat_index: HashMap<AssetId<StandardMaterial>, u32>,
     /// Текстура → материалы с ней (их надо отметить изменёнными после подмены уровней).
     users: HashMap<AssetId<Image>, Vec<AssetId<StandardMaterial>>>,
+    /// Сущности с материалами. Обновляются по изменениям (новые, сдвинутые, убранные), а не
+    /// перебором всего мира при каждом расчёте: в мире десятки тысяч сущностей.
+    watch: Vec<Watch>,
+    watch_at: HashMap<Entity, u32>,
+    /// Материалы или текстуры поменялись — сопоставить заново (не чаще [`REMAP_EVERY`]).
+    remap_due: bool,
     remap_in: f32,
+    /// Материалы, которые отметил изменёнными сам [`apply`]: их событие «изменён» — не повод
+    /// сопоставлять заново.
+    touched: HashSet<AssetId<StandardMaterial>>,
     /// Когда считали в прошлый раз (секунды с запуска).
     last_plan: Option<f32>,
     tasks: Vec<(AssetId<Image>, u32, Task<Option<crate::tex_compress::Tail>>)>,
@@ -153,8 +174,15 @@ struct Streamer {
 }
 
 /// Новые текстуры моделей — в учёт; материалы — к текстурам.
-fn track(mut events: MessageReader<AssetEvent<Image>>, server: Res<AssetServer>, materials: Res<Assets<StandardMaterial>>, images: Res<Assets<Image>>, time: Res<Time>, mut s: ResMut<Streamer>) {
-    let mut added = false;
+fn track(
+    mut events: MessageReader<AssetEvent<Image>>,
+    mut mat_events: MessageReader<AssetEvent<StandardMaterial>>,
+    server: Res<AssetServer>,
+    materials: Res<Assets<StandardMaterial>>,
+    images: Res<Assets<Image>>,
+    time: Res<Time>,
+    mut s: ResMut<Streamer>,
+) {
     for ev in events.read() {
         match ev {
             AssetEvent::Added { id } => {
@@ -164,23 +192,34 @@ fn track(mut events: MessageReader<AssetEvent<Image>>, server: Res<AssetServer>,
                 let Some(img) = images.get(*id) else { continue };
                 let size = img.texture_descriptor.size;
                 s.tex.insert(*id, Tex { info, resident: size.width.max(size.height), want: MIN_SIDE, low_for: 0.0, loading: false, failed: false });
-                added = true;
+                s.remap_due = true;
             }
             AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
                 if s.tex.remove(id).is_some() {
                     s.users.remove(id);
+                    s.remap_due = true;
                 }
             }
             _ => {}
         }
     }
+    for ev in mat_events.read() {
+        match ev {
+            AssetEvent::Modified { id } if s.touched.contains(id) => {}
+            AssetEvent::Added { .. } | AssetEvent::Modified { .. } | AssetEvent::Removed { .. } | AssetEvent::Unused { .. } => s.remap_due = true,
+            AssetEvent::LoadedWithDependencies { .. } => {}
+        }
+    }
+    s.touched.clear();
     s.remap_in -= time.delta_secs();
-    if !added && s.remap_in > 0.0 {
+    if !s.remap_due || s.remap_in > 0.0 {
         return;
     }
+    s.remap_due = false;
     s.remap_in = REMAP_EVERY;
-    let Streamer { tex, mats, users, .. } = &mut *s;
+    let Streamer { tex, mats, mat_index, users, watch, .. } = &mut *s;
     mats.clear();
+    mat_index.clear();
     users.clear();
     for (mid, m) in materials.iter() {
         let list: Vec<AssetId<Image>> = [&m.base_color_texture, &m.normal_map_texture, &m.metallic_roughness_texture, &m.occlusion_texture, &m.emissive_texture]
@@ -195,28 +234,75 @@ fn track(mut events: MessageReader<AssetEvent<Image>>, server: Res<AssetServer>,
         for img in &list {
             users.entry(*img).or_default().push(mid);
         }
-        mats.insert(mid, list);
+        mat_index.insert(mid, mats.len() as u32);
+        mats.push((mid, list));
+    }
+    for w in watch.iter_mut() {
+        w.mi = mat_index.get(&w.mat).copied().unwrap_or(u32::MAX);
+    }
+}
+
+/// Сущности с материалами: новые и сдвинутые — в учёт (центр и радиус в мире), убранные — вон.
+#[allow(clippy::type_complexity)]
+fn watch(
+    changed: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>, &GlobalTransform, Option<&Aabb>),
+        Or<(Changed<GlobalTransform>, Changed<MeshMaterial3d<StandardMaterial>>, Changed<Aabb>)>,
+    >,
+    mut removed: RemovedComponents<MeshMaterial3d<StandardMaterial>>,
+    mut s: ResMut<Streamer>,
+) {
+    let Streamer { watch, watch_at, mat_index, .. } = &mut *s;
+    for e in removed.read() {
+        let Some(i) = watch_at.remove(&e) else { continue };
+        watch.swap_remove(i as usize);
+        if let Some(moved) = watch.get(i as usize) {
+            watch_at.insert(moved.entity, i);
+        }
+    }
+    for (entity, mat, tf, aabb) in &changed {
+        let (center, half) = aabb.map_or((Vec3::ZERO, Vec3::splat(0.5)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
+        // Масштаб по осям — длины столбцов матрицы (без полного разложения на поворот).
+        let m = tf.affine().matrix3;
+        let scale = Vec3::new(m.x_axis.length(), m.y_axis.length(), m.z_axis.length());
+        let w = Watch {
+            entity,
+            center: tf.transform_point(center),
+            radius: (half * scale).length().max(0.01),
+            mat: mat.id(),
+            mi: mat_index.get(&mat.id()).copied().unwrap_or(u32::MAX),
+        };
+        match watch_at.get(&entity) {
+            Some(&i) => watch[i as usize] = w,
+            None => {
+                watch_at.insert(entity, watch.len() as u32);
+                watch.push(w);
+            }
+        }
     }
 }
 
 /// Какая большая сторона текстуры нужна модели радиусом `radius` на расстоянии `dist` (от
 /// центра) при фокусном расстоянии камеры `focal_px` в пикселях.
+#[cfg(test)]
 fn need_side(radius: f32, dist: f32, focal_px: f32, max_side: u32) -> u32 {
+    clamp_side(need_px(radius, dist, focal_px), max_side)
+}
+
+/// Нужная сторона без предела текстуры: степень двойки; камера внутри модели — `u32::MAX`.
+fn need_px(radius: f32, dist: f32, focal_px: f32) -> u32 {
     if dist <= radius * 1.05 {
-        return max_side;
+        return u32::MAX;
     }
     let px = radius / (dist - radius) * focal_px * MARGIN;
-    let side = (px.ceil().max(1.0) as u32).next_power_of_two();
+    (px.ceil().clamp(1.0, 65536.0) as u32).next_power_of_two()
+}
+
+fn clamp_side(side: u32, max_side: u32) -> u32 {
     side.clamp(MIN_SIDE.min(max_side), max_side)
 }
 
-#[allow(clippy::type_complexity)]
-fn plan(
-    cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
-    models: Query<(&MeshMaterial3d<StandardMaterial>, &GlobalTransform, Option<&Aabb>)>,
-    time: Res<Time>,
-    mut s: ResMut<Streamer>,
-) {
+fn plan(cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>, time: Res<Time>, mut s: ResMut<Streamer>) {
     let now = time.elapsed_secs();
     let dt = s.last_plan.map_or(PLAN_EVERY, |t| now - t);
     if dt < PLAN_EVERY && s.last_plan.is_some() {
@@ -236,18 +322,22 @@ fn plan(
     if eyes.is_empty() || s.tex.is_empty() {
         return;
     }
+    // Сначала по материалам (самая близкая к экрану сущность с ним), потом по их текстурам.
+    let mut need = vec![0u32; s.mats.len()];
+    for w in &s.watch {
+        let Some(n) = need.get_mut(w.mi as usize) else { continue };
+        let side = eyes.iter().map(|(eye, focal)| need_px(w.radius, eye.distance(w.center), *focal)).max().unwrap_or(0);
+        *n = (*n).max(side);
+    }
     let mut want: HashMap<AssetId<Image>, u32> = HashMap::with_capacity(s.tex.len());
-    for (mat, tf, aabb) in &models {
-        let Some(list) = s.mats.get(&mat.id()) else { continue };
-        let (scale, _, _) = tf.to_scale_rotation_translation();
-        let (center, half) = aabb.map_or((Vec3::ZERO, Vec3::splat(0.5)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
-        let radius = (half * scale.abs()).length().max(0.01);
-        let c = tf.transform_point(center);
+    for ((_, list), &n) in s.mats.iter().zip(&need) {
+        if n == 0 {
+            continue;
+        }
         for img in list {
             let Some(t) = s.tex.get(img) else { continue };
-            let side = eyes.iter().map(|(eye, focal)| need_side(radius, eye.distance(c), *focal, t.info.max_side)).max().unwrap_or(MIN_SIDE);
             let w = want.entry(*img).or_insert(MIN_SIDE);
-            *w = (*w).max(side);
+            *w = (*w).max(clamp_side(n, t.info.max_side));
         }
     }
     let Streamer { tex, tasks, .. } = &mut *s;
@@ -285,7 +375,7 @@ fn plan(
 
 /// Прочитанные уровни — в картинки (в пределах бюджета выгрузки кадра), материалы — отметить.
 fn apply(mut images: ResMut<Assets<Image>>, mut materials: ResMut<Assets<StandardMaterial>>, mut s: ResMut<Streamer>) {
-    let Streamer { tex, users, tasks, ready, .. } = &mut *s;
+    let Streamer { tex, users, tasks, ready, touched, .. } = &mut *s;
     tasks.retain_mut(|(id, side, task)| {
         if !task.is_finished() {
             return true;
@@ -321,6 +411,7 @@ fn apply(mut images: ResMut<Assets<Image>>, mut materials: ResMut<Assets<Standar
         // ничего не отмечает (только запись через него), поэтому `into_inner`.
         for m in users.get(&id).into_iter().flatten() {
             materials.get_mut(*m).map(|m| m.into_inner());
+            touched.insert(*m);
         }
     }
     let waiting = tex.values().filter(|t| !t.failed && (t.loading || t.want > t.resident)).count();

@@ -24,7 +24,7 @@ impl Plugin for TexturesPlugin {
         // После рассылки событий ассетов: новая картинка видна системе в том же кадре, что и
         // извлечению в мир отрисовки, — успеваем спрятать её от видеокарты до первой выгрузки
         // (иначе сырая картинка без мипов сначала уходила в видеокарту целиком, а потом ещё раз).
-        app.add_systems(PostUpdate, mip_model_images.after(bevy::asset::AssetEventSystems));
+        app.add_systems(PostUpdate, mip_model_images.after(bevy::asset::AssetEventSystems).after(crate::gpu_upload::UploadPacing));
         // Текстуры моделей отдельными файлами (`*.mtex.jpg`): из кэша без распаковки.
         app.register_asset_loader(crate::model_textures::ModelTextureLoader);
     }

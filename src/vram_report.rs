@@ -38,6 +38,8 @@ static MAIN_ENTITIES: AtomicU64 = AtomicU64::new(0);
 /// или нужны и там, и там).
 static MAIN_MESH_BYTES: AtomicU64 = AtomicU64::new(0);
 static MAIN_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Самые крупные картинки, чьи данные лежат в основном мире (путь, флаги, МБ).
+static MAIN_IMAGE_TOP: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 impl Plugin for VramReportPlugin {
     fn build(&self, app: &mut App) {
@@ -144,6 +146,30 @@ fn count_main(world: &mut World, mut last: Local<Option<Instant>>) {
         MAIN_IMAGES.store(images.len() as u64, Ordering::Relaxed);
         let bytes: u64 = images.iter().filter_map(|(_, i)| i.data.as_ref()).map(|d| d.len() as u64).sum();
         MAIN_IMAGE_BYTES.store(bytes, Ordering::Relaxed);
+        // Кто держит данные в основном мире: по флагам (только основной / оба мира / только
+        // видеокарта — тогда это ещё не выгруженное) и самые крупные с путями.
+        let server = world.get_resource::<AssetServer>();
+        let mut by_usage: HashMap<String, (u64, usize)> = HashMap::new();
+        let mut top: Vec<(u64, String)> = Vec::new();
+        for (id, img) in images.iter() {
+            let Some(d) = img.data.as_ref() else { continue };
+            let usage = format!("{:?}", img.asset_usage);
+            let e = by_usage.entry(usage.clone()).or_default();
+            e.0 += d.len() as u64;
+            e.1 += 1;
+            let path = server.and_then(|s| s.get_path(id)).map_or_else(|| format!("{id:?}"), |p| p.to_string());
+            let size = img.texture_descriptor.size;
+            top.push((d.len() as u64, format!("{path} {}×{}×{} {:?} {usage}", size.width, size.height, size.depth_or_array_layers, img.texture_descriptor.format)));
+        }
+        top.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut out = String::new();
+        for (usage, (b, n)) in &by_usage {
+            out += &format!("  картинки {usage}: {n} шт, {:.0} МБ\n", *b as f64 / 1048576.0);
+        }
+        for (b, what) in top.iter().take(12) {
+            out += &format!("  {:>6.1} МБ  {what}\n", *b as f64 / 1048576.0);
+        }
+        *MAIN_IMAGE_TOP.lock().unwrap_or_else(|e| e.into_inner()) = out;
     }
     if let Some(m) = world.get_resource::<Assets<StandardMaterial>>() {
         MAIN_MATERIALS.store(m.len() as u64, Ordering::Relaxed);
@@ -371,6 +397,7 @@ fn report(device: Res<RenderDevice>, images: Res<RenderAssets<GpuImage>>, pipeli
         mb(MAIN_MESH_BYTES.load(Ordering::Relaxed)),
         mb(MAIN_IMAGE_BYTES.load(Ordering::Relaxed))
     );
+    out += &MAIN_IMAGE_TOP.lock().unwrap_or_else(|e| e.into_inner());
     out += &process_memory();
     out += &heap_summary();
     out += &counters_summary(device.wgpu_device());
