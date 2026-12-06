@@ -8,6 +8,10 @@
 Запуск (Blender как модуль: pip install bpy):
     python3 tools/models/build_items.py              # все предметы
     python3 tools/models/build_items.py spatha gold_coin # только эти
+    python3 tools/models/build_items.py --shard 3/12     # каждый 12-й, начиная с 3-го (для
+                                                         # запекания на нескольких машинах)
+    python3 tools/models/build_items.py --no-icons       # только модели и текстуры, иконки
+                                                         # остаются прежними
 
 Как добавить предмет: написать функцию с декоратором
 @item(ключ, (ширина, высота), name="Название из items.rs", pose=...) и запустить скрипт с этим ключом.
@@ -821,7 +825,8 @@ def build(key):
     spec["fn"]()
     K.setup_studio()
     K.icon_camera(K.PARTS, spec["cells"], spec["azimuth"], spec["elevation"], spec["margin"], spec["roll"])
-    K.render_icon(os.path.join(K.OUT_ICONS, key + ".png"))
+    if "--no-icons" not in sys.argv:
+        K.render_icon(os.path.join(K.OUT_ICONS, key + ".png"))
     w, h = spec["cells"]
     # Текстуры не меньше 1024 (правило проекта), даже у мелких предметов.
     bake = max(K.BAKE_SIZE, 1024)
@@ -831,8 +836,17 @@ def build(key):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    argv = sys.argv[1:]
+    shard = None
+    if "--shard" in argv:
+        k = argv.index("--shard")
+        i, n = (int(x) for x in argv[k + 1].split("/"))
+        shard = (i, n)
+        del argv[k:k + 2]
+    args = [a for a in argv if not a.startswith("-")]
     keys = args or list(ITEMS)
+    if shard is not None:
+        keys = keys[shard[0]::shard[1]]
     for k in keys:
         if k not in ITEMS:
             raise SystemExit(f"нет предмета {k}; есть: {', '.join(ITEMS)}")

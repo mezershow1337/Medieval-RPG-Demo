@@ -4,7 +4,8 @@
 Запуск: в Blender (Scripting → Run Script, или через BlenderMCP), либо как модуль Python
 (`pip install bpy==4.5.*` под Python 3.11), либо
     blender --background --python tools/textures/blender_thatch.py -- <папка_вывода>
-Пишет MrpgThatch_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (1024²),
+Пишет MrpgThatch_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (2048²,
+MRPG_SIZE=1024 — меньше),
 дальше их забирает tools/textures/build_surface_textures.py (слой "thatch").
 
 Тайл — 1.5×1.5 м: 5 рядов по 0.3 м по скату. Ряд — пучки шириной 10–18 см, в пучке
@@ -17,7 +18,7 @@ import bpy, math, os, random, sys, time
 
 OUT = globals().get("MRPG_OUT") or (sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(os.path.expanduser("~"), "mrpg_thatch"))
 os.makedirs(OUT, exist_ok=True)
-SIZE = 1024
+SIZE = int(globals().get("MRPG_SIZE") or os.environ.get("MRPG_SIZE") or 2048)
 PERIOD = 1.5
 COURSE = 0.3          # шаг рядов по скату
 N_COURSES = 5         # PERIOD / COURSE

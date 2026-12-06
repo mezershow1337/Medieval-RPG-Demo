@@ -9,10 +9,43 @@
   * маски рисунка oval_design.png / round_design.png (2048², make_design_masks() — обычный python
     с Pillow, не Blender) — положить в E:/Downloads\\mrpg_shields.
 
-Результат: assets/models/shields.glb (shield_oval.body/.boss, shield_round.body/.boss, карты 1024²,
-умбоны 512²). Оси: в Blender строим B = (gx, -gz, gy), экспорт glTF даёт (x, z, -y): лицо щита
-смотрит в -z игры, рукоять поперёк обратной стороны (client::SHIELD_GRIP).
+Результат: assets/models/shields.glb (shield_oval.body/.boss, shield_round.body/.boss, карты 2048²
+и у доски, и у умбона; MRPG_SIZE=1024 — меньше). Оси: в Blender строим B = (gx, -gz, gy),
+экспорт glTF даёт (x, z, -y): лицо щита смотрит в -z игры, рукоять поперёк обратной стороны (client::SHIELD_GRIP).
+
+Без Blender на ПК (bpy как модуль, на серверах GitHub): tools/bake/shields.py — качает фото
+ambientCG, задаёт папки через MRPG_SHIELD_SRC (zip ambientCG) и MRPG_SHIELD_WORK (рабочая папка)
+и выполняет шаги по порядку; MRPG_PREVIEW=0 — без снимков-превью (EEVEE без окна не рендерит).
 """
+
+import os
+
+SRC = os.environ.get("MRPG_SHIELD_SRC") or r"E:\Downloads\mrpg_tex"
+WORK = os.environ.get("MRPG_SHIELD_WORK") or r"E:\Downloads\mrpg_shields"
+TEXD = os.path.join(WORK, "tex")
+BAKED = os.path.join(WORK, "bake")
+# Фото ambientCG: 2K — не мельче карт щита.
+RES = os.environ.get("MRPG_PHOTO_RES") or "2K"
+# Карты доски и умбона (были 1024 и 512). Заливка за краем островов UV растёт с размером.
+BODY = int(os.environ.get("MRPG_SIZE") or 2048)
+BOSS = BODY
+MARGIN = 8 * max(1, BODY // 1024)
+PREVIEW = os.environ.get("MRPG_PREVIEW", "1") != "0"
+
+
+def use_scene(sc):
+    """Сцена щитов — текущая. Без окна (bpy как модуль) сцена одна: её заранее зовут mrpg_shields."""
+    import bpy
+    if bpy.context.window is not None:
+        bpy.context.window.scene = sc
+    elif bpy.context.scene != sc:
+        raise RuntimeError("без окна сцена щитов должна быть текущей (bpy.context.scene.name = 'mrpg_shields')")
+
+
+def render_still(sc):
+    import bpy
+    if PREVIEW:
+        bpy.ops.render.render(write_still=True, scene=sc.name)
 
 
 def make_design_masks(out_dir="."):
@@ -60,9 +93,9 @@ def make_design_masks(out_dir="."):
 def step_01():
     """Распаковать нужные CC0-текстуры ambientCG из mrpg_tex."""
     import os, zipfile
-    d=r"E:\Downloads\mrpg_tex"
+    d=SRC
     names=sorted(os.listdir(d))
-    out=r"E:\Downloads\mrpg_shields\tex"
+    out=TEXD
     os.makedirs(out, exist_ok=True)
     want=["Planks021","Planks039","Leather037","Leather014","Metal047B","Metal048C","Fabric045","Wood060","Wood049","Wood066","Rust","Metal053C"]
     got={}
@@ -78,9 +111,9 @@ def step_01():
 def step_02():
     """догрузить Wood098."""
     import os, zipfile
-    d=r"E:\Downloads\mrpg_tex"; out=r"E:\Downloads\mrpg_shields\tex"
+    d=SRC; out=TEXD
     for w in ["Wood098"]:
-        z=zipfile.ZipFile(os.path.join(d,w+"_1K-JPG.zip")); sub=os.path.join(out,w); os.makedirs(sub,exist_ok=True); z.extractall(sub)
+        z=zipfile.ZipFile(os.path.join(d,w+f"_{RES}-JPG.zip")); sub=os.path.join(out,w); os.makedirs(sub,exist_ok=True); z.extractall(sub)
     result=os.listdir(out)
 
 
@@ -91,7 +124,7 @@ def step_03():
 
     # Своя сцена, чтобы не мешать другим (ворота, водоросли).
     sc = bpy.data.scenes.get("mrpg_shields") or bpy.data.scenes.new("mrpg_shields")
-    bpy.context.window.scene = sc
+    use_scene(sc)
     for o in list(sc.collection.all_objects):
         bpy.data.objects.remove(o, do_unlink=True)
 
@@ -220,8 +253,8 @@ def step_03():
 def step_04():
     """материалы из фото-текстур и масок рисунка."""
     import bpy, math
-    T = r"E:\Downloads\mrpg_shields\tex"
-    D = r"E:\Downloads\mrpg_shields"
+    T = TEXD
+    D = WORK
     def img(path, color=True):
         im = bpy.data.images.load(path, check_existing=True)
         if not color: im.colorspace_settings.name = "Non-Color"
@@ -302,7 +335,7 @@ def step_04():
         mask = tex(nt, design, uv, color=False); mask.extension = "CLIP"
         ms = nt.nodes.new("ShaderNodeSeparateColor"); nt.links.new(mask.outputs[0], ms.inputs[0])
         leather_uv = planar_xz(nt, 1.6)
-        lc = tex(nt, T + r"\Leather037\Leather037_1K-JPG_Color.jpg", leather_uv)
+        lc = tex(nt, os.path.join(T, "Leather037", f"Leather037_{RES}-JPG_Color.jpg"), leather_uv)
         col = mixc(nt, ms.outputs[0], field, c_r)
         col = mixc(nt, ms.outputs[1], col, c_g)
         # Краска лежит по коже: фактура кожи просвечивает, мазки кисти, выцветание.
@@ -325,7 +358,7 @@ def step_04():
         nt.links.new(col, bsdf.inputs["Base Color"])
         rough = math_(nt, "ADD", 0.55, math_(nt, "MULTIPLY", chip, 0.2))
         nt.links.new(rough, bsdf.inputs["Roughness"])
-        nrm = normal_map(nt, T + r"\Leather037\Leather037_1K-JPG_NormalGL.jpg", leather_uv, 0.6)
+        nrm = normal_map(nt, os.path.join(T, "Leather037", f"Leather037_{RES}-JPG_NormalGL.jpg"), leather_uv, 0.6)
         bump = nt.nodes.new("ShaderNodeBump"); bump.inputs[0].default_value = 0.25; bump.inputs["Distance"].default_value = 0.002
         nt.links.new(chip, bump.inputs["Height"]); nt.links.new(nrm, bump.inputs["Normal"])
         nt.links.new(bump.outputs[0], bsdf.inputs["Normal"])
@@ -335,20 +368,20 @@ def step_04():
     def back_mat(key):
         m, nt, bsdf = new_mat(f"sh_{key}_back")
         uv = planar_xz(nt, 1.0, swap=True, off=(0.13, 0.31))
-        c = tex(nt, T + r"\Planks021\Planks021_1K-JPG_Color.jpg", uv)
+        c = tex(nt, os.path.join(T, "Planks021", f"Planks021_{RES}-JPG_Color.jpg"), uv)
         col = mixc(nt, 1.0, c.outputs[0], (0.78, 0.6, 0.42, 1), "MULTIPLY")
         o = sep(nt, coords(nt))
         grime = ramp(nt, math_(nt, "ADD", noise(nt, coords(nt), 7.0, 6.0, 0.6), math_(nt, "MULTIPLY", ramp(nt, math_(nt, "ABSOLUTE", o.outputs[0]), 0.25, 0.0), ramp(nt, math_(nt, "ABSOLUTE", o.outputs[2]), 0.12, 0.0))), 0.45, 1.1)
         col = mixc(nt, math_(nt, "MULTIPLY", grime, 0.6), col, (0.3, 0.22, 0.15, 1), "MULTIPLY")
         nt.links.new(col, bsdf.inputs["Base Color"])
-        r = tex(nt, T + r"\Planks021\Planks021_1K-JPG_Roughness.jpg", uv, color=False)
+        r = tex(nt, os.path.join(T, "Planks021", f"Planks021_{RES}-JPG_Roughness.jpg"), uv, color=False)
         nt.links.new(math_(nt, "MULTIPLY_ADD", r.outputs[0], 0.25, 0.62) if False else math_(nt, "ADD", math_(nt, "MULTIPLY", r.outputs[0], 0.25), 0.62), bsdf.inputs["Roughness"])
-        nt.links.new(normal_map(nt, T + r"\Planks021\Planks021_1K-JPG_NormalGL.jpg", uv, 1.0), bsdf.inputs["Normal"])
+        nt.links.new(normal_map(nt, os.path.join(T, "Planks021", f"Planks021_{RES}-JPG_NormalGL.jpg"), uv, 1.0), bsdf.inputs["Normal"])
         return m
 
     def end_grain_mat(key):
         m, nt, bsdf = new_mat(f"sh_{key}_edge")
-        c = tex(nt, T + r"\Wood060\Wood060_1K-JPG_Color.jpg", scale_vec(nt, coords(nt), 3.0), proj="BOX")
+        c = tex(nt, os.path.join(T, "Wood060", f"Wood060_{RES}-JPG_Color.jpg"), scale_vec(nt, coords(nt), 3.0), proj="BOX")
         nt.links.new(mixc(nt, 1.0, c.outputs[0], (0.7, 0.6, 0.5, 1), "MULTIPLY"), bsdf.inputs["Base Color"])
         bsdf.inputs["Roughness"].default_value = 0.8
         return m
@@ -360,7 +393,7 @@ def step_04():
         ang = math_(nt, "ARCTAN2", o.outputs[2], o.outputs[0])
         st = math_(nt, "FRACT", math_(nt, "MULTIPLY", ang, 31.0))
         stitch = ramp(nt, math_(nt, "ABSOLUTE", math_(nt, "SUBTRACT", st, 0.5)), 0.12, 0.06)
-        c = tex(nt, T + r"\Leather037\Leather037_1K-JPG_Color.jpg", scale_vec(nt, coords(nt), 2.5), proj="BOX")
+        c = tex(nt, os.path.join(T, "Leather037", f"Leather037_{RES}-JPG_Color.jpg"), scale_vec(nt, coords(nt), 2.5), proj="BOX")
         col = mixc(nt, 1.0, c.outputs[0], (0.95, 0.8, 0.62, 1), "MULTIPLY")
         wear = ramp(nt, noise(nt, coords(nt), 40.0, 6.0, 0.6), 0.5, 0.8)
         col = mixc(nt, math_(nt, "MULTIPLY", wear, 0.35), col, (0.85, 0.7, 0.5, 1), "SCREEN")
@@ -375,11 +408,11 @@ def step_04():
     def handle_mat(key):
         m, nt, bsdf = new_mat(f"sh_{key}_handle")
         o = sep(nt, coords(nt))
-        wood = tex(nt, T + r"\Wood060\Wood060_1K-JPG_Color.jpg", comb(nt, math_(nt, "MULTIPLY", o.outputs[0], 1.5), math_(nt, "MULTIPLY", o.outputs[1], 8.0)))
+        wood = tex(nt, os.path.join(T, "Wood060", f"Wood060_{RES}-JPG_Color.jpg"), comb(nt, math_(nt, "MULTIPLY", o.outputs[0], 1.5), math_(nt, "MULTIPLY", o.outputs[1], 8.0)))
         wrap_zone = ramp(nt, math_(nt, "ABSOLUTE", o.outputs[0]), 0.066, 0.062)
         spiral = math_(nt, "FRACT", math_(nt, "ADD", math_(nt, "MULTIPLY", o.outputs[0], 55.0), math_(nt, "MULTIPLY", o.outputs[2], 20.0)))
         ridge = ramp(nt, math_(nt, "ABSOLUTE", math_(nt, "SUBTRACT", spiral, 0.5)), 0.5, 0.35)
-        lc = tex(nt, T + r"\Leather037\Leather037_1K-JPG_Color.jpg", scale_vec(nt, coords(nt), 4.0), proj="BOX")
+        lc = tex(nt, os.path.join(T, "Leather037", f"Leather037_{RES}-JPG_Color.jpg"), scale_vec(nt, coords(nt), 4.0), proj="BOX")
         leather = mixc(nt, ridge, mixc(nt, 1.0, lc.outputs[0], (0.55, 0.4, 0.3, 1), "MULTIPLY"), mixc(nt, 1.0, lc.outputs[0], (0.85, 0.66, 0.48, 1), "MULTIPLY"))
         col = mixc(nt, wrap_zone, mixc(nt, 1.0, wood.outputs[0], (0.85, 0.72, 0.58, 1), "MULTIPLY"), leather)
         nt.links.new(col, bsdf.inputs["Base Color"])
@@ -391,7 +424,7 @@ def step_04():
     # ---------- железо: кованый умбон, тёмный, с ржавчиной в углублениях ----------
     def iron_mat(name):
         m, nt, bsdf = new_mat(name)
-        c = tex(nt, T + r"\Metal053C\Metal053C_1K-JPG_Color.jpg", scale_vec(nt, coords(nt), 6.0), proj="BOX")
+        c = tex(nt, os.path.join(T, "Metal053C", f"Metal053C_{RES}-JPG_Color.jpg"), scale_vec(nt, coords(nt), 6.0), proj="BOX")
         base = mixc(nt, 1.0, c.outputs[0], (0.32, 0.31, 0.3, 1), "MULTIPLY")
         hammer = noise(nt, coords(nt), 90.0, 3.0, 0.5)
         rust_n = noise(nt, coords(nt), 22.0, 8.0, 0.65)
@@ -406,8 +439,8 @@ def step_04():
         return m
 
     mats = {}
-    mats["oval_front"] = front_mat("oval", (0.42, 0.06, 0.035, 1), D + r"\oval_design.png", (0.78, 0.56, 0.16, 1), (0.86, 0.82, 0.7, 1))
-    mats["round_front"] = front_mat("round", (0.6, 0.43, 0.17, 1), D + r"\round_design.png", (0.1, 0.085, 0.07, 1), (0.86, 0.82, 0.7, 1))
+    mats["oval_front"] = front_mat("oval", (0.42, 0.06, 0.035, 1), os.path.join(D, "oval_design.png"), (0.78, 0.56, 0.16, 1), (0.86, 0.82, 0.7, 1))
+    mats["round_front"] = front_mat("round", (0.6, 0.43, 0.17, 1), os.path.join(D, "round_design.png"), (0.1, 0.085, 0.07, 1), (0.86, 0.82, 0.7, 1))
     for k in ("oval", "round"):
         mats[k + "_back"] = back_mat(k); mats[k + "_edge"] = end_grain_mat(k); mats[k + "_rim"] = rim_mat(k); mats[k + "_handle"] = handle_mat(k)
     mats["iron"] = iron_mat("sh_iron")
@@ -456,9 +489,9 @@ def step_05():
         d = Vector(target) - cam.location
         cam.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
         sc.render.filepath = path
-        bpy.ops.render.render(write_still=True, scene=sc.name)
-    shot(r"E:\Downloads\mrpg_shields\prev_front.png", (0.0, 2.6, 0.15), (0.0, 0.0, 0.0))
-    shot(r"E:\Downloads\mrpg_shields\prev_back.png", (0.25, -2.4, 0.4), (0.0, 0.0, 0.0))
+        render_still(sc)
+    shot(os.path.join(WORK, "prev_front.png"), (0.0, 2.6, 0.15), (0.0, 0.0, 0.0))
+    shot(os.path.join(WORK, "prev_back.png"), (0.25, -2.4, 0.4), (0.0, 0.0, 0.0))
     result = {"ok": True}
 
 
@@ -522,10 +555,10 @@ def step_07():
     def shot(path, loc, target):
         cam.location = Vector(loc); d = Vector(target) - cam.location
         cam.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
-        sc.render.filepath = path; bpy.ops.render.render(write_still=True, scene=sc.name)
-    shot(r"E:\Downloads\mrpg_shields\prev_front.png", (0.3, 2.4, 0.35), (0.0, 0.0, 0.0))
-    shot(r"E:\Downloads\mrpg_shields\prev_back.png", (0.25, -2.4, 0.4), (0.0, 0.0, 0.0))
-    shot(r"E:\Downloads\mrpg_shields\prev_close.png", (-0.62, -0.5, 0.1), (-0.5, 0.0, 0.0))
+        sc.render.filepath = path; render_still(sc)
+    shot(os.path.join(WORK, "prev_front.png"), (0.3, 2.4, 0.35), (0.0, 0.0, 0.0))
+    shot(os.path.join(WORK, "prev_back.png"), (0.25, -2.4, 0.4), (0.0, 0.0, 0.0))
+    shot(os.path.join(WORK, "prev_close.png"), (-0.62, -0.5, 0.1), (-0.5, 0.0, 0.0))
     result = {"round_fix": bool(n)}
 
 
@@ -569,9 +602,9 @@ def step_08():
     def shot(path, loc, target):
         cam.location = Vector(loc); d = Vector(target) - cam.location
         cam.rotation_euler = d.to_track_quat("-Z", "Y").to_euler()
-        sc.render.filepath = path; bpy.ops.render.render(write_still=True, scene=sc.name)
-    shot(r"E:\Downloads\mrpg_shields\prev_back.png", (0.25, -2.4, 0.4), (0.0, 0.0, 0.0))
-    shot(r"E:\Downloads\mrpg_shields\prev_close.png", (-0.62, -0.5, 0.1), (-0.5, 0.0, 0.0))
+        sc.render.filepath = path; render_still(sc)
+    shot(os.path.join(WORK, "prev_back.png"), (0.25, -2.4, 0.4), (0.0, 0.0, 0.0))
+    shot(os.path.join(WORK, "prev_close.png"), (-0.62, -0.5, 0.1), (-0.5, 0.0, 0.0))
     result = log
 
 
@@ -579,7 +612,7 @@ def step_09():
     """слить детали в body и boss."""
     import bpy
     sc = bpy.data.scenes["mrpg_shields"]
-    bpy.context.window.scene = sc
+    use_scene(sc)
     for o in sc.collection.all_objects: o.location.x = 0.0
     def join(names, newname):
         bpy.ops.object.select_all(action="DESELECT")
@@ -606,7 +639,7 @@ def step_09():
 def step_10():
     """UV: развёртка, обод отдельной полосой."""
     import bpy, os
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
     sc.render.engine = "CYCLES"; sc.cycles.samples = 8; sc.cycles.device = "CPU"
     try:
         prefs = bpy.context.preferences.addons["cycles"].preferences
@@ -617,8 +650,8 @@ def step_10():
             sc.cycles.device = "GPU"
     except Exception as e:
         pass
-    sc.render.bake.margin = 8
-    OUT = r"E:\Downloads\mrpg_shields\bake"
+    sc.render.bake.margin = MARGIN
+    OUT = BAKED
     os.makedirs(OUT, exist_ok=True)
     def bake(obj, size, kind, tag, noncolor):
         name = f"{obj.name}_{tag}"
@@ -639,7 +672,7 @@ def step_10():
         return im.filepath_raw
     done = []
     for k in ("oval", "round"):
-        for part, size in (("body", 1024), ("boss", 512)):
+        for part, size in (("body", BODY), ("boss", BOSS)):
             o = bpy.data.objects[f"shield_{k}.{part}"]
             for kind, tag, nc in (("DIFFUSE", "col", False), ("ROUGHNESS", "rough", True), ("NORMAL", "nrm", True)):
                 done.append(bake(o, size, kind, tag, nc))
@@ -649,8 +682,8 @@ def step_10():
 def step_11():
     """запечь цвет, шероховатость и нормали."""
     import bpy, os
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
-    OUT = r"E:\Downloads\mrpg_shields\bake"
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
+    OUT = BAKED
     def bake(obj, size, kind, tag):
         im = bpy.data.images[f"{obj.name}_{tag}"]
         for slot in obj.material_slots:
@@ -662,14 +695,14 @@ def step_11():
     for k in ("oval", "round"):
         o = bpy.data.objects[f"shield_{k}.body"]
         for kind, tag in (("DIFFUSE", "col"), ("ROUGHNESS", "rough"), ("NORMAL", "nrm")):
-            bake(o, 1024, kind, tag)
+            bake(o, BODY, kind, tag)
     result = {"ok": 1}
 
 
 def step_12():
     """UV рукояти вдоль волокон."""
     import bpy, bmesh, math
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
     res = {}
     for k, rx, ry in (("oval", 0.42, 0.52), ("round", 0.43, 0.43)):
         o = bpy.data.objects[f"shield_{k}.body"]
@@ -708,7 +741,7 @@ def step_12():
 def step_13():
     """перепечь после правки UV."""
     import bpy, os
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
     def bake(obj, kind, tag):
         im = bpy.data.images[f"{obj.name}_{tag}"]
         for slot in obj.material_slots:
@@ -727,7 +760,7 @@ def step_13():
 def step_14():
     """последние правки сетки."""
     import bpy, bmesh
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
     for k in ("oval", "round"):
         o = bpy.data.objects[f"shield_{k}.body"]
         rim_idx = [i for i, s in enumerate(o.material_slots) if s.material.name == f"sh_{k}_rim"][0]
@@ -769,7 +802,7 @@ def step_14():
 def step_15():
     """итоговые материалы на запечённых картах."""
     import bpy, os
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
     def final_mat(name, col, rough, nrm, metallic):
         m = bpy.data.materials.get(name) or bpy.data.materials.new(name)
         m.use_nodes = True; nt = m.node_tree; nt.nodes.clear()
@@ -799,18 +832,18 @@ def step_15():
     bpy.ops.object.select_all(action="DESELECT")
     for o in objs: o.select_set(True)
     bpy.context.view_layer.objects.active = objs[0]
-    path = r"E:\Downloads\mrpg_shields\shields.glb"
+    path = os.path.join(WORK, "shields.glb")
     bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True, export_yup=True, export_apply=True,
                               export_image_format="JPEG", export_jpeg_quality=90, export_tangents=True, export_materials="EXPORT")
-    bpy.ops.wm.save_as_mainfile(filepath=r"E:\Downloads\mrpg_shields\shields.blend", copy=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(WORK, "shields.blend"), copy=True)
     result = {"size": os.path.getsize(path)}
 
 
 def step_16():
     """экспорт shields.glb."""
     import bpy, os
-    sc = bpy.data.scenes["mrpg_shields"]; bpy.context.window.scene = sc
-    path = r"E:\Downloads\mrpg_shields\shields.glb"
+    sc = bpy.data.scenes["mrpg_shields"]; use_scene(sc)
+    path = os.path.join(WORK, "shields.glb")
     objs = [bpy.data.objects[f"shield_{k}.{p}"] for k in ("oval", "round") for p in ("body", "boss")]
     bpy.ops.object.select_all(action="DESELECT")
     for o in objs: o.select_set(True)

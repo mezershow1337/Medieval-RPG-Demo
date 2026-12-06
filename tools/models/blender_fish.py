@@ -3,8 +3,8 @@
 На ПК владельца через BlenderMCP (переменная OUT — папка) или так:
     blender --background --python tools/models/blender_fish.py -- E:/Downloads/mrpg_tex/fish
 
-Пишет `fish.glb` (меши `fish.<вид>`) и `fish_atlas.png` (1024², клетки 512×256: два столбца,
-четыре ряда). В игре: assets/models/fish.glb и assets/textures/fish_atlas.png (sea_life.rs).
+Пишет `fish.glb` (меши `fish.<вид>`) и `fish_atlas.png` (2048², клетки 1024×512: два столбца,
+четыре ряда; MRPG_SIZE=1024 — меньше). В игре: assets/models/fish.glb и assets/textures/fish_atlas.png (sea_life.rs).
 
 Рыбы черноморские, жившие тут и в VI веке:
   0 mullet     — кефаль-лобан (Mugil cephalus): серебристая, спина свинцовая, тёмные продольные
@@ -32,7 +32,9 @@ from mathutils import Vector  # noqa: E402
 
 if "OUT" not in globals():
     OUT = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(os.getcwd(), "fish")
-TEX = globals().get("TEX", 1024)
+TEX = globals().get("TEX") or int(os.environ.get("MRPG_SIZE") or 2048)
+# Заливка за краем клеток: 6 пикселей на каждые 1024 (в мип-уровнях та же, что у атласа 1024).
+MARGIN = 6 * max(1, TEX // 1024)
 SCENE = "mrpg_fish"
 
 # Клетка вида в атласе: (столбец, ряд) из 2×4.
@@ -429,10 +431,10 @@ def main():
     for ob in obs:
         ob.select_set(True, view_layer=vl)
     vl.objects.active = obs[0]
-    sc.render.bake.margin = 6
+    sc.render.bake.margin = MARGIN
     sc.render.bake.use_clear = False
     with bpy.context.temp_override(scene=sc, view_layer=vl, active_object=obs[0], selected_objects=obs, selected_editable_objects=obs, object=obs[0]):
-        bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"}, margin=6, use_clear=False)
+        bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"}, margin=MARGIN, use_clear=False)
     path = os.path.join(OUT, "fish_atlas.png")
     img.filepath_raw = path
     img.file_format = "PNG"

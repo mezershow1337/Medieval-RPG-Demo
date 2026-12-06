@@ -37,8 +37,12 @@ from humanrig import B, BONES  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 FAST = "--fast" in sys.argv
-TEX = 512 if FAST else 1024
+TEX = 1024 if FAST else 2048
 TEX_HI = 1024 if FAST else 2048
+# Рельеф карт нормалей подбирался на текстурах 1024: у вдвое большей текстуры перепад высоты
+# между соседними текселями вдвое меньше, и сила нормалей растёт вместе с размером, чтобы
+# рельеф остался прежним (так же поднимали снаряжение до 2048, см. props.py).
+NS = TEX / 1024
 # Детали, у которых есть ближняя ступень (.lod0) из подразделённой сетки. Волосы, бороды, усы,
 # брови и щетина (теперь в hair.glb) — без неё: их ленты и так тонкие и плотные, а их цели
 # формы (по 10 на деталь) Bevy держит в одном буфере видеокарты с пределом 128 МБ: с волосами
@@ -47,6 +51,12 @@ TEX_HI = 1024 if FAST else 2048
 FINE_PARTS = ("body.head", "body.hands", "body.trunk", "tunic.byz", "tunic.goth", "tunic.kaftan", "tunic.court",
               "trousers", "trousers.short", "wraps", "boots", "shoes", "mail", "lamellar")
 FINE_SUFFIX = "@1"  # группа граней подразделённой сетки: "body@1", "helper-tights@1"
+
+
+def pad(size):
+    """Заливка вокруг островов UV (тексели): 6 на каждые 1024, чтобы в мип-уровнях дальних
+    видов у швов оставалось столько же заливки, сколько у текстур 1024."""
+    return 6 * max(1, size // 1024)
 
 
 def srgb(*c):
@@ -366,7 +376,7 @@ class Builder:
         t1 = time.time()
         out = run_shader(shader, P, N, hit)
         t2 = time.time()
-        res = {k: bake.dilate(as3(val, hit.shape), hit, 6) for k, val in out.items()}
+        res = {k: bake.dilate(as3(val, hit.shape), hit, pad(size)) for k, val in out.items()}
         print(f"  запекание {size}: растр {t1 - t0:.1f} c, шейдер {t2 - t1:.1f} c, расширение {time.time() - t2:.1f} c")
         # Где запекалась текстура: по этой поверхности ближняя ступень берёт свои UV.
         res["_src"] = (rest, part.uv, np.asarray(part.tris), np.asarray(part.src))
@@ -502,7 +512,7 @@ class Builder:
         P, N = img[..., :3], img[..., 3:6]
         N /= np.maximum(np.linalg.norm(N, axis=-1, keepdims=True), 1e-9)
         out = run_shader(shader, P, N, hit)
-        tex = {k: bake.dilate(as3(val, hit.shape), hit, 6) for k, val in out.items()}
+        tex = {k: bake.dilate(as3(val, hit.shape), hit, pad(size)) for k, val in out.items()}
         return self.material(name, tex, **kw)
 
 
@@ -1095,7 +1105,7 @@ def people(bld):
         col *= (1 - pupil * 0.95)[..., None]
         return {"color": col, "rough": np.full_like(cosang, 0.08), "height": iris * 0.0}
 
-    eye_mat = bld.rigid_bake(eye_mesh, TEX, eye_shader, "eyes", metallic=0.0)
+    eye_mat = bld.rigid_bake(eye_mesh, TEX, eye_shader, "eyes", normal_strength=NS, metallic=0.0)
     bld.emit_rigid("eyes", [(eye_mesh, eye_mat)], bone="head", follow=True)
 
     # Волосы, бороды и брови — в hair.glb (hair.py).
@@ -1129,7 +1139,7 @@ def people(bld):
         tex_top = bld.bake(top, TEX_HI, sh)
         tex_top.pop("alpha")
         m_top = bld.material(f"tunic_{style}", tex_top, normal_strength=1.5, double=True, metallic=0.0)
-        m_neck = bld.material(f"tunic_{style}.neck", bld.bake(neck_part, TEX, sh), normal_strength=1.5, alpha_cutoff=0.5, double=True, metallic=0.0)
+        m_neck = bld.material(f"tunic_{style}.neck", bld.bake(neck_part, TEX, sh), normal_strength=1.5 * NS, alpha_cutoff=0.5, double=True, metallic=0.0)
         tex_sk = bld.bake(sk, TEX_HI, sh)
         tex_sk.pop("alpha")
         m_sk = bld.material(f"tunic_{style}.skirt", tex_sk, normal_strength=1.5, double=True, metallic=0.0)
@@ -1143,8 +1153,8 @@ def people(bld):
     # Тени складок под хламидой и у пояса — запечены в Blender.
     t_top = chlamys.apply_ao(t_top, chlamys.load_ao("tunic_court_ao.png", TEX), 0.6)
     t_sk = chlamys.apply_ao(t_sk, chlamys.load_ao("tunic_court_skirt_ao.png", TEX), 0.85)
-    m_top = bld.material("tunic_court", t_top, normal_strength=1.5, double=True, metallic=1.0)
-    m_sk = bld.material("tunic_court.skirt", t_sk, normal_strength=1.5, double=True, metallic=1.0)
+    m_top = bld.material("tunic_court", t_top, normal_strength=1.5 * NS, double=True, metallic=1.0)
+    m_sk = bld.material("tunic_court.skirt", t_sk, normal_strength=1.5 * NS, double=True, metallic=1.0)
     bld.emit("tunic.court", [(top, m_top), (sk, m_sk)])
 
     # Хламида комита поверх туники.
@@ -1156,15 +1166,15 @@ def people(bld):
         return 0.004 - 0.014 * smooth(0.6, 0.68, r[:, 1])
 
     trousers = tights(lambda c: 0.06 < c[1] < 1.0 and abs(c[0]) < 0.17, trousers_off, 1)
-    m_trousers = bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), double=True, metallic=0.0)
+    m_trousers = bld.material("trousers", bld.bake(trousers, TEX, trousers_shader), normal_strength=NS, double=True, metallic=0.0)
     bld.emit("trousers", [(trousers, m_trousers)])
     # С обмотками (0.07–0.47 м) голень штанов не нужна: обмотки её закрывают, а на сгибе колена
     # штаны проступали сквозь них серыми пятнами. Край — под обмотками, с запасом в 5 см.
     trousers_short = tights(lambda c: 0.42 < c[1] < 1.0 and abs(c[0]) < 0.17, trousers_off, 1)
-    bld.emit("trousers.short", [(trousers_short, bld.material("trousers.short", bld.bake(trousers_short, TEX, trousers_shader), double=True, metallic=0.0))])
+    bld.emit("trousers.short", [(trousers_short, bld.material("trousers.short", bld.bake(trousers_short, TEX, trousers_shader), normal_strength=NS, double=True, metallic=0.0))])
 
     wraps = tights(lambda c: 0.07 < c[1] < 0.47 and abs(c[0]) < 0.17, lambda r: 0.009 + 0.004 * smooth(0.12, 0.3, r[:, 1]), 2)
-    bld.emit("wraps", [(wraps, bld.material("wraps", bld.bake(wraps, TEX, wraps_shader), normal_strength=2.0, double=True, metallic=0.0))])
+    bld.emit("wraps", [(wraps, bld.material("wraps", bld.bake(wraps, TEX, wraps_shader), normal_strength=2.0 * NS, double=True, metallic=0.0))])
 
     def flatten_sole(part, off):
         pos = part.pos.copy()
@@ -1174,7 +1184,7 @@ def people(bld):
         return part
 
     boots = flatten_sole(tights(lambda c: c[1] < 0.3 and abs(c[0]) < 0.2, lambda r: 0.007 + 0.006 * smooth(0.2, 0.28, r[:, 1]), 4), 0)
-    bld.emit("boots", [(boots, bld.material("boots", bld.bake(boots, TEX, boots_shader), normal_strength=2.0, metallic=0.0))])
+    bld.emit("boots", [(boots, bld.material("boots", bld.bake(boots, TEX, boots_shader), normal_strength=2.0 * NS, metallic=0.0))])
     shoes = flatten_sole(tights(lambda c: c[1] < 0.115 and abs(c[0]) < 0.2, 0.006, 4), 0)
     bld.emit("shoes", [(shoes, bld.material("shoes", bld.bake(shoes, TEX_HI, boots_shader), normal_strength=2.0 * 4, metallic=0.0))])
 

@@ -1,0 +1,132 @@
+# Запекание текстур и моделей на серверах GitHub: там доступны фото-источники генераторов
+# (ambientCG, Poly Haven, MakeHuman) и много машин сразу (см. tools/bake/bake.py).
+# Запуск — push в ветку claude/…, в котором поменялся tools/bake/jobs.txt (другие push-и его
+# не запускают): каждая строка «имя: команда» идёт на своей машине, изменённые файлы assets/ и
+# src/ коммитятся в ту же ветку одним коммитом.
+name: Bake
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["tools/bake/jobs.txt"]
+
+permissions:
+  contents: write
+
+# Следующий запуск ждёт, пока закончится текущий (не отменяет его).
+concurrency:
+  group: bake-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: python3 tools/bake/bake.py plan tools/bake/jobs.txt >> "$GITHUB_OUTPUT"
+
+  bake:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJson(needs.plan.outputs.jobs) }}
+    name: ${{ matrix.job.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Скачанные фото и сетка MakeHuman: со второго запуска не качаются заново.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mrpg-ambientcg
+            ~/.cache/mrpg-makehuman
+          key: bake-sources-${{ matrix.job.name }}-${{ github.run_id }}
+          restore-keys: |
+            bake-sources-${{ matrix.job.name }}-
+            bake-sources-
+
+      - name: Blender и библиотеки
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxrender1 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libgl1 libegl1 > /dev/null
+          pip install -q bpy==5.3.0 numpy pillow scipy
+
+      - name: Запекание
+        env:
+          JOB_CMD: ${{ matrix.job.cmd }}
+        run: bash -euo pipefail -c "$JOB_CMD"
+
+      - name: Результат
+        run: python3 tools/bake/bake.py collect out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bake-${{ matrix.job.name }}
+          path: out
+          retention-days: 3
+          compression-level: 0
+
+  commit:
+    needs: bake
+    if: ${{ !cancelled() && needs.bake.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    steps:
+      # Голова ветки, а не запечённый коммит: пока шло запекание, в ветку могли прийти правки.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 20
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: baked
+          pattern: bake-*
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/mrpg-ambientcg
+            ~/.cache/mrpg-makehuman
+          key: bake-sources-after-${{ github.run_id }}
+          restore-keys: |
+            bake-sources-
+
+      - name: Сборка из частей (строки «after»)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxrender1 libxxf86vm1 libxfixes3 libxi6 libxkbcommon0 libsm6 libgl1 libegl1 > /dev/null
+          pip install -q bpy==5.3.0 numpy pillow scipy
+          python3 tools/bake/bake.py apply baked
+          python3 tools/bake/bake.py after tools/bake/jobs.txt
+          rm -rf bake-out
+
+      - name: Коммит в ветку
+        run: |
+          # Таблицы размеров и рукоятей предметов — по всем моделям сразу (задачи видели только свои).
+          python3 tools/models/item_bounds.py
+          python3 tools/models/item_grips.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A assets src
+          if git diff --cached --quiet; then echo "изменений нет"; exit 0; fi
+          git commit -q -m "Запекание на серверах GitHub: $(grep -v '^#' tools/bake/jobs.txt | grep -c ':') задач" \
+            -m "Задачи: $(grep -v '^#' tools/bake/jobs.txt | cut -d: -f1 | tr '\n' ' ')"
+          for i in 1 2 3 4; do
+            git push origin "HEAD:${{ github.ref_name }}" && exit 0
+            git pull --rebase origin "${{ github.ref_name }}"
+          done
+          exit 1

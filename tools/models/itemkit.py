@@ -27,7 +27,9 @@ OUT_ICONS = os.path.join(ROOT, "assets", "icons", "items")
 # Пикселей на клетку инвентаря в файле иконки (в игре клетка 44 px; запас под 4K).
 ICON_PX_PER_CELL = 128
 ICON_SAMPLES = 160
-BAKE_SIZE = 1024
+# Текстуры предмета (цвет, ORM, нормали) — 2048: в игре они сжимаются в BC7, а мелкие мип-уровни
+# дальних предметов строит сама игра. MRPG_BAKE_SIZE=1024 — быстрее, для проверки.
+BAKE_SIZE = int(os.environ.get("MRPG_BAKE_SIZE") or 2048)
 
 
 # =========================================================================== сцена
@@ -999,7 +1001,9 @@ def bake_and_export(key, pose, bake_size=BAKE_SIZE, squash=1.0):
             tex_nodes.append((m, t))
 
         scene.cycles.samples = 16
-        scene.render.bake.margin = 6
+        # Заливка за краем островов UV: 6 пикселей на каждые 1024 — в мип-уровнях дальних видов
+        # у швов остаётся столько же заливки, сколько у прежних текстур 1024.
+        scene.render.bake.margin = 6 * max(1, bake_size // 1024)
         bpy.ops.object.select_all(action="DESELECT")
         body.select_set(True)
         bpy.context.view_layer.objects.active = body
