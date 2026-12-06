@@ -382,7 +382,7 @@ class Cards:
 
     def __init__(self, roots, spacing, length, tiles, width=0.012, segs=4, lift=(0.003, 0.006), lift_jitter=0.0015,
                  hug_until=None, gravity=None, cut=None, flow=None, twist=0.3, taper=0.0, drape=False, seed=1,
-                 min_len=0.008, steer=None, clear=None, face=None, slide=False):
+                 min_len=0.008, steer=None, clear=None, face=None, slide=False, fall=None):
         self.roots, self.spacing, self.length, self.tiles = roots, spacing, length, tiles
         self.width, self.segs, self.lift, self.lift_jitter = width, segs, lift, lift_jitter
         self.hug_until = hug_until  # P -> bool: пока истинно — прижимать к голове
@@ -399,6 +399,9 @@ class Cards:
         # Свободная лента, упёршаяся в спину или шею, скользит по ним вниз (длинные волосы
         # сзади), а не останавливается; на плечах (кожа смотрит вверх) ложится как обычно.
         self.slide = slide
+        # Куда тянет свободную ленту её вес (по умолчанию прямо вниз). Борода падает вниз и
+        # чуть вперёд: свисает с челюсти, а не ложится на горло.
+        self.fall = DOWN if fall is None else unit(np.asarray(fall, float))
 
 
 # =============================================================================================
@@ -478,7 +481,7 @@ def grow(head, cs, flow, roots, rng, step=0.0025):
         hug = np.ones(len(idx), bool) if cs.hug_until is None else cs.hug_until(q)
         if cs.gravity is not None:
             g = cs.gravity(s[idx] / L[idx], q)
-            d = unit(d * (1 - g[:, None]) + DOWN * g[:, None])
+            d = unit(d * (1 - g[:, None]) + cs.fall * g[:, None])
         # Свободно висящие — не вдавливаются в кожу (касательная + вниз).
         if prev is not None:
             pd = np.array([prev.get(i, d[k]) for k, i in enumerate(idx)])
