@@ -16,6 +16,7 @@ use bevy::app::MainScheduleOrder;
 use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
+use bevy::render::renderer::{render_system, RenderGraph, RenderGraphSystems};
 use bevy::render::{Render, RenderApp, RenderSystems};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -40,6 +41,14 @@ static MAIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static RENDER: [AtomicU64; RENDER_MARKS] = [const { AtomicU64::new(0) }; RENDER_MARKS];
 const RENDER_MARKS: usize = 6;
 const RENDER_NAMES: [&str; RENDER_MARKS - 1] = ["меши/виды", "очередь", "сортировка+подготовка", "запись команд", "уборка"];
+/// Главное в «записи команд» — `render_system`: запись проходов всех камер, отправка
+/// (`queue.submit`) и показ кадра (снимки экрана и present). Отметки: начало и конец записи
+/// проходов, конец отправки, конец `render_system`. Отметки выше стоят
+/// внутри наборов, которые в Bevy 0.20 упорядочены слабо, поэтому их границы примерные;
+/// эти — точные: упорядочены строго, но только с `render_system` и внутри него.
+static SUBMIT: [AtomicU64; SUBMIT_MARKS] = [const { AtomicU64::new(0) }; SUBMIT_MARKS];
+const SUBMIT_MARKS: usize = 4;
+const SUBMIT_NAMES: [&str; SUBMIT_MARKS - 1] = ["проходы", "отправка", "показ кадра"];
 
 fn now_us() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_micros() as u64
@@ -51,6 +60,10 @@ fn mark_main(i: usize) -> impl FnMut() {
 
 fn mark_render(i: usize) -> impl FnMut() {
     move || RENDER[i].store(now_us(), Ordering::Relaxed)
+}
+
+fn mark_submit(i: usize) -> impl FnMut() {
+    move || SUBMIT[i].store(now_us(), Ordering::Relaxed)
 }
 
 impl Plugin for PerfLogPlugin {
@@ -86,6 +99,15 @@ impl Plugin for PerfLogPlugin {
                     mark_render(3).in_set(RenderSystems::Render),
                     mark_render(4).in_set(RenderSystems::Cleanup),
                     mark_render(5).in_set(RenderSystems::PostCleanup),
+                    mark_submit(3).in_set(RenderSystems::Render).after(render_system),
+                ),
+            );
+            render.add_systems(
+                RenderGraph,
+                (
+                    mark_submit(0).in_set(RenderGraphSystems::Begin),
+                    mark_submit(1).after(RenderGraphSystems::Render).before(RenderGraphSystems::Submit),
+                    mark_submit(2).in_set(RenderGraphSystems::Finish),
                 ),
             );
         }
@@ -100,6 +122,7 @@ struct Acc {
     worst: f32,
     main: [f32; 3],
     render: [f32; RENDER_MARKS - 1],
+    submit: [f32; SUBMIT_MARKS - 1],
     header: bool,
     dumped: bool,
 }
@@ -133,6 +156,10 @@ fn write_report(
     let r: Vec<u64> = RENDER.iter().map(|a| a.load(Ordering::Relaxed)).collect();
     for i in 0..RENDER_MARKS - 1 {
         acc.render[i] += ms(r[i], r[i + 1]);
+    }
+    let sub: Vec<u64> = SUBMIT.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    for i in 0..SUBMIT_MARKS - 1 {
+        acc.submit[i] += ms(sub[i], sub[i + 1]);
     }
     if acc.secs < 5.0 {
         return;
@@ -183,6 +210,13 @@ fn write_report(
     out += &format!("  ЦП мир: PreUpdate {:.1}  Update {:.1}  PostUpdate {:.1} мс\n", acc.main[0] / n, acc.main[1] / n, acc.main[2] / n);
     out += "  ЦП отрисовка:";
     for (name, v) in RENDER_NAMES.iter().zip(acc.render) {
+        out += &format!("  {name} {:.1}", v / n);
+    }
+    out += " мс\n";
+    // Долгий показ кадра — процессор ждёт видеокарту (упор в неё); долгие проходы или
+    // отправка — работа процессора.
+    out += "  Отрисовка по частям:";
+    for (name, v) in SUBMIT_NAMES.iter().zip(acc.submit) {
         out += &format!("  {name} {:.1}", v / n);
     }
     out += " мс\n";
