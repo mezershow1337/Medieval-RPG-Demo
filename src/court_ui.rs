@@ -404,13 +404,24 @@ fn rebuild_court(
 /// показывает заново каждый кадр, поэтому прячем его здесь, после всех систем `Update`.
 /// Окно разговора на снимке `MRPG_SHOT_UI=court…` оставляем.
 #[allow(clippy::type_complexity)]
-fn keep_in_shots(ui: Res<CourtUi>, mut roots: Query<(&mut Visibility, Has<CourtRoot>, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>, mut on: Local<Option<(bool, bool)>>) {
+fn keep_in_shots(
+    ui: Res<CourtUi>,
+    scene: Option<Res<crate::settings::SceneTarget>>,
+    mut roots: Query<(Entity, &mut Visibility, Has<CourtRoot>, Has<crate::civil_client::ShotKeep>), (With<Node>, Without<ChildOf>)>,
+    mut on: Local<Option<(bool, bool)>>,
+) {
     let (cam, court) = *on.get_or_insert_with(|| (std::env::var_os("MRPG_CAM").is_some(), std::env::var("MRPG_SHOT_UI").is_ok_and(|s| s.starts_with("court"))));
     if !cam {
         return;
     }
     let other_ui = std::env::var_os("MRPG_SHOT_UI").is_some() || std::env::var_os("MRPG_LAW_DEMO").is_some() || std::env::var_os("MRPG_WORK_DEMO").is_some();
-    for (mut v, is_court, keep) in &mut roots {
+    // Картинка 3D-сцены при масштабе рендера ниже 100 % — тоже корневой узел интерфейса.
+    // Её не прячем: иначе снимок (и замер FPS по снимкам) целиком чёрный.
+    let scene_node = scene.as_ref().and_then(|s| s.node());
+    for (e, mut v, is_court, keep) in &mut roots {
+        if Some(e) == scene_node {
+            continue;
+        }
         let want = if is_court && court && ui.open() {
             Visibility::Inherited
         } else if keep && other_ui && !court {
