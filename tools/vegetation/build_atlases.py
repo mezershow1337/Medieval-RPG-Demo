@@ -1,6 +1,9 @@
-"""Собирает атласы листвы 2×2 из спрайтов, отрендеренных в Blender (blender_vegetation.py).
+"""Собирает атласы листвы 2×2 из спрайтов, отрендеренных в Blender (blender_foliage_sprites.py).
 
-    python3 tools/vegetation/build_atlases.py <папка со спрайтами> <папка для атласов>
+    python3 tools/vegetation/build_atlases.py <папка со спрайтами> <папка для атласов> [клетка]
+
+Клетка по умолчанию 1024 px — атласы 2048×2048 (спрайты рендерятся в 2048²).
+Тон под прежние атласы выравнивает match_atlas_tone.py.
 
 Прозрачные пиксели заливаются цветом ближайшего листа (dilation), чтобы на мип-уровнях
 края листвы не темнели.
@@ -17,7 +20,7 @@ ATLASES = {
     "pine": ["pine_0", "pine_1", "pine_2", "pine_3"],
     "scale": ["scale_0", "scale_1", "scale_2", "scale_3"],
 }
-CELL = 512
+CELL = int(sys.argv[3]) if len(sys.argv) > 3 else 1024
 
 
 def dilate(rgba: np.ndarray) -> np.ndarray:

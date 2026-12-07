@@ -1,9 +1,9 @@
 """Генератор деревьев и кустов Таврики для игры (запускается в Blender на ПК через BlenderMCP).
 
-Дерево = ствол и ветви (трубки с корой Bark014, ambientCG CC0) + листва-карточки с атласом
-веточек (атлас отрендерен из фотоскана Poly Haven island_tree_02 (CC0) и из процедурных
-пучков хвои/чешуйчатых веточек, см. build_atlases.py) + дальний «импостор» (две скрещённые
-плоскости с видом дерева сбоку).
+Дерево = ствол и ветви (трубки с корой игры из tools/bake/bark.py; если в MRPG_VEG_BARK лежит
+Bark014 — с ней) + листва-карточки с атласом веточек (свои процедурные веточки, хвоя и
+чешуйчатые побеги из blender_foliage_sprites.py, см. build_atlases.py) + дальний «импостор»
+(две скрещённые плоскости с видом дерева сбоку).
 
 В каждом .glb три меша на LOD: `<id>_lod0_bark`, `<id>_lod0_leaf`, `<id>_lod1_bark`,
 `<id>_lod1_leaf`, `<id>_imp`. Второй UV-канал (TEXCOORD_1): x — сила качания на ветру
@@ -21,8 +21,8 @@ from mathutils import Matrix, Quaternion, Vector
 
 ATLAS_DIR = os.environ.get("MRPG_VEG_ATLAS", r"E:\Downloads\mrpg_veg\atlas")
 BARK_DIR = os.environ.get("MRPG_VEG_BARK", r"E:\Downloads\mrpg_veg\bark")
-# Размер картинки импостора: по правилу проекта текстуры 1024×1024.
-IMP_SIZE = 1024
+# Размер картинки импостора: 2048×2048, как остальные текстуры (MRPG_IMP_SIZE — для пробы меньше).
+IMP_SIZE = int(os.environ.get("MRPG_IMP_SIZE") or 2048)
 
 
 # Множитель цвета коры (линейный); тот же стоит в src/vegetation.rs (BARK_TINT).
@@ -495,6 +495,13 @@ def make_conifer(tid, sp, seed):
     return meshes, crown_c
 
 
+def bark_texture(kind, own):
+    """Кора: Bark014 из MRPG_VEG_BARK, а если её там нет — своя кора игры рядом с атласами
+    (bark_albedo.jpg и bark_nrm.jpg из tools/bake/bark.py; в игре на неё тот же BARK_TINT)."""
+    path = os.path.join(BARK_DIR, f"Bark014_1K-JPG_{kind}.jpg")
+    return path if os.path.exists(path) else os.path.join(ATLAS_DIR, own)
+
+
 def materials():
     """Материалы для превью/рендера импостора (в игре материалы свои)."""
     def img(path, srgb=True):
@@ -511,10 +518,10 @@ def materials():
     o = nt.nodes.new("ShaderNodeOutputMaterial")
     p = nt.nodes.new("ShaderNodeBsdfPrincipled")
     t = nt.nodes.new("ShaderNodeTexImage")
-    t.image = img(os.path.join(BARK_DIR, "Bark014_1K-JPG_Color.jpg"))
+    t.image = img(bark_texture("Color", "bark_albedo.jpg"))
     nm = nt.nodes.new("ShaderNodeNormalMap")
     tn = nt.nodes.new("ShaderNodeTexImage")
-    tn.image = img(os.path.join(BARK_DIR, "Bark014_1K-JPG_NormalGL.jpg"), False)
+    tn.image = img(bark_texture("NormalGL", "bark_nrm.jpg"), False)
     # Bark014 светлый: приглушаем до серо-бурой коры (в игре — тот же множитель).
     mul = nt.nodes.new("ShaderNodeMix")
     mul.data_type = "RGBA"
