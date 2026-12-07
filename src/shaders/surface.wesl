@@ -125,14 +125,6 @@ const SKIP_ZERO: bool = false;
 @else
 const SKIP_ZERO: bool = true;
 
-// Число шагов поиска рельефа — по длине сдвига в точках экрана (см. `photo_plane_d`).
-// `SURF_POM_FIXED` (переменная окружения `MRPG_POM_FIXED=1`) — прежние 7–16 шагов всегда:
-// только для замеров «до/после».
-@if(SURF_POM_FIXED)
-const POM_ADAPTIVE: bool = false;
-@else
-const POM_ADAPTIVE: bool = true;
-
 // Взгляд (от точки к камере), направление на солнце, сила эффекта (гаснет с расстоянием)
 // и вес текущей проекции — задаются во фрагментном шейдере перед выборками.
 var<private> pom_view: vec3<f32>;
@@ -191,17 +183,7 @@ fn photo_plane_d(layer: i32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, t: ve
         // Под скользящим углом сдвиг ограничен, иначе рисунок «плывёт».
         let slide = vec2<f32>(dot(pom_view, t), -dot(pom_view, b)) / max(vz, 0.3);
         let span = -slide * depth * scale;
-        // Шагов столько, чтобы каждый сдвигал выборку не больше чем на полточки экрана:
-        // высоты читаются с мипа по размеру точки, мельче точки в них ничего нет, и частые
-        // шаги дают ту же картинку. Длина сдвига в точках — через обратную матрицу
-        // производных uv. Больше шагов, чем раньше, не бывает (вплотную и под скользящим
-        // углом — те же 7–16), меньше — там, где весь сдвиг рельефа в одну-две точки.
-        var steps = i32(mix(16.0, 7.0, vz));
-        if POM_ADAPTIVE {
-            let det = dx.x * dy.y - dx.y * dy.x;
-            let span_px = length(vec2<f32>(dy.y * span.x - dy.x * span.y, dx.x * span.y - dx.y * span.x)) / max(abs(det), 1e-12);
-            steps = clamp(i32(min(ceil(span_px * 2.0), 16.0)), 2, steps);
-        }
+        let steps = i32(mix(16.0, 7.0, vz));
         let dl = 1.0 / f32(steps);
         var d = 0.0;
         var prev_gap = 0.0;
