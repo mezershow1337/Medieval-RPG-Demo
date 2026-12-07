@@ -182,6 +182,11 @@ pub fn run(start: crate::menu::Start) {
     level::keep_meshes();
     level::prebuild();
     App::new()
+        // Команда к сущности, которая исчезла в том же кадре, — не повод останавливать игру: пишем
+        // предупреждение в журнал. По умолчанию Bevy на такой ошибке паникует; так игра падала с
+        // «Entity despawned», когда торговцев перестраивали в кадр сборки скелета (см.
+        // `rig::attach_rigs`, там это исправлено), — запас на похожие гонки в других местах.
+        .set_error_handler(bevy::ecs::error::warn)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), ..default() }),
             ..default()

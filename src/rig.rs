@@ -804,82 +804,132 @@ pub fn weapon_mesh(weapon: WeaponKind) -> Option<&'static str> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn attach_rigs(
-    mut commands: Commands,
-    mut models: ResMut<CharacterModels>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    rigs: Query<(Entity, &NeedsRig, Has<LegsOnly>)>,
-    weapons: Query<(Entity, &NeedsWeapon)>,
-    shields: Query<(Entity, &NeedsShield)>,
-    arms: Query<(Entity, &NeedsViewArm)>,
-    net: Option<Res<crate::client::NetState>>,
-) {
-    for (e, need, legs_only) in &rigs {
-        let outfit = need.0;
-        let mut joints = [Entity::PLACEHOLDER; BONES];
-        for bone in 0..BONES {
-            let parent = PARENT[bone].map(|p| joints[p]).unwrap_or(e);
-            let joint = commands.spawn((Transform::from_translation(REST[bone]), Visibility::default())).id();
-            commands.entity(parent).add_child(joint);
-            joints[bone] = joint;
-        }
-        commands.entity(e).with_children(|p| {
-            for layer in outfit.layers().into_iter().filter(|l| !legs_only || is_leg_layer(l)) {
-                models.spawn_part(p, &mut materials, layer, Some(&outfit), Some(&joints), false, true);
-            }
-        });
-        commands.entity(e).remove::<NeedsRig>().insert((Rig { joints }, RigPose::default(), RigBulk(outfit.shape.heavy)));
+/// Кости и детали для всех, кто их ждёт (`NeedsRig`, `NeedsWeapon`, `NeedsShield`,
+/// `NeedsViewArm`). Собираем одной командой, которая смотрит на сущность в момент выполнения: в
+/// том же кадре её могли убрать (торговцы и мастера приходят с сервера заново, прохожий ушёл из
+/// виду). Раньше кости цеплялись к уже исчезнувшей сущности, и игра падала с «Entity despawned».
+fn attach_rigs(mut commands: Commands, waiting: Query<Entity, Or<(With<NeedsRig>, With<NeedsWeapon>, With<NeedsShield>, With<NeedsViewArm>)>>) {
+    let list: Vec<Entity> = waiting.iter().collect();
+    if !list.is_empty() {
+        commands.queue(move |world: &mut World| dress(world, &list));
     }
-    for (e, need) in &weapons {
-        let Some(name) = weapon_mesh(need.0) else {
-            commands.entity(e).remove::<NeedsWeapon>();
-            continue;
-        };
-        commands.entity(e).remove::<NeedsWeapon>().with_children(|w| {
-            models.spawn_part(w, &mut materials, &format!("{name}.blade"), None, None, true, false);
-            models.spawn_part(w, &mut materials, &format!("{name}.hilt"), None, None, false, false);
-        });
+}
+
+/// Что ждёт сущность — читаем в момент сборки, а не в кадре, когда её нашли.
+struct Wants {
+    rig: Option<(Outfit, bool)>,
+    weapon: Option<WeaponKind>,
+    shield: Option<ShieldKind>,
+    arm: Option<(Option<Outfit>, bool)>,
+}
+
+fn wants(ent: EntityRef) -> Wants {
+    Wants {
+        rig: ent.get::<NeedsRig>().map(|n| (n.0, ent.contains::<LegsOnly>())),
+        weapon: ent.get::<NeedsWeapon>().map(|n| n.0),
+        shield: ent.get::<NeedsShield>().map(|n| n.0),
+        arm: ent.get::<NeedsViewArm>().map(|n| (n.0, n.1)),
     }
-    for (e, need) in &shields {
-        let name = match need.0 {
-            ShieldKind::Oval => "shield_oval",
-            ShieldKind::Round => "shield_round",
-        };
-        commands.entity(e).remove::<NeedsShield>().with_children(|s| {
-            models.spawn_part(s, &mut materials, &format!("{name}.body"), None, None, false, false);
-            models.spawn_part(s, &mut materials, &format!("{name}.boss"), None, None, false, false);
-        });
-    }
-    for (e, need) in &arms {
-        let my_id = net.as_ref().and_then(|n| n.my_id).unwrap_or(0);
-        let outfit = need.0.unwrap_or_else(|| Outfit::for_actor(ActorKind::Player, my_id));
-        let left = need.1;
-        // Настоящие только плечо, предплечье и кисть своей стороны; остальные кости — одна
-        // сущность с нулевым масштабом у плеча, всё, что на них висит, схлопывается в точку.
-        let mut arm = [Entity::PLACEHOLDER; 3];
-        for i in 0..3 {
-            let parent = if i == 0 { e } else { arm[i - 1] };
-            let joint = commands.spawn((Transform::default(), Visibility::default())).id();
-            commands.entity(parent).add_child(joint);
-            arm[i] = joint;
-        }
-        let hidden = commands.spawn((Transform::from_scale(Vec3::ZERO), Visibility::default())).id();
-        commands.entity(arm[0]).add_child(hidden);
-        let mut joints = [hidden; BONES];
-        let bones = if left { [Bone::UpperArmL, Bone::ForearmL, Bone::HandL] } else { [Bone::UpperArmR, Bone::ForearmR, Bone::HandR] };
-        for (bone, joint) in bones.into_iter().zip(arm) {
-            joints[bone as usize] = joint;
-        }
-        commands.entity(e).with_children(|p| {
-            for layer in outfit.layers() {
-                if layer.starts_with("body.hands") || layer.starts_with("tunic") || matches!(layer, "mail" | "lamellar" | "gambeson" | "gloves" | "vambraces") {
-                    models.spawn_part(p, &mut materials, layer, Some(&outfit), Some(&joints), false, false);
+}
+
+fn dress(world: &mut World, list: &[Entity]) {
+    let my_id = world.get_resource::<crate::client::NetState>().and_then(|n| n.my_id).unwrap_or(0);
+    // Команды копим, пока модели и материалы вынуты из мира, а выполняем, когда они на месте:
+    // хукам и наблюдателям новых сущностей ресурсы могут понадобиться.
+    let queue = world.try_resource_scope(|world, mut models: Mut<CharacterModels>| {
+        world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            let mut commands = Commands::new(&mut queue, world);
+            for &e in list {
+                // Сущность исчезла в этом кадре — собирать не для кого.
+                let Ok(ent) = world.get_entity(e) else { continue };
+                let want = wants(ent);
+                if let Some((outfit, legs_only)) = want.rig {
+                    rig_body(&mut commands, &mut models, &mut materials, e, outfit, legs_only);
+                }
+                if let Some(kind) = want.weapon {
+                    rig_weapon(&mut commands, &mut models, &mut materials, e, kind);
+                }
+                if let Some(kind) = want.shield {
+                    rig_shield(&mut commands, &mut models, &mut materials, e, kind);
+                }
+                if let Some((outfit, left)) = want.arm {
+                    let outfit = outfit.unwrap_or_else(|| Outfit::for_actor(ActorKind::Player, my_id));
+                    rig_view_arm(&mut commands, &mut models, &mut materials, e, outfit, left);
                 }
             }
-        });
-        commands.entity(e).remove::<NeedsViewArm>().insert(ViewArm { joints: arm, left });
+            drop(commands);
+            queue
+        })
+    });
+    if let Some(mut queue) = queue {
+        queue.apply(world);
     }
+}
+
+fn rig_body(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, e: Entity, outfit: Outfit, legs_only: bool) {
+    let mut joints = [Entity::PLACEHOLDER; BONES];
+    for bone in 0..BONES {
+        let parent = PARENT[bone].map(|p| joints[p]).unwrap_or(e);
+        let joint = commands.spawn((Transform::from_translation(REST[bone]), Visibility::default())).id();
+        commands.entity(parent).add_child(joint);
+        joints[bone] = joint;
+    }
+    commands.entity(e).with_children(|p| {
+        for layer in outfit.layers().into_iter().filter(|l| !legs_only || is_leg_layer(l)) {
+            models.spawn_part(p, materials, layer, Some(&outfit), Some(&joints), false, true);
+        }
+    });
+    commands.entity(e).remove::<NeedsRig>().insert((Rig { joints }, RigPose::default(), RigBulk(outfit.shape.heavy)));
+}
+
+fn rig_weapon(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, e: Entity, kind: WeaponKind) {
+    let Some(name) = weapon_mesh(kind) else {
+        commands.entity(e).remove::<NeedsWeapon>();
+        return;
+    };
+    commands.entity(e).remove::<NeedsWeapon>().with_children(|w| {
+        models.spawn_part(w, materials, &format!("{name}.blade"), None, None, true, false);
+        models.spawn_part(w, materials, &format!("{name}.hilt"), None, None, false, false);
+    });
+}
+
+fn rig_shield(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, e: Entity, kind: ShieldKind) {
+    let name = match kind {
+        ShieldKind::Oval => "shield_oval",
+        ShieldKind::Round => "shield_round",
+    };
+    commands.entity(e).remove::<NeedsShield>().with_children(|s| {
+        models.spawn_part(s, materials, &format!("{name}.body"), None, None, false, false);
+        models.spawn_part(s, materials, &format!("{name}.boss"), None, None, false, false);
+    });
+}
+
+fn rig_view_arm(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, e: Entity, outfit: Outfit, left: bool) {
+    // Настоящие только плечо, предплечье и кисть своей стороны; остальные кости — одна
+    // сущность с нулевым масштабом у плеча, всё, что на них висит, схлопывается в точку.
+    let mut arm = [Entity::PLACEHOLDER; 3];
+    for i in 0..3 {
+        let parent = if i == 0 { e } else { arm[i - 1] };
+        let joint = commands.spawn((Transform::default(), Visibility::default())).id();
+        commands.entity(parent).add_child(joint);
+        arm[i] = joint;
+    }
+    let hidden = commands.spawn((Transform::from_scale(Vec3::ZERO), Visibility::default())).id();
+    commands.entity(arm[0]).add_child(hidden);
+    let mut joints = [hidden; BONES];
+    let bones = if left { [Bone::UpperArmL, Bone::ForearmL, Bone::HandL] } else { [Bone::UpperArmR, Bone::ForearmR, Bone::HandR] };
+    for (bone, joint) in bones.into_iter().zip(arm) {
+        joints[bone as usize] = joint;
+    }
+    commands.entity(e).with_children(|p| {
+        for layer in outfit.layers() {
+            if layer.starts_with("body.hands") || layer.starts_with("tunic") || matches!(layer, "mail" | "lamellar" | "gambeson" | "gloves" | "vambraces") {
+                models.spawn_part(p, materials, layer, Some(&outfit), Some(&joints), false, false);
+            }
+        }
+    });
+    commands.entity(e).remove::<NeedsViewArm>().insert(ViewArm { joints: arm, left });
 }
 
 /// Номер цели «sit» у детали: как ткань лежит, когда человек сидит в кресле.
