@@ -1821,15 +1821,18 @@ struct DecorMesh {
     mesh: Mesh,
     /// Клетка мелочи (а не целый участок).
     detail: bool,
-    /// Ступень упрощения клетки (если у клетки есть упрощённые копии).
-    lod: Option<crate::detail_lod::DetailLod>,
+    /// Упрощённые копии клетки для дали по возрастанию допуска: (допуск, м; меш — `None`, если
+    /// вся мелочь клетки мельче допуска и дальше клетка не видна).
+    lods: Vec<(f32, Option<Mesh>)>,
+    /// Половина диагонали рамки клетки, м (для выбора ступени, см. `detail_lod`).
+    radius: f32,
 }
 
 /// Допуски ступеней упрощения мелочи для дали, м: ступень 1 — из полной геометрии, ступень 2 —
 /// из ступени 1 с остатком допуска. Ступень с допуском `e` видна только там, где `e` меньше
 /// полпикселя (`detail_lod`): при 1080 строках и обзоре 80° — с ~37 и ~114 м.
 const LOD_ERRORS: [f32; 2] = [0.02, 0.08];
-/// Клетки мельче (в треугольниках) не упрощаем: выигрыша почти нет, а сущностей больше.
+/// Клетки мельче (в треугольниках) не упрощаем: выигрыша почти нет, а мешей и памяти больше.
 const LOD_MIN_TRIS: usize = 500;
 /// Ступень берётся, только если в ней не больше 3/4 треугольников предыдущей.
 const LOD_KEEP: f32 = 0.75;
@@ -1865,8 +1868,8 @@ fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, cell: Option<f32>
     }
     let detail = cells.len();
     let shells = out.len();
-    out.extend(par_map(cells.into_iter().collect(), |((mat, _, _), mb)| detail_cell(mat, mb, lod)).into_iter().flatten());
-    let steps = out[shells..].iter().filter(|m| m.lod.is_some_and(|l| l.level > 0)).count();
+    out.extend(par_map(cells.into_iter().collect(), |((mat, _, _), mb)| detail_cell(mat, mb, lod)));
+    let steps: usize = out[shells..].iter().map(|m| m.lods.iter().filter(|(_, l)| l.is_some()).count()).sum();
     info!("Меши декора: {} кусков → {} мешей (из них клеток мелочи {}, упрощённых копий {}), {:.2} с", pieces, out.len(), detail, steps, t0.elapsed().as_secs_f32());
     out
 }
@@ -1875,7 +1878,7 @@ fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, cell: Option<f32>
 /// ([`LOD_ERRORS`]). Все ступени — вокруг середины клетки: по ней меряется расстояние, так что
 /// ступени сменяют друг друга на одном и том же расстоянии, без щелей и наложений. Пустая
 /// ступень (вся мелочь клетки мельче допуска) не рисуется: клетка дальше просто не видна.
-fn detail_cell(mat: Mat, mb: MeshBuilder, lod: bool) -> Vec<DecorMesh> {
+fn detail_cell(mat: Mat, mb: MeshBuilder, lod: bool) -> DecorMesh {
     let (a, b) = mb.bounds().unwrap_or_default();
     let origin = (a + b) * 0.5;
     let radius = (b - a).length() * 0.5;
@@ -1890,24 +1893,8 @@ fn detail_cell(mat: Mat, mb: MeshBuilder, lod: bool) -> Vec<DecorMesh> {
             }
         }
     }
-    let levels = 1 + steps.len() as u8;
-    let errors: Vec<f32> = steps.iter().map(|(e, _)| *e).collect();
-    let lod_of = |level: usize| {
-        (levels > 1).then(|| crate::detail_lod::DetailLod {
-            level: level as u8,
-            levels,
-            error: if level == 0 { 0.0 } else { errors[level - 1] },
-            next: errors.get(level).copied(),
-            radius,
-        })
-    };
-    let mut out = vec![finish_decor(mat, mb, origin, true, lod_of(0))];
-    for (i, (_, s)) in steps.into_iter().enumerate() {
-        if !s.is_empty() {
-            out.push(finish_decor(mat, s, origin, true, lod_of(i + 1)));
-        }
-    }
-    out
+    let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, s)))).collect();
+    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb), detail: true, lods, radius }
 }
 
 /// `f` над каждым элементом на всех ядрах; порядок результатов — как у `items`.
@@ -1935,7 +1922,12 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
 }
 
 /// Меш декора, готовый к отправке в видеокарту.
-fn finish_decor(mat: Mat, mb: MeshBuilder, origin: Vec3, detail: bool, lod: Option<crate::detail_lod::DetailLod>) -> DecorMesh {
+fn finish_decor(mat: Mat, mb: MeshBuilder, origin: Vec3, detail: bool) -> DecorMesh {
+    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb), detail, lods: Vec::new(), radius: 0.0 }
+}
+
+/// Меш декора из геометрии: сдвиг против мерцания и только для видеокарты.
+fn finish_mesh(mat: Mat, mb: MeshBuilder) -> Mesh {
     let mut mesh = mb.build();
     // Против мерцания: грани разных материалов, лежащие в одной плоскости, чуть
     // разводим по нормали (ковёр над полом, штукатурка над камнем). Сдвиг в геометрии,
@@ -1943,7 +1935,7 @@ fn finish_decor(mat: Mat, mb: MeshBuilder, origin: Vec3, detail: bool, lod: Opti
     crate::graphics::push_along_normals(&mut mesh, crate::graphics::depth_rank(mat));
     // Геометрия уровня неизменна: после загрузки в видеокарту копию в памяти отпускаем.
     mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-    DecorMesh { mat, origin, mesh, detail, lod }
+    mesh
 }
 
 /// Мелочь куска по клеткам: (материал, клетка x, клетка z) → геометрия.
@@ -1957,7 +1949,7 @@ fn split_piece(mat: Mat, chunk: Chunk, mb: MeshBuilder, cell: Option<f32>) -> (O
     }
     // Огромные плиты (пол на весь мир) и земля за городом — целиком, как раньше.
     let Some(cell) = cell.filter(|_| chunk != (i16::MAX, i16::MAX) && mat != Mat::Terrain) else {
-        return (Some(finish_decor(mat, mb, Vec3::ZERO, false, None)), Vec::new());
+        return (Some(finish_decor(mat, mb, Vec3::ZERO, false)), Vec::new());
     };
     let parts = mb.split_parts(|a, b| {
         if (b - a).max_element() >= SHELL_MIN {
@@ -1972,7 +1964,7 @@ fn split_piece(mat: Mat, chunk: Chunk, mb: MeshBuilder, cell: Option<f32>) -> (O
     let mut details = Vec::new();
     for (key, part) in parts {
         match key {
-            None => shell = Some(finish_decor(mat, part, Vec3::ZERO, false, None)),
+            None => shell = Some(finish_decor(mat, part, Vec3::ZERO, false)),
             Some((cx, cz)) => details.push(((mat, cx, cz), part)),
         }
     }
@@ -2061,13 +2053,13 @@ pub fn spawn_level(
     decor.sort_by_key(|(k, _)| *k);
     let mut materials: HashMap<Mat, Handle<crate::graphics::SurfaceMaterial>> = HashMap::new();
     let split = DetailSplit::from_env();
-    let px = crate::detail_lod::default_px();
     for part in build_decor_meshes(decor, split.cell, split.lod) {
         let mat = part.mat;
         let handle = materials.entry(mat).or_insert_with(|| surfaces.add(crate::graphics::surface_material(mat))).clone();
         // Рамку для отсечения считаем заранее: после загрузки в видеокарту копии меша в памяти не будет.
         let aabb = bevy::camera::primitives::MeshAabb::get_aabb(&part.mesh);
-        let mut e = commands.spawn((Mesh3d(meshes.add(part.mesh)), MeshMaterial3d(handle), Transform::from_translation(part.origin)));
+        let full = meshes.add(part.mesh);
+        let mut e = commands.spawn((Mesh3d(full.clone()), MeshMaterial3d(handle), Transform::from_translation(part.origin)));
         if let Some(aabb) = aabb {
             e.insert(aabb);
         }
@@ -2078,10 +2070,11 @@ pub fn spawn_level(
             // Клетка с одной-двумя мелочами сама мала, и `settings::detail_ranges` прятала бы её
             // вдали — а склеенная мелочь города всегда была видна на всю дальность. Так и оставляем.
             e.insert(crate::settings::NoDetailRange);
-            // Ступени упрощения: дальности сразу (до первой камеры — для 1080 строк), потом их
-            // уточняет `detail_lod` по настоящим камерам.
-            if let Some(lod) = part.lod {
-                e.insert((lod, lod.range(px)));
+            // Ступени упрощения: `detail_lod` подменяет меш по расстоянию до камеры. Рамка —
+            // всегда полной геометрии (вершины копий — её подмножество), Bevy её не пересчитывает.
+            if !part.lods.is_empty() {
+                let steps = part.lods.into_iter().map(|(err, m)| (err, m.map(|m| meshes.add(m)))).collect();
+                e.insert((crate::detail_lod::DetailLod::new(full, steps, part.radius), bevy::camera::visibility::NoAutoAabb));
             }
             if split.no_cpu_culling {
                 e.insert(bevy::camera::visibility::NoCpuCulling);
