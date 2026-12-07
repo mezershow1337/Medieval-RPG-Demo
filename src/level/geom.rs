@@ -688,6 +688,92 @@ impl MeshBuilder {
         self.lathe_arc(c, &prof(r + thick), a0, a1, segs, false);
     }
 
+    /// Делит меш на части по предметам: связные куски (вершины, совпадающие по положению с
+    /// точностью до полумиллиметра, считаются общими — у коробки шесть граней со своими вершинами,
+    /// но это один предмет; сетка та же, что у `graphics::push_along_normals`, так что углы,
+    /// которые она сшивает, остаются в одной части). `part(min, max)` по рамке куска решает,
+    /// в какую часть он пойдёт.
+    /// Нормали, UV, вариант текстуры и контактная тень вершин сохраняются; порядок
+    /// треугольников внутри части — прежний.
+    pub fn split_parts<K: Eq + std::hash::Hash + Copy>(&self, part: impl Fn(Vec3, Vec3) -> K) -> Vec<(K, MeshBuilder)> {
+        let n = self.pos.len();
+        let key = |p: [f32; 3]| ((p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64);
+        // Сварка по положению: у каждой вершины — номер «точки».
+        let mut point_of: std::collections::HashMap<(i64, i64, i64), u32> = std::collections::HashMap::with_capacity(n);
+        let weld: Vec<u32> = self
+            .pos
+            .iter()
+            .map(|p| {
+                let next = point_of.len() as u32;
+                *point_of.entry(key(*p)).or_insert(next)
+            })
+            .collect();
+        let mut parent: Vec<u32> = (0..point_of.len() as u32).collect();
+        fn find(p: &mut [u32], mut x: u32) -> u32 {
+            while p[x as usize] != x {
+                p[x as usize] = p[p[x as usize] as usize];
+                x = p[x as usize];
+            }
+            x
+        }
+        for t in self.idx.chunks_exact(3) {
+            let a = find(&mut parent, weld[t[0] as usize]);
+            for &v in &t[1..] {
+                let b = find(&mut parent, weld[v as usize]);
+                if a != b {
+                    parent[b as usize] = a;
+                }
+            }
+        }
+        // Рамка каждого куска.
+        let mut boxes: std::collections::HashMap<u32, (Vec3, Vec3)> = std::collections::HashMap::new();
+        for t in self.idx.chunks_exact(3) {
+            let r = find(&mut parent, weld[t[0] as usize]);
+            let e = boxes.entry(r).or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+            for &v in t {
+                let p = Vec3::from(self.pos[v as usize]);
+                e.0 = e.0.min(p);
+                e.1 = e.1.max(p);
+            }
+        }
+        let part_of: std::collections::HashMap<u32, K> = boxes.into_iter().map(|(r, (a, b))| (r, part(a, b))).collect();
+        // Раскладка треугольников по частям с переиндексацией вершин.
+        let mut out: Vec<(K, MeshBuilder)> = Vec::new();
+        let mut slot: std::collections::HashMap<K, usize> = std::collections::HashMap::new();
+        let mut remap: Vec<(u32, u32)> = vec![(u32::MAX, 0); n];
+        for t in self.idx.chunks_exact(3) {
+            let r = find(&mut parent, weld[t[0] as usize]);
+            let k = part_of[&r];
+            let s = *slot.entry(k).or_insert_with(|| {
+                out.push((k, MeshBuilder::default()));
+                out.len() - 1
+            });
+            let mb = &mut out[s].1;
+            let mut ids = [0u32; 3];
+            for (j, &v) in t.iter().enumerate() {
+                let (owner, id) = remap[v as usize];
+                ids[j] = if owner == s as u32 {
+                    id
+                } else {
+                    mb.mark(self.variant_at(v));
+                    let id = mb.pos.len() as u32;
+                    mb.pos.push(self.pos[v as usize]);
+                    mb.nrm.push(self.nrm[v as usize]);
+                    mb.uv.push(self.uv[v as usize]);
+                    let o = self.occ_at(v as usize);
+                    if o > 0.0 {
+                        mb.occ.resize(id as usize, 0.0);
+                        mb.occ.push(o);
+                    }
+                    remap[v as usize] = (s as u32, id);
+                    id
+                };
+            }
+            mb.idx.extend_from_slice(&ids);
+        }
+        out
+    }
+
     pub fn build(self) -> Mesh {
         // Вариант текстуры — во втором наборе UV (только если в меше есть не нулевой:
         // у остальных мешей лишнего набора нет).
@@ -886,6 +972,40 @@ mod tests {
     use super::*;
 
     /// UV треугольника — в метрах: черепица на шпиле не тянется, вершина сверху (v = 0).
+    /// Деление по предметам: каждый треугольник попадает ровно в одну часть, предмет (коробка из
+    /// шести граней со своими вершинами) не рвётся, а позиции, нормали, UV, варианты и контактная
+    /// тень вершин остаются прежними.
+    #[test]
+    fn split_parts_keeps_every_triangle_and_its_data() {
+        let mut m = MeshBuilder::default();
+        m.cuboid(Vec3::ZERO, Vec3::splat(0.5));
+        m.mark(3);
+        m.cuboid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.3, 2.0, 0.3));
+        let from = m.pos.len() as u32;
+        m.prism(Vec3::new(20.0, 0.0, 20.0), 0.2, 0.4, 8);
+        m.occlude_from(from, |p| p.y);
+        m.mark(0);
+        // Стена 6 м — «крупное».
+        m.cuboid(Vec3::new(-3.0, 0.0, 5.0), Vec3::new(3.0, 3.0, 5.4));
+        let parts = m.split_parts(|a, b| if (b - a).max_element() >= 4.0 { None } else { Some(((a.x + b.x) / 2.0 / 16.0).floor() as i32) });
+        let key = |t: ([Vec3; 3], [Vec3; 3], [Vec2; 3], u8)| format!("{t:?}");
+        let mut before: Vec<String> = m.triangles_full().map(key).collect();
+        let mut after: Vec<String> = parts.iter().flat_map(|(_, p)| p.triangles_full().map(key).collect::<Vec<_>>()).collect();
+        before.sort();
+        after.sort();
+        assert_eq!(before, after);
+        // Стена — отдельно; три мелких предмета — по своим клеткам x: 0, 0 и 1.
+        let tris = |k: Option<i32>| parts.iter().filter(|(p, _)| *p == k).map(|(_, b)| b.triangles().count()).sum::<usize>();
+        assert_eq!(tris(None), 12);
+        assert_eq!(tris(Some(0)), 24);
+        assert_eq!(tris(Some(1)), m.triangles().count() - 36);
+        // Контактная тень призмы и вариант второй коробки доехали до своих частей.
+        let shaded: f32 = parts.iter().map(|(_, b)| b.occ.iter().sum::<f32>()).sum();
+        assert!((shaded - m.occ.iter().sum::<f32>()).abs() < 1e-4);
+        let marked = parts.iter().map(|(_, b)| b.variant_counts()[3]).sum::<usize>();
+        assert_eq!(marked, m.variant_counts()[3]);
+    }
+
     /// Вариант текстуры едет во втором наборе UV: у каждой вершины тот, что был помечен перед
     /// её добавлением; добавленный меш без меток берёт текущий вариант, а со своими — хранит их.
     #[test]

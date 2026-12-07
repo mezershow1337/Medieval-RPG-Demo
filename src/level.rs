@@ -1783,6 +1783,152 @@ pub fn npc_spawn_hints() -> Vec<Vec3> {
     }
 }
 
+/// Предметы меньше этого (по большей стороне рамки), м, — «мелочь»: делится по клеткам
+/// [`DetailSplit::cell`]. Стены, крыши, полы, земля — крупнее и остаются целыми участками.
+const SHELL_MIN: f32 = 4.0;
+
+/// Как делить мелочь уровня на меши (переменные окружения — для замеров на ПК).
+#[derive(Clone, Copy, Debug)]
+struct DetailSplit {
+    /// Сторона клетки, м (`MRPG_DETAIL_CELL`, по умолчанию 16; 0 — не делить, как раньше).
+    cell: Option<f32>,
+    /// `MRPG_NOCPUCULL=1`: клетки мелочи отсекает только видеокарта (без проверок на процессоре).
+    no_cpu_culling: bool,
+}
+
+impl DetailSplit {
+    fn from_env() -> Self {
+        let cell = match std::env::var("MRPG_DETAIL_CELL").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
+            Some(c) if c <= 0.0 => None,
+            Some(c) => Some(c.clamp(4.0, CHUNK)),
+            None => Some(16.0),
+        };
+        let no_cpu_culling = std::env::var("MRPG_NOCPUCULL").is_ok_and(|v| v.trim() == "1");
+        let s = DetailSplit { cell, no_cpu_culling };
+        info!("Мелочь уровня: клетки {:?} м, отсечение только видеокартой: {}", s.cell, s.no_cpu_culling);
+        s
+    }
+}
+
+/// Готовый к отправке в видеокарту меш декора.
+struct DecorMesh {
+    mat: Mat,
+    /// Начало координат меша в мире (у клеток мелочи — середина клетки, у остального — ноль).
+    origin: Vec3,
+    mesh: Mesh,
+    /// Клетка мелочи (а не целый участок).
+    detail: bool,
+}
+
+/// Меши декора по кускам «материал × участок 64 м». С `cell` каждый кусок делится: крупное
+/// (стены, крыши, полы — предметы от [`SHELL_MIN`]) остаётся одним мешем участка, а мелочь
+/// (утварь, мебель, товары, снопы — 19 из 20 млн треугольников города) раскладывается по клеткам
+/// `cell` × `cell` м (мелочь одного материала из соседних участков, попавшая в одну клетку, —
+/// в один меш). Тогда тень факела, каскад солнца и камера рисуют только клетки, которые
+/// задевают, а не весь участок 64 × 64 м. Каждый предмет целиком в одной клетке, его вершины,
+/// нормали, UV и варианты текстур те же — картинка не меняется. Работа идёт на всех ядрах.
+fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, cell: Option<f32>) -> Vec<DecorMesh> {
+    let t0 = std::time::Instant::now();
+    let pieces = decor.len();
+    // Оболочка — готовые меши; мелочь — по клеткам, ещё не собранная.
+    let split = par_map(decor, |((mat, chunk), mb)| split_piece(mat, chunk, mb, cell));
+    let mut out = Vec::new();
+    let mut cells: std::collections::BTreeMap<(Mat, i32, i32), MeshBuilder> = std::collections::BTreeMap::new();
+    for (shell, details) in split {
+        out.extend(shell);
+        for ((mat, cx, cz), mb) in details {
+            match cells.entry((mat, cx, cz)) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(mb);
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    let m = e.get_mut();
+                    m.mark(0);
+                    m.append(mb);
+                }
+            }
+        }
+    }
+    let detail = cells.len();
+    out.extend(par_map(cells.into_iter().collect(), |((mat, _, _), mb)| {
+        // Меш клетки — вокруг своей середины: по ней видеокарта меряет расстояние до клетки.
+        let (a, b) = mb.bounds().unwrap_or_default();
+        let origin = (a + b) * 0.5;
+        finish_decor(mat, mb.shifted(-origin), origin, true)
+    }));
+    info!("Меши декора: {} кусков → {} мешей (из них клеток мелочи {}), {:.2} с", pieces, out.len(), detail, t0.elapsed().as_secs_f32());
+    out
+}
+
+/// `f` над каждым элементом на всех ядрах; порядок результатов — как у `items`.
+fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8);
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((i, item)) = next else { break };
+                        done.push((i, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Меш декора, готовый к отправке в видеокарту.
+fn finish_decor(mat: Mat, mb: MeshBuilder, origin: Vec3, detail: bool) -> DecorMesh {
+    let mut mesh = mb.build();
+    // Против мерцания: грани разных материалов, лежащие в одной плоскости, чуть
+    // разводим по нормали (ковёр над полом, штукатурка над камнем). Сдвиг в геометрии,
+    // а не `depth_bias` материала: тот плодит варианты конвейеров и тормозит прогрев шейдеров.
+    crate::graphics::push_along_normals(&mut mesh, crate::graphics::depth_rank(mat));
+    // Геометрия уровня неизменна: после загрузки в видеокарту копию в памяти отпускаем.
+    mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+    DecorMesh { mat, origin, mesh, detail }
+}
+
+/// Мелочь куска по клеткам: (материал, клетка x, клетка z) → геометрия.
+type DetailCells = Vec<((Mat, i32, i32), MeshBuilder)>;
+
+/// Один кусок «материал × участок»: готовая оболочка (или весь кусок, если не делим) и мелочь по
+/// клеткам (см. [`build_decor_meshes`]).
+fn split_piece(mat: Mat, chunk: Chunk, mb: MeshBuilder, cell: Option<f32>) -> (Option<DecorMesh>, DetailCells) {
+    if mb.is_empty() {
+        return (None, Vec::new());
+    }
+    // Огромные плиты (пол на весь мир) и земля за городом — целиком, как раньше.
+    let Some(cell) = cell.filter(|_| chunk != (i16::MAX, i16::MAX) && mat != Mat::Terrain) else {
+        return (Some(finish_decor(mat, mb, Vec3::ZERO, false)), Vec::new());
+    };
+    let parts = mb.split_parts(|a, b| {
+        if (b - a).max_element() >= SHELL_MIN {
+            None
+        } else {
+            let c = (a + b) * 0.5;
+            Some(((c.x / cell).floor() as i32, (c.z / cell).floor() as i32))
+        }
+    });
+    drop(mb);
+    let mut shell = None;
+    let mut details = Vec::new();
+    for (key, part) in parts {
+        match key {
+            None => shell = Some(finish_decor(mat, part, Vec3::ZERO, false)),
+            Some((cx, cz)) => details.push(((mat, cx, cz), part)),
+        }
+    }
+    (shell, details)
+}
+
 /// Клиент: создаёт меши, материалы и свет для уровня.
 /// Модели обстановки уровня ([`Layout::props`]): одна загрузка glb на вид, экземпляры делят
 /// меш и текстуры.
@@ -1864,26 +2010,26 @@ pub fn spawn_level(
     let mut decor: Vec<((Mat, Chunk), MeshBuilder)> = decor.into_iter().collect();
     decor.sort_by_key(|(k, _)| *k);
     let mut materials: HashMap<Mat, Handle<crate::graphics::SurfaceMaterial>> = HashMap::new();
-    for ((mat, _chunk), mb) in decor {
-        if mb.is_empty() {
-            continue;
-        }
+    let split = DetailSplit::from_env();
+    for part in build_decor_meshes(decor, split.cell) {
+        let mat = part.mat;
         let handle = materials.entry(mat).or_insert_with(|| surfaces.add(crate::graphics::surface_material(mat))).clone();
-        // Геометрия уровня неизменна: после загрузки в видеокарту копию в памяти отпускаем,
-        // а рамку для отсечения считаем заранее (потом данных меша уже не будет).
-        let mut mesh = mb.build();
-        // Против мерцания: грани разных материалов, лежащие в одной плоскости, чуть
-        // разводим по нормали (ковёр над полом, штукатурка над камнем). Сдвиг в геометрии,
-        // а не `depth_bias` материала: тот плодит варианты конвейеров и тормозит прогрев шейдеров.
-        crate::graphics::push_along_normals(&mut mesh, crate::graphics::depth_rank(mat));
-        let aabb = bevy::camera::primitives::MeshAabb::get_aabb(&mesh);
-        mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-        let mut e = commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(handle), Transform::IDENTITY));
+        // Рамку для отсечения считаем заранее: после загрузки в видеокарту копии меша в памяти не будет.
+        let aabb = bevy::camera::primitives::MeshAabb::get_aabb(&part.mesh);
+        let mut e = commands.spawn((Mesh3d(meshes.add(part.mesh)), MeshMaterial3d(handle), Transform::from_translation(part.origin)));
         if let Some(aabb) = aabb {
             e.insert(aabb);
         }
         if matches!(mat, Mat::Coals | Mat::Water) {
             e.insert(NotShadowCaster);
+        }
+        if part.detail {
+            // Клетка с одной-двумя мелочами сама мала, и `settings::detail_ranges` прятала бы её
+            // вдали — а склеенная мелочь города всегда была видна на всю дальность. Так и оставляем.
+            e.insert(crate::settings::NoDetailRange);
+            if split.no_cpu_culling {
+                e.insert(bevy::camera::visibility::NoCpuCulling);
+            }
         }
     }
 

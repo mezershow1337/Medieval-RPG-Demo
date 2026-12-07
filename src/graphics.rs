@@ -578,6 +578,11 @@ impl SurfaceKey {
         if self.far {
             defs.push("SURF_FARX".into());
         }
+        // Для замеров: читать и проекции фото с нулевым весом, как раньше (см. `SKIP_ZERO`).
+        static ALL_PROJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ALL_PROJ.get_or_init(|| std::env::var("MRPG_SURF_ALL").is_ok_and(|v| v.trim() == "1")) {
+            defs.push("SURF_ALL_PROJ".into());
+        }
         defs
     }
 }
