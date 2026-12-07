@@ -462,6 +462,39 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     foam = clamp(foam * water.shallow.w, 0.0, 1.0);
     N = normalize(mix(N, vec3<f32>(0.0, 1.0, 0.0), foam * 0.6));
 
+    // Освещённость толщи и пены (рассеянный свет, солнце с тенями от берега и кораблей,
+    // факелы): один расчёт для белой поверхности, потом домножаем на цвет.
+    // Считаем сразу, как готова нормаль, — до отражений и бликов: пока Bevy считает свет, у
+    // видеокарты меньше значений на руках, и шейдер укладывается в 128 регистров (на AMD это
+    // две волны на блок вместо одной). Порядок расчётов на картинку не влияет.
+    pbr_input.material.base_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    pbr_input.material.perceptual_roughness = 0.9;
+    pbr_input.material.reflectance = vec3<f32>(0.0);
+    pbr_input.material.metallic = 0.0;
+    pbr_input.material.emissive = vec4<f32>(0.0);
+    pbr_input.N = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), N, 0.35));
+    // Толщу в тени подсвечивает рассеянный свет соседней освещённой воды, поэтому тень корабля
+    // или набережной в воде мягче и светлее, чем на суше: берём свет и с тенями, и без них.
+    var open_input = pbr_input;
+    open_input.flags = pbr_input.flags & ~(1u << 29u);
+    var light: vec3<f32>;
+    var light_body: vec3<f32>;
+    @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION) {
+        // Полная вода пропускает свет целиком (`sky::water_base`, specular_transmission = 1).
+        // Рассеянный цвет у Bevy — base × (1 − пропускание) = 0, а F0 = 0 при reflectance = 0,
+        // поэтому солнце, луна и факелы дают ровно ноль и их тени ничего не меняют: свет с тенями
+        // и без теней совпадает до бита. Считаем его один раз и без теней, а пропускание = 1
+        // сообщаем компилятору явно: тогда он выбрасывает и расчёт этих нулей (картинка та же).
+        open_input.material.specular_transmission = 1.0;
+        light = apply_pbr_lighting(open_input).rgb;
+        light_body = light;
+    }
+    @if(!STANDARD_MATERIAL_SPECULAR_TRANSMISSION) {
+        light = apply_pbr_lighting(pbr_input).rgb;
+        let light_open = apply_pbr_lighting(open_input).rgb;
+        light_body = mix(light, light_open, 0.75);
+    }
+
     // Френель (Шлик, n = 1.33).
     let nv = max(dot(N, v), 0.0);
     // В бухте рябь мельче точки экрана: её склоны повёрнуты к зрителю круче средней
@@ -518,22 +551,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let dm = nhm * nhm * (a2 - 1.0) + 1.0;
     let moon_k = s.moon.w * clamp(s.extra.x, 0.0, 1.0) * smoothstep(0.0, 0.08, moon.y) * (1.0 - 0.9 * clamp(s.extra.y, 0.0, 1.0));
     let spec_moon = vec3<f32>(0.55, 0.6, 0.7) * a2 / (3.14159265 * dm * dm) * f_sun * max(dot(N, moon), 0.0) / max(4.0 * nv * max(dot(N, moon), 0.0) + 0.05, 0.05) * water.params.x * 0.08 * moon_k;
-
-    // Освещённость толщи и пены (рассеянный свет, солнце с тенями от берега и кораблей,
-    // факелы): один расчёт для белой поверхности, потом домножаем на цвет.
-    pbr_input.material.base_color = vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    pbr_input.material.perceptual_roughness = 0.9;
-    pbr_input.material.reflectance = vec3<f32>(0.0);
-    pbr_input.material.metallic = 0.0;
-    pbr_input.material.emissive = vec4<f32>(0.0);
-    pbr_input.N = normalize(mix(vec3<f32>(0.0, 1.0, 0.0), N, 0.35));
-    let light = apply_pbr_lighting(pbr_input).rgb;
-    // Толщу в тени подсвечивает рассеянный свет соседней освещённой воды, поэтому тень корабля
-    // или набережной в воде мягче и светлее, чем на суше: берём свет и с тенями, и без них.
-    var open_input = pbr_input;
-    open_input.flags = pbr_input.flags & ~(1u << 29u);
-    let light_open = apply_pbr_lighting(open_input).rgb;
-    let light_body = mix(light, light_open, 0.75);
 
     // Рассеяние на гребнях волн, просвеченных низким солнцем.
     let sss = pow(max(dot(-v, sun), 0.0), 3.0) * clamp(crest * 1.5 + 0.15, 0.0, 1.0) * smoothstep(0.0, 0.2, sun.y) * 1.6;
