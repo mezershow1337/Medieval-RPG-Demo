@@ -275,22 +275,17 @@ fn photo_top(layer: i32, inv: f32, wp: vec3<f32>, n: vec3<f32>, relief: f32, sy:
     let bb = r * vec2<f32>(0.0, 1.0);
     // Выборки — в цикле, а не двумя вызовами: `photo_plane` с рельефом большая, и каждая её
     // копия раздувала шейдер (см. `n_oct`). Выборку с нулевым весом (у слоёв с рисунком —
-    // всегда вторую) не читаем вовсе: в цвет она всё равно не входит. Производные uv — заранее,
-    // в однородном потоке (uv — линейная функция мировой точки, так что это те же производные).
-    let base = vec2<f32>(wp.x, -wp.z * sy) * inv;
-    let dwx = dpdx(wp);
-    let dwy = dpdy(wp);
-    let bdx = vec2<f32>(dwx.x, -dwx.z * sy) * inv;
-    let bdy = vec2<f32>(dwy.x, -dwy.z * sy) * inv;
+    // всегда вторую) не читаем вовсе: в цвет она всё равно не входит. Производные uv берём до
+    // ветвления: сам цикл однородный (его длина — из uniform), а внутри ветки dpdx нельзя.
     var o: Photo;
     for (var i = 0; i < n_two; i++) {
         let second = i == 1;
         let wt = select(1.0 - k, k, second);
+        let uv = select(vec2<f32>(wp.x, -wp.z * sy) * inv, r * vec2<f32>(wp.x, -wp.z * sy) * inv * 0.61 + vec2<f32>(0.37, 0.71), second);
+        let dx = dpdx(uv);
+        let dy = dpdy(uv);
         if wt > 0.0 || !SKIP_ZERO {
             pom_gate = gate * wt;
-            let uv = select(base, r * base * 0.61 + vec2<f32>(0.37, 0.71), second);
-            let dx = select(bdx, r * bdx * 0.61, second);
-            let dy = select(bdy, r * bdy * 0.61, second);
             let t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(tb.x, 0.0, -tb.y * sy), second);
             let b = select(vec3<f32>(0.0, 0.0, sy), vec3<f32>(bb.x, 0.0, -bb.y * sy), second);
             let p = photo_plane_d(layer, uv, dx, dy, t, b, n, relief, select(inv, inv * 0.61, second));
@@ -324,16 +319,12 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
     // v в текстуре растёт вниз, отсюда минус. Рельеф считаем только для проекций, которые
     // здесь действительно видны (вес проекции — в `pom_gate`). Проекции с нулевым весом не
     // читаем вовсе (на стенах и полах по осям видна одна из четырёх): в цвет они не входят.
-    // Производные uv — заранее, в однородном потоке: uv каждой проекции — линейная функция
-    // мировой точки, так что её производные — та же функция от производных точки.
-    let dwx = dpdx(wp);
-    let dwy = dpdy(wp);
+    // Производные uv берём до ветвления: сам цикл однородный (его длина — из uniform), а
+    // внутри ветки dpdx нельзя.
     var o: Photo;
     for (var i = 0; i < n_four; i++) {
         var lay = side;
         var uv = vec2<f32>(-wp.z * sx, -wp.y) * inv_side;
-        var dx = vec2<f32>(-dwx.z * sx, -dwx.y) * inv_side;
-        var dy = vec2<f32>(-dwy.z * sx, -dwy.y) * inv_side;
         var t = vec3<f32>(0.0, 0.0, -sx);
         var b = vec3<f32>(0.0, 1.0, 0.0);
         var sc = inv_side;
@@ -341,16 +332,12 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
         var gate = smoothstep(0.1, 0.4, w.x);
         if i == 1 {
             uv = vec2<f32>(wp.x * sz, -wp.y) * inv_side;
-            dx = vec2<f32>(dwx.x * sz, -dwx.y) * inv_side;
-            dy = vec2<f32>(dwy.x * sz, -dwy.y) * inv_side;
             t = vec3<f32>(sz, 0.0, 0.0);
             wt = w.z;
             gate = smoothstep(0.1, 0.4, w.z);
         } else if i == 2 {
             lay = layer;
             uv = vec2<f32>(wp.x, -wp.z * sy) * inv;
-            dx = vec2<f32>(dwx.x, -dwx.z * sy) * inv;
-            dy = vec2<f32>(dwy.x, -dwy.z * sy) * inv;
             t = vec3<f32>(1.0, 0.0, 0.0);
             b = vec3<f32>(0.0, 0.0, sy);
             sc = inv;
@@ -359,14 +346,14 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
         } else if i == 3 {
             lay = layer;
             uv = r * vec2<f32>(wp.x, -wp.z * sy) * inv * 0.61 + vec2<f32>(0.37, 0.71);
-            dx = r * vec2<f32>(dwx.x, -dwx.z * sy) * inv * 0.61;
-            dy = r * vec2<f32>(dwy.x, -dwy.z * sy) * inv * 0.61;
             t = vec3<f32>(tb.x, 0.0, -tb.y * sy);
             b = vec3<f32>(bb.x, 0.0, -bb.y * sy);
             sc = inv * 0.61;
             wt = w.y * k;
             gate = smoothstep(0.1, 0.4, w.y) * k;
         }
+        let dx = dpdx(uv);
+        let dy = dpdy(uv);
         if wt > 0.0 || !SKIP_ZERO {
             pom_gate = gate;
             let p = photo_plane_d(lay, uv, dx, dy, t, b, n, relief, sc);

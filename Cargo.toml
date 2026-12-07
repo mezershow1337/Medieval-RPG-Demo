@@ -17,6 +17,9 @@ wgpu = { version = "30", default-features = false, features = ["gles", "counters
 # библиотеки для Windows и Linux лежат в самом крейте. Хеш — ключ кэша сжатых текстур.
 intel_tex_2 = "0.5"
 twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
+# Упрощённые копии дальней мелочи уровня (level/geom.rs): схлопывание рёбер по квадрикам
+# (meshoptimizer, собирается из исходников C++ самим крейтом).
+meshopt = "0.7"
 
 # Системный буфер обмена (Ctrl+V адреса в меню). Только Windows: в Linux он тянет wayland-библиотеки.
 [target.'cfg(windows)'.dependencies]

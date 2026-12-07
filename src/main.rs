@@ -23,6 +23,7 @@ mod civil_server;
 mod civilians;
 mod komes;
 mod cloud_map;
+mod detail_lod;
 mod gpu;
 mod loading;
 mod far_terrain;

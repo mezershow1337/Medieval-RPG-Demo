@@ -238,7 +238,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(RenetClient::new(connection_config()))
         .insert_resource(NetState::default())
         .insert_resource(start)
-        .add_plugins((crate::settings::SettingsPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
+        .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
         .add_plugins(level::LevelCollidersPlugin)
         .insert_resource(RemoteIndex::default())
         .init_resource::<crate::npc_motion::SnapClock>()
