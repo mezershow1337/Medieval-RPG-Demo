@@ -583,6 +583,11 @@ impl SurfaceKey {
         if *ALL_PROJ.get_or_init(|| std::env::var("MRPG_SURF_ALL").is_ok_and(|v| v.trim() == "1")) {
             defs.push("SURF_ALL_PROJ".into());
         }
+        // Для замеров: прежнее постоянное число шагов поиска рельефа (7–16) вместо числа по точкам экрана.
+        static POM_FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *POM_FIXED.get_or_init(|| std::env::var("MRPG_POM_FIXED").is_ok_and(|v| v.trim() == "1")) {
+            defs.push("SURF_POM_FIXED".into());
+        }
         defs
     }
 }

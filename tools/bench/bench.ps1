@@ -5,7 +5,7 @@
 # игра закрывается сразу — ПК не уходит в подкачку. Ход памяти — в mem_watch.txt:
 # частная память процесса и видеопамять по счётчикам Windows (игра и вся видеокарта).
 #   pwsh -ExecutionPolicy Bypass -File bench.ps1 -Game <папка с MedievalRPG.exe> -Out <папка результатов> -Preset medium [-Vars "MRPG_LOD=0;MRPG_OCCLUSION=0"]
-# «Как было» до ускорения мелочи: -Vars "MRPG_LOD=0;MRPG_DETAIL_CELL=0;MRPG_OCCLUSION=0;MRPG_SURF_ALL=1;WGPU_VALIDATION_INDIRECT_CALL=1"
+# «Как было» до ускорения мелочи: -Vars "MRPG_LOD=0;MRPG_DETAIL_CELL=0;MRPG_OCCLUSION=0;MRPG_SURF_ALL=1;MRPG_POM_FIXED=1;WGPU_VALIDATION_INDIRECT_CALL=1"
 # Версия 3: gpu-check.txt игры не удаляется (как у обычного запуска: способ рисования уже
 # известен), переменные окружения для вариантов замера — через -Vars.
 param(
@@ -40,7 +40,7 @@ $env:MRPG_TOUR_FRAMES = '900'
 $env:MRPG_TOUR_NEXT = '600'
 # Варианты замера: "ИМЯ=значение;ИМЯ2=значение2" (пустое значение — убрать переменную).
 # Сначала убираем переменные прошлых вариантов, если скрипт запускали в той же оболочке.
-foreach ($k in 'MRPG_OCCLUSION', 'MRPG_DETAIL_CELL', 'MRPG_NOCPUCULL', 'MRPG_LOD', 'MRPG_LOD_FORCE', 'MRPG_SURF_ALL', 'WGPU_VALIDATION_INDIRECT_CALL', 'WGPU_BACKEND') { Remove-Item -ErrorAction SilentlyContinue "Env:$k" }
+foreach ($k in 'MRPG_OCCLUSION', 'MRPG_DETAIL_CELL', 'MRPG_NOCPUCULL', 'MRPG_LOD', 'MRPG_LOD_FORCE', 'MRPG_SURF_ALL', 'MRPG_POM_FIXED', 'WGPU_VALIDATION_INDIRECT_CALL', 'WGPU_BACKEND') { Remove-Item -ErrorAction SilentlyContinue "Env:$k" }
 $envNote = @()
 foreach ($pair in ($Vars -split ';')) {
   $pair = $pair.Trim()
