@@ -384,8 +384,10 @@ fn decide() -> Choice {
     if let Some(ok) = check.ok {
         if !check.failed.contains(&ok) {
             note(&format!("На этом ПК уже была картинка через {} — берём его", ok.key()));
-            // Vulkan/DX12 без отметок о сбоях — пусть выбирает wgpu, как раньше.
-            let api = if ok != Api::Gl && check.failed.is_empty() { Api::Auto } else { ok };
+            // DX12 без отметок о сбоях — пусть выбирает wgpu, как раньше. Vulkan, раз он уже
+            // работал, берём явно: тогда wgpu не проверяет каждую команду рисования (это нужно
+            // только DirectX 12, см. `render_plugin`), а выбрал бы он всё равно его.
+            let api = if ok == Api::Dx12 && check.failed.is_empty() { Api::Auto } else { ok };
             return Choice { api, safe: flags.safe, auto_switch: false, known_good: true };
         }
     }
@@ -452,7 +454,16 @@ pub fn render_plugin() -> RenderPlugin {
     let choice = CHOICE.get().cloned().unwrap_or(Choice { api: Api::Auto, safe: false, auto_switch: false, known_good: false });
     let mut wgpu_settings = WgpuSettings::default();
     if std::env::var_os("WGPU_BACKEND").is_none() {
-        wgpu_settings.backends = Some(choice.api.backends());
+        let backends = choice.api.backends();
+        wgpu_settings.backends = Some(backends);
+        // Проверку косвенных команд рисования (каждый кадр — проход на видеокарте и учёт на
+        // процессоре по всем командам) wgpu держит для DirectX 12, где без неё неверны номера
+        // вершин. Bevy снимает её, если DX12 нет в списке, но смотрит на список по умолчанию,
+        // а не на наш. `WGPU_VALIDATION_INDIRECT_CALL` по-прежнему может её вернуть.
+        if !backends.contains(Backends::DX12) {
+            wgpu_settings.instance_flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+            wgpu_settings.instance_flags = wgpu_settings.instance_flags.with_env();
+        }
     }
     RenderPlugin { render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)), ..default() }
 }

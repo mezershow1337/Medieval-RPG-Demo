@@ -74,6 +74,14 @@ jobs:
             MedievalRPGLauncher.exe
           compression-level: 0
 
+      # Только MedievalRPG.exe (в десятки раз меньше архива): для быстрых проверок и замеров
+      # на ПК, где папка игры с ассетами уже есть от прошлой сборки.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MedievalRPG-exe
+          path: target/release/medieval_rpg.exe
+          retention-days: 7
+
       # Что нового с прошлой сборки: PR со ссылками и пункты «для игрока»
       # (см. docs/release-notes/README.md). Если GitHub API не ответил — короткое описание.
       - name: Что нового

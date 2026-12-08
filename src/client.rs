@@ -182,6 +182,11 @@ pub fn run(start: crate::menu::Start) {
     level::keep_meshes();
     level::prebuild();
     App::new()
+        // Команда к сущности, которая исчезла в том же кадре, — не повод останавливать игру: пишем
+        // предупреждение в журнал. По умолчанию Bevy на такой ошибке паникует; так игра падала с
+        // «Entity despawned», когда торговцев перестраивали в кадр сборки скелета (см.
+        // `rig::attach_rigs`, там это исправлено), — запас на похожие гонки в других местах.
+        .set_error_handler(bevy::ecs::error::warn)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), ..default() }),
             ..default()
@@ -189,6 +194,10 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::gpu::GpuWatchPlugin)
         .add_plugins((RenetClientPlugin, NetcodeClientPlugin, PlayerPlugin, fight::FightPlugin, crate::self_body::SelfBodyPlugin, hud::HudPlugin, graphics::GraphicsPlugin, crate::textures::TexturesPlugin))
         .add_plugins(crate::perf_log::PerfLogPlugin)
+        .add_plugins(crate::vram_report::VramReportPlugin)
+        .add_plugins(crate::gpu_upload::GpuUploadPlugin)
+        .add_plugins(crate::tex_stream::TexStreamPlugin)
+        .add_plugins(crate::mesh_bounds::MeshBoundsPlugin)
         .add_plugins(rig::RigPlugin)
         .add_plugins(crate::vegetation::VegetationPlugin)
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
@@ -229,7 +238,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(RenetClient::new(connection_config()))
         .insert_resource(NetState::default())
         .insert_resource(start)
-        .add_plugins((crate::settings::SettingsPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
+        .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
         .add_plugins(level::LevelCollidersPlugin)
         .insert_resource(RemoteIndex::default())
         .init_resource::<crate::npc_motion::SnapClock>()

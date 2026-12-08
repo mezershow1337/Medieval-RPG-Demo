@@ -1,0 +1,41 @@
+# Задачи запекания на серверах GitHub (.github/workflows/bake.yml, tools/bake/bake.py): «имя: команда».
+# Push в ветку claude/…, который меняет этот файл, запускает их все, каждую на своей машине;
+# результат — один коммит в ту же ветку. Чтобы перезапечь, поменяйте строку (или номер запуска ниже).
+# Строки «after: команда» выполняются после всех задач, по порядку, на одной машине.
+# Запуск 1: текстуры людей, доспехов, щитов, обстановки, предметов, камней, коры и фотоматериалов в 2048.
+# Его задачи закомментированы ниже: чтобы повторить запуск 1, снимите «# » с нужных строк.
+# humans: python3 tools/models/build_humans.py
+# armor: python3 tools/models/build_armor.py
+# props: python3 tools/models/build_props.py
+# shields: python3 tools/bake/shields.py
+# rocks: python3 tools/bake/rocks.py
+# bark: python3 tools/bake/bark.py
+# items-00: python3 tools/models/build_items.py --no-icons --shard 0/16
+# items-01: python3 tools/models/build_items.py --no-icons --shard 1/16
+# items-02: python3 tools/models/build_items.py --no-icons --shard 2/16
+# items-03: python3 tools/models/build_items.py --no-icons --shard 3/16
+# items-04: python3 tools/models/build_items.py --no-icons --shard 4/16
+# items-05: python3 tools/models/build_items.py --no-icons --shard 5/16
+# items-06: python3 tools/models/build_items.py --no-icons --shard 6/16
+# items-07: python3 tools/models/build_items.py --no-icons --shard 7/16
+# items-08: python3 tools/models/build_items.py --no-icons --shard 8/16
+# items-09: python3 tools/models/build_items.py --no-icons --shard 9/16
+# items-10: python3 tools/models/build_items.py --no-icons --shard 10/16
+# items-11: python3 tools/models/build_items.py --no-icons --shard 11/16
+# items-12: python3 tools/models/build_items.py --no-icons --shard 12/16
+# items-13: python3 tools/models/build_items.py --no-icons --shard 13/16
+# items-14: python3 tools/models/build_items.py --no-icons --shard 14/16
+# items-15: python3 tools/models/build_items.py --no-icons --shard 15/16
+# surf-roof0: python3 tools/bake/surface_layer.py roof0 bake-out/own
+# surf-roof1: python3 tools/bake/surface_layer.py roof1 bake-out/own
+# surf-roof2: python3 tools/bake/surface_layer.py roof2 bake-out/own
+# surf-thatch: python3 tools/bake/surface_layer.py thatch bake-out/own
+# surf-gate: python3 tools/bake/surface_layer.py gate bake-out/own
+# surf-hallfloor: python3 tools/bake/surface_layer.py hallfloor bake-out/own
+# surf-velum: python3 tools/bake/surface_layer.py velum bake-out/own
+# surf-icon: python3 tools/bake/icon_layer.py bake-out/own
+# Фотоматериалы: свои слои из bake-out/own, остальные — фото ambientCG и Poly Haven 2K; затем карты высот.
+# after: python3 tools/textures/build_surface_textures.py bake-out/own
+# after: python3 tools/textures/build_heights.py
+# Запуск 2: койки казарм в 2048 — в запуске 1 у них ещё был зашит размер 1024 (build_props.py).
+props-bunk: python3 tools/models/build_props.py bunk

@@ -4,9 +4,10 @@
 а дальше работает та же функция `impostor()`, что и в blender_trees.py (размер — IMP_SIZE).
 После рендера яркость выравнивается через fix_impostors.py.
 
-Запуск (Blender как модуль Python, `pip install bpy==4.5.*` под Python 3.11, или в Blender):
-    MRPG_VEG_BARK=<папка с Bark014_1K-JPG_Color.jpg и _NormalGL.jpg> \\
-    python3.11 tools/vegetation/rerender_impostors.py <папка_вывода> [id ...]
+Запуск (Blender как модуль Python, `pip install bpy`, или в Blender):
+    python3 tools/vegetation/rerender_impostors.py <папка_вывода> [id ...]
+Кора — своя кора игры (assets/textures/vegetation/bark_*.jpg); MRPG_VEG_BARK=<папка с
+Bark014_1K-JPG_Color.jpg и _NormalGL.jpg> — прежняя. Размер — 2048 (MRPG_IMP_SIZE).
 Атласы листвы берутся из assets/textures/vegetation. Готовые <id>_imp.png из папки вывода
 копируются в assets/textures/vegetation вручную, после проверки на глаз.
 """
@@ -54,7 +55,7 @@ def main(out_dir, only):
             trees["impostor"](tid, meshes, mats, sp, out_dir, scene)
             print("импостер", tid, "готов", flush=True)
     # fix_impostors берёт средний цвет атласов из той же папки.
-    for a in ("broadleaf", "pine", "scale"):
+    for a in ("broadleaf", "pine", "scale", "bough"):
         shutil.copy(os.path.join(VEG, f"{a}_atlas.png"), out_dir)
     subprocess.run([sys.executable, os.path.join(HERE, "fix_impostors.py"), out_dir], check=True)
 

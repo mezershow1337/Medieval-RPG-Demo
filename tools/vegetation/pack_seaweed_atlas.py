@@ -1,6 +1,9 @@
-"""Собирает атлас водорослей 2×2 (1024×1024, RGBA) из рендеров Blender.
+"""Собирает атлас водорослей 2×2 (2048×2048, RGBA) из рендеров Blender.
 
-    python3 tools/vegetation/pack_seaweed_atlas.py <папка с cell_0..3.png> assets/textures/vegetation/seaweed_atlas.png
+    python3 tools/vegetation/pack_seaweed_atlas.py <папка с cell_0..3.png> assets/textures/vegetation/seaweed_atlas.png [клетка]
+
+Клетка по умолчанию 1024 px (рендеры клеток — 2048², `MRPG_RES=2048`); с 512 и рендерами 1024²
+получается прежний атлас 1024×1024.
 
 Клетки рендерит tools/vegetation/blender_seaweed.py (на ПК владельца, BlenderMCP):
 0 — цистозира, 1 — зостера, 2 — ульва, 3 — филлофора. Уменьшаем с предумножением альфы (без
@@ -13,7 +16,7 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-CELL = 512
+CELL = int(sys.argv[3]) if len(sys.argv) > 3 else 1024
 
 
 def dilate(rgba):

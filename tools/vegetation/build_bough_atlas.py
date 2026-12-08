@@ -1,4 +1,4 @@
-"""Атлас хвойных лап (1024×1024, RGBA): четыре горизонтальные полосы 1024×256, в каждой —
+"""Атлас хвойных лап (2048×2048, RGBA): четыре горизонтальные полосы 2048×512, в каждой —
 ветка сосны с боковыми побегами и хвоей, комель слева, конец справа. Рисуется процедурно.
 
     python3 tools/vegetation/build_bough_atlas.py assets/textures/vegetation/bough_atlas.png
@@ -7,6 +7,7 @@
 `make_conifer`): лапа лежит вдоль ветви и свисает занавесом под ней.
 """
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -15,7 +16,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
 
-W, H = 1024, 256
+# K = 2 — атлас 2048 (MRPG_SCALE=1 — прежний 1024). Размеры игл и побегов заданы в пикселях
+# атласа 1024 и умножаются на K: тот же рисунок, только чётче.
+K = int(os.environ.get("MRPG_SCALE") or 2)
+W, H = 1024 * K, 256 * K
 SS = 3
 
 NEEDLES = [(34, 58, 30), (42, 70, 36), (28, 50, 30), (50, 80, 40), (38, 62, 40)]
@@ -42,7 +46,7 @@ def needles(d, rnd, x, y, ax, ay, length, count, spread, k_shade, w):
 
 def twig(d, rnd, x0, y0, ang, length, width, level, sparse):
     """Побег: ломаная с хвоей по всей длине; боковые побеги ёлочкой (два уровня)."""
-    segs = max(4, int(length / (7 * SS)))
+    segs = max(4, int(length / (7 * SS * K)))
     x, y = x0, y0
     a = ang
     pts = [(x, y, a)]
@@ -54,8 +58,8 @@ def twig(d, rnd, x0, y0, ang, length, width, level, sparse):
         y += math.sin(a) * length / segs
         pts.append((x, y, a))
     thin = 0.55 if sparse else 1.0
-    n_len = (44, 36, 30)[level] * SS
-    nw = max(3, int(SS * 1.5))
+    n_len = (44, 36, 30)[level] * SS * K
+    nw = max(3, int(SS * 1.5 * K))
     # Хвоя под побегом (рисуется первой — она «дальше» и темнее).
     for i, (px, py, pa) in enumerate(pts):
         t = i / segs
@@ -64,7 +68,7 @@ def twig(d, rnd, x0, y0, ang, length, width, level, sparse):
         needles(d, rnd, px, py, math.cos(pa), math.sin(pa), n_len * (1.0 - 0.25 * t), int(7 * thin), 1.3, 0.72, nw)
     # Боковые побеги.
     if level < 2:
-        n_side = 30 if level == 0 else int(length / (26 * SS))
+        n_side = 30 if level == 0 else int(length / (26 * SS * K))
         for i in range(n_side):
             t = 0.05 + 0.9 * (i + rnd.uniform(0.0, 0.6)) / max(n_side, 1)
             k = t * segs
@@ -79,7 +83,7 @@ def twig(d, rnd, x0, y0, ang, length, width, level, sparse):
                 sl = H * SS * 0.46 * shape * rnd.uniform(0.8, 1.05)
             else:
                 sl = length * 0.42 * (1.0 - t) * rnd.uniform(0.7, 1.1)
-            if sl > 14 * SS:
+            if sl > 14 * SS * K:
                 twig(d, rnd, px, py, sa, sl, width * 0.5, level + 1, sparse)
     # Сам побег.
     for i in range(segs):
@@ -97,7 +101,7 @@ def twig(d, rnd, x0, y0, ang, length, width, level, sparse):
 def strip(rnd, sparse):
     im = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    twig(d, rnd, 6 * SS, H * SS * 0.5 + rnd.uniform(-6, 6) * SS, rnd.uniform(-0.02, 0.02), W * SS * 0.9, 9 * SS, 0, sparse)
+    twig(d, rnd, 6 * SS * K, H * SS * 0.5 + rnd.uniform(-6, 6) * SS * K, rnd.uniform(-0.02, 0.02), W * SS * 0.9, 9 * SS * K, 0, sparse)
     return im
 
 

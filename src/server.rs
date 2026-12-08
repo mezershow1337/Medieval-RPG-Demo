@@ -129,6 +129,8 @@ pub fn local_only() -> bool {
 /// Запускает сервер в текущем потоке (блокирует до выхода).
 pub fn run(socket: UdpSocket, with_logging: bool) {
     let mut app = App::new();
+    // Как у клиента: команда к уже исчезнувшей сущности — предупреждение в журнале, а не падение.
+    app.set_error_handler(bevy::ecs::error::warn);
     app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(1.0 / 60.0))));
     if with_logging {
         app.add_plugins(bevy::log::LogPlugin::default());

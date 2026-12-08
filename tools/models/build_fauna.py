@@ -12,8 +12,8 @@
 игры (src/fauna_rig.rs).
 
 Запуск (нужны numpy и Pillow; Blender не нужен):
-    python3 tools/models/build_fauna.py           # пишет assets/models/fauna.glb (текстуры 1024)
-    python3 tools/models/build_fauna.py --fast    # текстуры 512, для проверки
+    python3 tools/models/build_fauna.py           # пишет assets/models/fauna.glb (текстуры 2048)
+    python3 tools/models/build_fauna.py --fast    # текстуры 1024, для проверки
     python3 tools/models/build_fauna.py --png DIR # ещё и атласы в DIR (посмотреть глазами)
 """
 
@@ -30,7 +30,10 @@ from bake import fbm, smooth, value_noise  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 FAST = "--fast" in sys.argv
-TEX = 512 if FAST else 1024
+TEX = 1024 if FAST else 2048
+# Поля вокруг островов UV (тексели) растут с размером текстуры: в мип-уровнях дальних видов
+# у шва остаётся та же заливка, что была у текстур 1024.
+PAD = TEX // 1024
 PNG_DIR = sys.argv[sys.argv.index("--png") + 1] if "--png" in sys.argv else None
 
 
@@ -1000,10 +1003,10 @@ def bake_bird(key, m):
     hit_all |= reg
     m["legs_uv"] = np.array([(u0 + u1) / 2, (v0 + v1) / 2])
 
-    rgb_img = bake.dilate(base[..., :3], hit_all, 6)
+    rgb_img = bake.dilate(base[..., :3], hit_all, 6 * PAD)
     a_img = base[..., 3].copy()
     a_img[~hit_all] = 0.0
-    nrm = bake.height_to_normal(bake.dilate(height[..., None], hit_all, 4)[..., 0], 1.2 * TEX / 1024)
+    nrm = bake.height_to_normal(bake.dilate(height[..., None], hit_all, 4 * PAD)[..., 0], 1.2 * TEX / 1024)
     return np.dstack([rgb_img, a_img]), nrm, rough
 
 
@@ -1183,8 +1186,8 @@ def sea_atlas(kind, L, parts):
         height[hit] = 0.5 + 0.25 * fbm(P, 40.0, 3, 2) + (0.25 * value_noise(P, 400.0, 5) if kind == "seal" else 0)
         hit_all |= hit
         out.append((name, v, t, uvr, n))
-    base = bake.dilate(base, hit_all, 6)
-    nrm = bake.height_to_normal(bake.dilate(height[..., None], hit_all, 4)[..., 0], (1.5 if kind == "seal" else 0.6) * TEX / 1024)
+    base = bake.dilate(base, hit_all, 6 * PAD)
+    nrm = bake.height_to_normal(bake.dilate(height[..., None], hit_all, 4 * PAD)[..., 0], (1.5 if kind == "seal" else 0.6) * TEX / 1024)
     return out, base, nrm
 
 

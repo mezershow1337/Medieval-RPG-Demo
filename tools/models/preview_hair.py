@@ -19,6 +19,9 @@ import sys
 import numpy as np
 from PIL import Image
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import externalize_textures  # noqa: E402
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HAIR_COLORS = [(0.13, 0.1, 0.085), (0.17, 0.11, 0.07), (0.24, 0.155, 0.095), (0.36, 0.2, 0.1), (0.48, 0.36, 0.22),
                (0.7, 0.56, 0.36), (0.52, 0.23, 0.1), (0.42, 0.4, 0.38), (0.76, 0.74, 0.71)]
@@ -40,6 +43,7 @@ class GlbFile:
     def __init__(self, path):
         data = open(path, "rb").read()
         jl = struct.unpack("<I", data[12:16])[0]
+        self.path = path
         self.j = json.loads(data[20:20 + jl])
         self.bin = data[20 + jl + 8:]
         self._img = {}
@@ -72,7 +76,9 @@ class GlbFile:
         key = (ti, srgb)
         if key not in self._img:
             src = self.j["textures"][ti]["source"]
-            im = Image.open(io.BytesIO(self.view(self.j["images"][src]["bufferView"])))
+            # Картинка встроена в glb или вынесена рядом в tex/ (externalize_textures.py).
+            blob, _ = externalize_textures.image_bytes(self.path, self.j, self.bin, self.j["images"][src])
+            im = Image.open(io.BytesIO(blob))
             im = im.convert("RGBA")
             a = np.asarray(im, np.float32) / 255.0
             self._img[key] = a

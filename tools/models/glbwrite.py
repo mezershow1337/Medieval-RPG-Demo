@@ -7,6 +7,7 @@
 import hashlib
 import io
 import json
+from pathlib import Path
 import struct
 
 import numpy as np
@@ -264,6 +265,10 @@ class Glb:
             f.write(js)
             f.write(struct.pack("<II", len(self.bin), 0x004E4942))
             f.write(self.bin)
+        # Картинки — отдельными файлами рядом (tex/*.mtex.*): игра грузит их своим загрузчиком
+        # из кэша сжатых текстур, не распаковывая все разом (см. externalize_textures.py).
+        import externalize_textures
+        externalize_textures.externalize(Path(path))
 
 
 def to_image(arr, mode="RGB"):

@@ -592,7 +592,7 @@ def build(bld, tex, wool, srgb, morph_names):
     W_cut = weights(v_cut, th2)
     cut = Part(src2, uv, tris, pos=rest_to_bind_lbs(rig, v_cut, W_cut), W=W_cut)
     tex_c = apply_ao(bld.bake(cut, tex, chlamys_shader(wool, srgb, tex)), load_ao("chlamys_ao.png", tex))
-    mat = bld.material("chlamys", tex_c, normal_strength=1.4, metallic=1.0)
+    mat = bld.material("chlamys", tex_c, normal_strength=1.4 * tex / 1024, metallic=1.0)
 
     # Фибула — на правом плече у булавки, чуть снаружи ткани.
     i_pin = np.argmin(np.abs(y[:, 0] - (PIN_Y - 0.01)))
@@ -601,7 +601,7 @@ def build(bld, tex, wool, srgb, morph_names):
     out_dir = np.array([pin[0], 0.35, pin[2] - AXIS_Z])
     pin = pin + out_dir / np.linalg.norm(out_dir) * 0.009
     fv, ft, fuv = fibula(pin, out_dir)
-    fmat = bld.rigid_bake((fv, ft, fuv), 1024, fibula_shader, "chlamys_fibula", normal_strength=1.0 * 4)
+    fmat = bld.rigid_bake((fv, ft, fuv), 2048, fibula_shader, "chlamys_fibula", normal_strength=1.0 * 8)
 
     names = list(morph_names)
     # Сидя (комит в кресле) ткань лежит по симуляции из Blender: морф «sit», его вес игра

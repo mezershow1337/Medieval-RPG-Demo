@@ -451,7 +451,7 @@ def build(key, preview_dir=None):
         preview(key, preview_dir)
     K.setup_studio()
     K.OUT_MODELS = os.path.join(K.ROOT, "assets", "models", "props")
-    K.bake_and_export(key, "upright", bake_size=1024)
+    K.bake_and_export(key, "upright")  # размер запекания — K.BAKE_SIZE (2048)
     print(f"[props] {key}: готово")
 
 

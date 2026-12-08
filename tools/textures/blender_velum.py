@@ -5,7 +5,8 @@
 
 Запуск: в Blender (Scripting → Run Script, или через BlenderMCP), либо
     blender --background --python tools/textures/blender_velum.py -- <папка_вывода>
-Пишет MrpgVelum_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (1024²);
+Пишет MrpgVelum_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (2048²,
+MRPG_SIZE=1024 — меньше);
 их забирает tools/textures/build_surface_textures.py (слой "velum").
 
 Тайл 0,6×0,6 м, бесшовный: 4×4 мелких медальона (⌀ ≈ 11 см) рядами со сдвигом, между
@@ -19,7 +20,7 @@ import numpy as np
 OUT = globals().get("MRPG_OUT") or (sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(os.path.expanduser("~"), "mrpg_velum"))
 os.makedirs(OUT, exist_ok=True)
 NAME = "MrpgVelum"
-SIZE = int(globals().get("MRPG_SIZE") or 1024)
+SIZE = int(globals().get("MRPG_SIZE") or os.environ.get("MRPG_SIZE") or 2048)
 PERIOD = 0.6
 SCENE = "mrpg_velum"
 THREADS = 160          # нитей на тайл (≈ 3,75 мм: плотная шерсть тяжёлой завесы)

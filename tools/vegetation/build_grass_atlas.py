@@ -1,4 +1,4 @@
-"""Атлас травы 2×2 (1024×1024, RGBA) для карточек травы — рисуется процедурно, без исходников.
+"""Атлас травы 2×2 (2048×2048, RGBA; MRPG_CELL=512 — прежний 1024×1024) для карточек травы — рисуется процедурно, без исходников.
 
     python3 tools/vegetation/build_grass_atlas.py assets/textures/vegetation/grass_atlas.png
 
@@ -12,6 +12,7 @@
 чтобы на мип-уровнях края не темнели.
 """
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -20,8 +21,12 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
 
-CELL = 512
+CELL = int(os.environ.get("MRPG_CELL") or 1024)
 SS = 3  # сглаживание: рисуем втрое крупнее
+# Толщины и размеры травин заданы в пикселях клетки 512: при клетке крупнее — во столько же раз
+# больше (тот же рисунок, только чётче).
+K = CELL / 512
+PX = SS / 3 * K
 S = CELL * SS
 
 
@@ -53,8 +58,8 @@ def blade(d, x0, y0, h, lean, curve, w0, top, dry_tip, depth, segs=14, min_w=3.4
         dx, dy = xb - xa, yb - ya
         ln = math.hypot(dx, dy) or 1.0
         nx, ny = -dy / ln, dx / ln
-        wa = max(w0 * (1.0 - ta) ** 0.75, min_w) * 0.5
-        wb = max(w0 * (1.0 - tb) ** 0.75, min_w) * 0.5
+        wa = max(w0 * (1.0 - ta) ** 0.75, min_w * K) * 0.5
+        wb = max(w0 * (1.0 - tb) ** 0.75, min_w * K) * 0.5
         tm = (ta + tb) * 0.5
         # Высота над землёй решает, насколько травина в тени соседей.
         height = (y0 - (ya + yb) * 0.5) / S
@@ -77,8 +82,8 @@ def seed_head(d, pts, rnd, color):
     for i in range(int(n * 0.72), n):
         x, y, _ = pts[i]
         for side in (-1, 1):
-            r = rnd.uniform(3.0, 5.5) * SS / 3
-            ox = side * rnd.uniform(1.5, 4.0) * SS / 3
+            r = rnd.uniform(3.0, 5.5) * PX
+            ox = side * rnd.uniform(1.5, 4.0) * PX
             d.ellipse([x + ox - r * 0.55, y - r, x + ox + r * 0.55, y + r], fill=shade(color, rnd.uniform(0.85, 1.1)) + (255,))
 
 
@@ -89,9 +94,9 @@ def plume(d, pts, rnd):
         x, y, t = pts[i]
         for _ in range(5):
             a = rnd.uniform(-2.6, -0.5)
-            ln = rnd.uniform(8, 22) * SS / 3 * (0.6 + t)
+            ln = rnd.uniform(8, 22) * PX * (0.6 + t)
             c = shade(PALE, rnd.uniform(0.8, 1.12))
-            d.line([(x, y), (x + math.cos(a) * ln, y + math.sin(a) * ln)], fill=c + (255,), width=max(2, int(SS * 0.9)))
+            d.line([(x, y), (x + math.cos(a) * ln, y + math.sin(a) * ln)], fill=c + (255,), width=max(2, int(SS * 0.9 * K)))
 
 
 def leaf(d, x, y, ang, ln, wd, color, k):
@@ -118,7 +123,7 @@ def meadow(rnd):
         lean = off * rnd.uniform(0.15, 0.4) + rnd.gauss(0, 0.08)
         curve = rnd.gauss(0, 0.18) + off * 0.15
         top = rnd.choice(GREENS)
-        pts = blade(d, x0, y0, h, lean, curve, rnd.uniform(11, 22) * SS / 3, top, rnd.choice([0, 0, 0.25, 0.4]), depth)
+        pts = blade(d, x0, y0, h, lean, curve, rnd.uniform(11, 22) * PX, top, rnd.choice([0, 0, 0.25, 0.4]), depth)
         if rnd.random() < 0.06 and h > S * 0.6:
             seed_head(d, pts, rnd, (150, 136, 84))
     return im
@@ -137,7 +142,7 @@ def feather(rnd):
         lean = side * rnd.uniform(0.02, 0.3) + rnd.gauss(0, 0.12)
         curve = side * rnd.uniform(0.1, 0.42)
         top = mix(rnd.choice(GREENS), DRY, rnd.uniform(0.25, 0.75))
-        pts = blade(d, x0, y0, h, lean, curve, rnd.uniform(7, 13) * SS / 3, top, 0.5, depth, segs=18, min_w=2.8)
+        pts = blade(d, x0, y0, h, lean, curve, rnd.uniform(7, 13) * PX, top, 0.5, depth, segs=18, min_w=2.8)
         if rnd.random() < 0.3 and h > S * 0.65:
             plume(d, pts, rnd)
     return im
@@ -150,7 +155,7 @@ def herbs(rnd):
     # Задний план — трава.
     for k in range(60):
         x0 = S * rnd.uniform(0.15, 0.85)
-        blade(d, x0, y0, S * rnd.uniform(0.2, 0.55), rnd.gauss(0, 0.15), rnd.gauss(0, 0.25), rnd.uniform(11, 20) * SS / 3, rnd.choice(GREENS), 0.0, k / 120)
+        blade(d, x0, y0, S * rnd.uniform(0.2, 0.55), rnd.gauss(0, 0.15), rnd.gauss(0, 0.25), rnd.uniform(11, 20) * PX, rnd.choice(GREENS), 0.0, k / 120)
     stalks = 9
     for k in range(stalks):
         depth = 0.5 + 0.5 * k / (stalks - 1)
@@ -159,7 +164,7 @@ def herbs(rnd):
         lean = rnd.gauss(0, 0.12)
         curve = rnd.gauss(0, 0.12)
         stem_c = rnd.choice([(70, 92, 46), (86, 96, 58), (64, 84, 50)])
-        pts = blade(d, x0, y0, h, lean, curve, 6.5 * SS / 3, stem_c, 0.0, depth, segs=16, min_w=2.2)
+        pts = blade(d, x0, y0, h, lean, curve, 6.5 * PX, stem_c, 0.0, depth, segs=16, min_w=2.2)
         leaf_c = rnd.choice([(66, 98, 44), (78, 104, 60), (58, 88, 52)])
         for i in range(2, len(pts) - 2):
             x, y, t = pts[i]
@@ -176,13 +181,13 @@ def herbs(rnd):
             # Тысячелистник: плоский белый зонтик.
             for _ in range(26):
                 ox, oy = rnd.gauss(0, S * 0.03), rnd.gauss(0, S * 0.008)
-                r = rnd.uniform(2.5, 4.5) * SS / 3 * 1.6
+                r = rnd.uniform(2.5, 4.5) * PX * 1.6
                 d.ellipse([x + ox - r, y + oy - r, x + ox + r, y + oy + r], fill=shade((206, 204, 188), rnd.uniform(0.8, 1.05)) + (255,))
         elif kind < 0.7:
             # Жёлтая корзинка (девясил, пижма).
             for _ in range(9):
                 ox, oy = rnd.gauss(0, S * 0.014), rnd.gauss(0, S * 0.008)
-                r = rnd.uniform(4, 6.5) * SS / 3 * 1.5
+                r = rnd.uniform(4, 6.5) * PX * 1.5
                 d.ellipse([x + ox - r, y + oy - r, x + ox + r, y + oy + r], fill=shade((196, 160, 44), rnd.uniform(0.8, 1.08)) + (255,))
     return im
 
@@ -197,7 +202,7 @@ def turf(rnd):
         x0 = S * rnd.uniform(0.04, 0.96)
         edge = min(x0 / S, 1 - x0 / S) / 0.5
         h = S * rnd.uniform(0.16, 0.62) * (0.6 + 0.4 * edge ** 0.5)
-        blade(d, x0, y0, h, rnd.gauss(0, 0.22), rnd.gauss(0, 0.3), rnd.uniform(12, 22) * SS / 3, rnd.choice(GREENS), rnd.choice([0, 0, 0, 0.3]), depth, segs=10)
+        blade(d, x0, y0, h, rnd.gauss(0, 0.22), rnd.gauss(0, 0.3), rnd.uniform(12, 22) * PX, rnd.choice(GREENS), rnd.choice([0, 0, 0, 0.3]), depth, segs=10)
     return im
 
 

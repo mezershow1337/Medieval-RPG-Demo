@@ -3,7 +3,8 @@
 
 Запуск: в Blender (Scripting → Run Script, или через BlenderMCP), либо
     blender --background --python tools/textures/blender_hall_floor.py -- <папка_вывода>
-Пишет MrpgHallFloor_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (1024²),
+Пишет MrpgHallFloor_Color.png, _NormalGL.png, _Roughness.png, _AmbientOcclusion.png (2048²,
+MRPG_SIZE=1024 — меньше),
 дальше их забирает tools/textures/build_surface_textures.py (слой "hallfloor").
 
 Тайл — 3,6×3,6 м: плиты 1,2×0,6 м, 3×6, 6 рядов, нечётные сдвинуты на полплиты (так клали полы
@@ -18,7 +19,7 @@ import bpy, bmesh, math, os, random, sys, time
 OUT = globals().get("MRPG_OUT") or (sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(os.path.expanduser("~"), "mrpg_floor"))
 os.makedirs(OUT, exist_ok=True)
 NAME = "MrpgHallFloor"
-SIZE = int(globals().get("MRPG_SIZE") or 1024)
+SIZE = int(globals().get("MRPG_SIZE") or os.environ.get("MRPG_SIZE") or 2048)
 PERIOD = 3.6
 SW, SD = 1.2, 0.6      # плита: длина и ширина, м
 COLS, ROWS = 3, 6

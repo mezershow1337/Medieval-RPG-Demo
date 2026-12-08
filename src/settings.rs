@@ -16,6 +16,7 @@ use bevy::mesh::skinning::SkinnedMesh;
 use bevy::pbr::ScreenSpaceAmbientOcclusion;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
+use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::TextureFormat;
 use bevy::window::{MonitorSelection, PresentMode, PrimaryWindow, VideoModeSelection, WindowMode};
 use std::path::PathBuf;
@@ -32,7 +33,9 @@ pub struct Settings {
     /// Эффекты: 0 — низкие (FXAA, без блума и дыма), 1 — средние (TAA, блум, дым),
     /// 2 — высокие (+ SSAO), 3 — ультра (+ объёмный туман с лучами солнца).
     pub effects: u8,
-    /// Текстуры: 0 — до 512 px, 1 — до 1024 px, 2 — полные. После перезапуска.
+    /// Текстуры: 0 — низкие (до 1024 px), 1 — средние (полные 2048), 2 — высокие (2048 с более
+    /// тщательным сжатием BC7). Со сжатием 2048 весит как прежние 1024 без него; видеокарта без
+    /// BC получает прежние пределы 512 / 1024 / полные (см. `textures::texture_cap`). После перезапуска.
     pub textures: u8,
     /// Масштаб рендера 3D-сцены, % от разрешения окна (интерфейс всегда чёткий).
     pub render_scale: u32,
@@ -174,15 +177,6 @@ impl Settings {
             s.apply_preset(*p);
             s == *self
         })
-    }
-
-    /// Самая большая сторона текстур моделей и фотоматериалов (0 — без ограничения).
-    pub fn texture_cap(&self) -> u32 {
-        match self.textures {
-            0 => 512,
-            1 => 1024,
-            _ => 0,
-        }
     }
 
     /// Мелкие предметы (товары, добыча, утварь) не рисуются дальше этого расстояния.
@@ -413,7 +407,7 @@ fn apply_audio(settings: Res<Settings>, mut volume: ResMut<GlobalVolume>, audio:
 struct SunConfigured;
 
 /// Тени солнца: размер карты, число каскадов, дальность.
-fn apply_sun(settings: Res<Settings>, mut map: ResMut<DirectionalLightShadowMap>, mut sun: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig)>,
+fn apply_sun(settings: Res<Settings>, mut map: ResMut<DirectionalLightShadowMap>, mut sun: Query<(Entity, &mut DirectionalLight, &mut bevy::light::CascadeShadowConfig)>,
     fresh: Query<Entity, (With<DirectionalLight>, Without<SunConfigured>)>,
     mut commands: Commands,
 ) {
@@ -437,10 +431,25 @@ fn apply_sun(settings: Res<Settings>, mut map: ResMut<DirectionalLightShadowMap>
     if map.size != size {
         map.size = size;
     }
-    for (mut light, mut cfg) in &mut sun {
+    for (e, mut light, mut cfg) in &mut sun {
         light.shadow_maps_enabled = settings.shadows > 0;
         *cfg = CascadeShadowConfigBuilder { num_cascades: cascades, first_cascade_far_bound: first.min(dist * 0.5), maximum_distance: dist, ..default() }.build();
+        // Каскады солнца тоже не рисуют закрытое: утварь и мебель под крышами в карту теней
+        // не попадают (тень от них всё равно легла бы на тень крыши). Работает только вместе
+        // с отсечением у камеры (см. `apply_cameras`).
+        if occlusion_culling(&settings) {
+            commands.entity(e).insert(OcclusionCulling);
+        } else {
+            commands.entity(e).remove::<OcclusionCulling>();
+        }
     }
+}
+
+/// Отсекать ли закрытое (камера и каскады солнца). Нужен предпроход глубины — он есть при TAA,
+/// то есть с эффектами от средних. `MRPG_OCCLUSION=0` — выключить (для замеров).
+fn occlusion_culling(settings: &Settings) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    settings.effects >= 1 && !*OFF.get_or_init(|| std::env::var("MRPG_OCCLUSION").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// Камеры: дальность, дымка, FOV, сглаживание и пост-эффекты.
@@ -472,6 +481,14 @@ fn apply_cameras(
         } else {
             // TAA слегка мылит кадр — возвращаем резкость мелких деталей (трава, кладка, кора).
             ec.remove::<Fxaa>().insert((TemporalAntiAliasing::default(), ShadowFilteringMethod::Temporal, bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening { enabled: true, sharpening_strength: 0.45, denoise: false }));
+        }
+        // Отсечение закрытого: видеокарта сперва рисует глубину того, что было видно в прошлом
+        // кадре, и по ней пропускает меши, целиком спрятанные за стенами и крышами (их вершины
+        // даже не считаются). Видимое рисуется как раньше — картинка та же.
+        if occlusion_culling(&settings) {
+            ec.insert(OcclusionCulling);
+        } else {
+            ec.remove::<OcclusionCulling>();
         }
         if settings.effects >= 1 {
             ec.insert(Bloom { intensity: if m.day { 0.16 } else { 0.2 }, ..Bloom::NATURAL });

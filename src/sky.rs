@@ -523,6 +523,21 @@ mod tests {
         assert!(up.z > up.x, "{up}");
     }
 
+    /// Шейдер воды считает свет полной воды один раз и без теней (water.wesl, ветка
+    /// `STANDARD_MATERIAL_SPECULAR_TRANSMISSION`). Это та же картинка, только пока полная вода
+    /// пропускает свет целиком и без рассеянного пропускания: тогда у Bevy рассеянный цвет
+    /// и F0 нулевые, и солнце, луна и факелы с тенями и без них дают ровно ноль.
+    #[test]
+    fn full_water_transmits_all_light() {
+        let full = water_base(true);
+        assert_eq!(full.specular_transmission, 1.0);
+        assert_eq!(full.diffuse_transmission, 0.0);
+        assert_eq!(water_base(false).specular_transmission, 0.0);
+        let src = include_str!("shaders/water.wesl");
+        assert!(src.contains("@if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION)"));
+        assert!(src.contains("open_input.material.specular_transmission = 1.0;"));
+    }
+
     #[test]
     fn cubemap_faces_point_outward() {
         // Центр грани +Y смотрит вверх, центр грани −Y — вниз; с учётом перевёрнутой Z

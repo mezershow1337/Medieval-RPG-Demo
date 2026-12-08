@@ -14,21 +14,17 @@ import bevy_pbr::render::{
 };
 
 
-struct Surface {
-    color_b: vec4<f32>,
-    params: vec4<f32>,
-    params2: vec4<f32>,
-    photo: vec4<f32>,
-    photo_mean: vec4<f32>,
-    photo_mean_b: vec4<f32>,
-    variants: vec4<f32>,
-    variant_inv: vec4<f32>,
+// Общее у всех поверхностей одного материала вида (surface_table.rs: `SurfaceDraw`): карта
+// дорог и дальняя земля. Поля те же, что в surface.wesl (тест `surface_table::tests`).
+struct SurfaceShared {
+    road_a: vec4<f32>,
+    road_b: vec4<f32>,
     far: vec4<f32>,
     far_rect: vec4<f32>,
 }
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(100)
-var<uniform> surface: Surface;
+@group(constants::MATERIAL_BIND_GROUP) @binding(107)
+var<uniform> surface: SurfaceShared;
 
 // Дальняя земля внутри старой карты ближе купола: её закрывает своя земля карты.
 fn far_hidden(w: vec3<f32>, d: f32, margin: f32) -> bool {

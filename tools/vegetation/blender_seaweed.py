@@ -25,7 +25,8 @@ from mathutils import Matrix, Vector
 
 if "OUT" not in globals():
     OUT = sys.argv[sys.argv.index("--") + 1] if "--" in sys.argv else os.path.join(os.getcwd(), "seaweed")
-RES = globals().get("RES", 1024)
+# MRPG_RES=2048 — клетки для атласа 2048×2048 (pack_seaweed_atlas.py … 1024).
+RES = int(os.environ.get("MRPG_RES") or globals().get("RES", 1024))
 ONLY = globals().get("ONLY", None)  # список номеров клеток или None — все
 SCENE = "mrpg_seaweed"
 
