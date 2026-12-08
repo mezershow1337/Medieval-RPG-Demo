@@ -100,7 +100,30 @@ impl Plugin for CloudMapPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/cloud_map.wesl");
         app.add_plugins(Material2dPlugin::<CloudMapMaterial>::default()).add_systems(Startup, setup).add_systems(Update, drive);
+        if still() {
+            if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render.add_systems(bevy::render::Render, still_time.in_set(bevy::render::RenderSystems::PrepareAssets));
+            }
+        }
     }
+}
+
+/// Небо и шейдеры замирают (`MRPG_STILL=1`): облака не плывут, время шейдеров стоит. Для
+/// снимков «до/после» одного места двумя сборками: иначе облака и их тени на горах в каждом
+/// прогоне стоят по-своему (сколько кадров прошло до снимка, столько они и проплыли).
+pub fn still() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("MRPG_STILL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Время шейдеров (`globals.time`) при `MRPG_STILL=1` — всегда одно; шаг кадра прежний.
+fn still_time(mut time: ResMut<Time>) {
+    const AT: std::time::Duration = std::time::Duration::from_secs(100);
+    let d = time.delta().min(AT);
+    let mut t = Time::default();
+    t.advance_to(AT - d);
+    t.advance_by(d);
+    *time = t;
 }
 
 fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<CloudMapMaterial>>) {
@@ -154,7 +177,9 @@ fn drive(
     let on = q.x > 0.0 && crate::level::active() == crate::level::LevelKind::Chersonesus;
     let sky = crate::graphics::mood().sky_uniform();
     // Облака плывут по ветру погоды (extra.zw — ветер, м/с).
-    map.wind += (Vec2::new(8.0, 2.8) + Vec2::new(sky.extra.z, sky.extra.w) * 3.0) * time.delta_secs();
+    if !still() {
+        map.wind += (Vec2::new(8.0, 2.8) + Vec2::new(sky.extra.z, sky.extra.w) * 3.0) * time.delta_secs();
+    }
     if !on {
         for e in map.cams {
             if let Ok(mut c) = cams.get_mut(e) {
