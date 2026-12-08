@@ -425,6 +425,8 @@ impl Plugin for GraphicsPlugin {
         if crate::settings::background_run() {
             use bevy::winit::{UpdateMode, WinitSettings};
             app.insert_resource(WinitSettings { focused_mode: UpdateMode::Continuous, unfocused_mode: UpdateMode::Continuous });
+            // И Windows не делает окно активным сама (см. background_window.rs).
+            crate::background_window::add(app);
         }
     }
 

@@ -15,6 +15,7 @@ mod npc_motion;
 mod appearance;
 mod start_kit;
 mod audio;
+mod background_window;
 mod bot;
 mod brewing;
 mod brewing_client;
