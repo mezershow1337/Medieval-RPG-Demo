@@ -408,7 +408,8 @@ impl Plugin for GraphicsPlugin {
         bevy::shader::load_shader_library!(app, "shaders/sky_common.wesl");
         app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin));
         app.add_plugins((
-            MaterialPlugin::<SurfaceMaterial>::default(),
+            // Поверхности рисуются материалами видов с общей таблицей (`surface_table`).
+            crate::surface_table::SurfaceTablePlugin,
             MaterialPlugin::<GlassMaterial>::default(),
             MaterialPlugin::<FlameMaterial>::default(),
             MaterialPlugin::<SkyMaterial>::default(),
@@ -513,7 +514,7 @@ pub struct SurfaceExt {
 /// его сборка не заканчивалась и съедала память, пока игра не падала, а где собирался — шёл
 /// с одной волной на блок видеокарты (медленно). Вид считается из тех же полей, по которым
 /// ветвится шейдер, поэтому картинка та же; поменяли поля — вид пересчитается.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct SurfaceKey {
     pub kind: SurfaceKind,
     /// Дальняя земля (`far.x` > 0,5): её свет, дымка и обрезка под старой картой.
@@ -523,9 +524,10 @@ pub struct SurfaceKey {
 /// Узоры по развёртке (`uv_kind` в surface.wesl).
 const UV_KINDS: [i32; 10] = [5, 6, 7, 8, 9, 12, 20, 21, 22, 33];
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum SurfaceKind {
     /// Процедурный узор (без фото или мозаика).
+    #[default]
     Procedural,
     /// Узоры по развёртке: знамя, черепица, солома, брёвна, завеса, металл, вода, угли, икона.
     Uv,
@@ -565,7 +567,7 @@ impl From<&SurfaceExt> for SurfaceKey {
 
 impl SurfaceKey {
     /// Определения для варианта surface.wesl.
-    fn shader_defs(self) -> Vec<bevy::shader::ShaderDefVal> {
+    pub(crate) fn shader_defs(self) -> Vec<bevy::shader::ShaderDefVal> {
         let kind = match self.kind {
             SurfaceKind::Procedural => "SURF_PROC",
             SurfaceKind::Uv => "SURF_UV",

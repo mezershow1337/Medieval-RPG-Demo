@@ -122,6 +122,7 @@ mod sky;
 mod smoke;
 mod static_bounds;
 mod surface_layers;
+mod surface_table;
 mod textures;
 mod tex_compress;
 mod towns;

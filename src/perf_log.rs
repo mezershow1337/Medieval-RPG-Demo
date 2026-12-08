@@ -7,7 +7,9 @@
 //! - процессор, мир отрисовки: подготовка, сортировка, запись команд;
 //! - видеокарта: самые дорогие проходы (тени, основной, SSAO, вода, пост-обработка) —
 //!   время по меткам видеокарты (`RenderDiagnosticsPlugin`, Vulkan и DX12);
-//! - сколько сущностей и мешей, сколько из них видно, сколько точечных светов с тенью.
+//! - сколько сущностей и мешей, сколько из них видно, сколько точечных светов с тенью;
+//! - сколько вызовов рисования уходит видеокарте по проходам и что их дробит (конвейеры,
+//!   материалы, участки памяти мешей): от числа вызовов зависит «отправка».
 //!
 //! Так по файлу от игрока видно, что тормозит именно у него: процессор или видеокарта,
 //! и какой проход.
@@ -16,6 +18,10 @@ use bevy::app::MainScheduleOrder;
 use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
+use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d};
+use bevy::core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
+use bevy::pbr::{Shadow, Transmissive3d};
+use bevy::render::render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases};
 use bevy::render::renderer::{render_system, RenderGraph, RenderGraphSystems};
 use bevy::render::{Render, RenderApp, RenderSystems};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +55,8 @@ const RENDER_NAMES: [&str; RENDER_MARKS - 1] = ["меши/виды", "очере
 static SUBMIT: [AtomicU64; SUBMIT_MARKS] = [const { AtomicU64::new(0) }; SUBMIT_MARKS];
 const SUBMIT_MARKS: usize = 4;
 const SUBMIT_NAMES: [&str; SUBMIT_MARKS - 1] = ["проходы", "отправка", "показ кадра"];
+/// Последняя перепись вызовов рисования (мир отрисовки пишет, отчёт читает).
+static DRAWS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 fn now_us() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_micros() as u64
@@ -100,6 +108,7 @@ impl Plugin for PerfLogPlugin {
                     mark_render(4).in_set(RenderSystems::Cleanup),
                     mark_render(5).in_set(RenderSystems::PostCleanup),
                     mark_submit(3).in_set(RenderSystems::Render).after(render_system),
+                    count_draws.in_set(RenderSystems::Render).before(render_system),
                 ),
             );
             render.add_systems(
@@ -111,6 +120,119 @@ impl Plugin for PerfLogPlugin {
                 ),
             );
         }
+    }
+}
+
+/// Вызовы рисования одного вида проходов: сколько видов (камера, каскады солнца, грани теней
+/// факелов), вызовов (пакет мультивызова — один вызов) и чем пакеты различаются.
+macro_rules! binned_census {
+    ($phases:expr, $name:expr, $out:expr) => {
+        if let Some(phases) = $phases {
+            let (mut views, mut calls, mut single) = (0usize, 0usize, 0usize);
+            let mut pipes = std::collections::HashSet::new();
+            let mut mats = std::collections::HashSet::new();
+            let mut slabs = std::collections::HashSet::new();
+            for phase in phases.0.values() {
+                views += 1;
+                calls += phase.multidrawable_meshes.len() + phase.batchable_meshes.len();
+                single += phase.unbatchable_meshes.values().map(|u| u.entities.len()).sum::<usize>()
+                    + phase.non_mesh_items.values().map(|n| n.entities.len()).sum::<usize>();
+                for k in phase.multidrawable_meshes.keys().chain(phase.batchable_meshes.keys().map(|(k, _)| k)) {
+                    pipes.insert(k.pipeline);
+                    mats.insert(k.material_bind_group_index);
+                    slabs.insert(k.slabs.clone());
+                }
+            }
+            if views > 0 {
+                $out += &format!("  {} {}/{}", $name, views, calls + single);
+                if single > 0 {
+                    $out += &format!(" (по одному {single})");
+                }
+                $out += &format!(" [конв {} мат {} уч {}]", pipes.len(), mats.len(), slabs.len());
+            }
+        }
+    };
+}
+
+fn sorted_count<P: bevy::render::render_phase::SortedPhaseItem>(phases: &Option<Res<ViewSortedRenderPhases<P>>>) -> (usize, usize) {
+    phases.as_ref().map_or((0, 0), |p| (p.0.len(), p.0.values().map(|ph| ph.items.len()).sum()))
+}
+
+/// Раз в 5 с — перепись вызовов рисования (после сортировки, до записи проходов).
+#[allow(clippy::too_many_arguments)]
+fn count_draws(
+    opaque: Option<Res<ViewBinnedRenderPhases<Opaque3d>>>,
+    mask: Option<Res<ViewBinnedRenderPhases<AlphaMask3d>>>,
+    pre: Option<Res<ViewBinnedRenderPhases<Opaque3dPrepass>>>,
+    pre_mask: Option<Res<ViewBinnedRenderPhases<AlphaMask3dPrepass>>>,
+    shadow: Option<Res<ViewBinnedRenderPhases<Shadow>>>,
+    transmissive: Option<Res<ViewSortedRenderPhases<Transmissive3d>>>,
+    transparent: Option<Res<ViewSortedRenderPhases<Transparent3d>>>,
+    mut next: Local<Option<Instant>>,
+) {
+    // В мире отрисовки нет `Time<Real>`: отсчёт по своим часам.
+    let now = Instant::now();
+    if next.is_some_and(|t| now < t) {
+        return;
+    }
+    *next = Some(now + std::time::Duration::from_secs(5));
+    let mut out = String::from("  Вызовы рисования (видов/вызовов):");
+    binned_census!(opaque, "основной", out);
+    binned_census!(mask, "маска", out);
+    binned_census!(pre, "предпроход", out);
+    binned_census!(pre_mask, "предпроход-маска", out);
+    binned_census!(shadow, "тени", out);
+    for (name, (views, items)) in [("пропускание", sorted_count(&transmissive)), ("прозрачное", sorted_count(&transparent))] {
+        if views > 0 {
+            out += &format!("  {name} {views}/{items}");
+        }
+    }
+    out += "\n";
+    *DRAWS.lock().unwrap_or_else(|e| e.into_inner()) = out;
+}
+
+/// Сколько разных материалов у видимых мешей, по видам: у каждого материала без общей
+/// привязки (bindless) свой набор вызовов в каждом проходе и каждом виде.
+#[derive(bevy::ecs::system::SystemParam)]
+struct MaterialCensus<'w, 's> {
+    standard: Query<'w, 's, (&'static MeshMaterial3d<StandardMaterial>, &'static ViewVisibility)>,
+    surface: Query<'w, 's, (&'static MeshMaterial3d<crate::graphics::SurfaceMaterial>, &'static ViewVisibility)>,
+    surface_draw: Query<'w, 's, (&'static MeshMaterial3d<crate::surface_table::SurfaceDrawMaterial>, &'static ViewVisibility)>,
+    table: Option<Res<'w, crate::surface_table::SurfaceTable>>,
+    foliage: Query<'w, 's, (&'static MeshMaterial3d<crate::vegetation::FoliageMaterial>, &'static ViewVisibility)>,
+    glass: Query<'w, 's, (&'static MeshMaterial3d<crate::graphics::GlassMaterial>, &'static ViewVisibility)>,
+    sea: Query<'w, 's, (&'static MeshMaterial3d<crate::sea_life::SeaLifeMaterial>, &'static ViewVisibility)>,
+}
+
+impl MaterialCensus<'_, '_> {
+    fn line(&self) -> String {
+        fn count<M: Material>(q: &Query<(&MeshMaterial3d<M>, &ViewVisibility)>) -> (usize, usize) {
+            let mut all = std::collections::HashSet::new();
+            let mut seen = std::collections::HashSet::new();
+            for (m, v) in q {
+                all.insert(m.0.id());
+                if v.get() {
+                    seen.insert(m.0.id());
+                }
+            }
+            (seen.len(), all.len())
+        }
+        let mut out = String::from("  Материалы видимых (из всех):");
+        for (name, (seen, all)) in [
+            ("стандартные", count(&self.standard)),
+            ("поверхности", count(&self.surface)),
+            ("поверхности рисуют", count(&self.surface_draw)),
+            ("листва", count(&self.foliage)),
+            ("стекло", count(&self.glass)),
+            ("морские", count(&self.sea)),
+        ] {
+            out += &format!("  {name} {seen} ({all})");
+        }
+        if let Some(t) = &self.table {
+            let (rows, groups) = t.counts();
+            out += &format!("  таблица поверхностей: строк {rows}, материалов видов {groups}");
+        }
+        out + "\n"
     }
 }
 
@@ -142,6 +264,7 @@ fn write_report(
     names: Query<&Name>,
     lights: Query<(&PointLight, &ViewVisibility)>,
     cams: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
+    mats: MaterialCensus,
     mut acc: Local<Acc>,
 ) {
     let dt = time.delta_secs();
@@ -251,6 +374,8 @@ fn write_report(
     }
     out += "\n";
     out += &format!("  Сущностей {entities:.0}, мешей {all_meshes} (видно {vis_meshes}), светов-точек видно {} (с тенью {shadowed})\n", lit.len());
+    out += &DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+    out += &mats.line();
     if let Some(p) = path() {
         use std::io::Write;
         // Не больше ~2 МБ: старое уходит в perf-prev.txt.
@@ -264,3 +389,4 @@ fn write_report(
     let (header, dumped) = (acc.header, acc.dumped);
     *acc = Acc { header, dumped, ..default() };
 }
+
