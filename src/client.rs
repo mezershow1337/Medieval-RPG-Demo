@@ -306,13 +306,15 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
 /// умолчанию 8), потом игра выходит.
 /// Одна загрузка уровня на много снимков: на программном рендере это минуты и гигабайты.
 /// `имя@часы:…` — снимок в другое время суток (`@75.5` — 03:30 четвёртых суток).
+#[allow(clippy::too_many_arguments)]
 fn shot_tour(
     mut commands: Commands,
     mut cams: Query<&mut Transform, With<WaitingCamera>>,
     mut ui: Query<(Entity, &mut Node), Without<ChildOf>>,
-    mut state: Local<(usize, u32)>,
+    mut state: Local<(usize, u32, bool)>,
     mut exit: MessageWriter<AppExit>,
     real: Res<Time<Real>>,
+    mut world_time: ResMut<Time<Virtual>>,
     scene: Option<Res<crate::settings::SceneTarget>>,
 ) {
     // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
@@ -367,7 +369,7 @@ fn shot_tour(
         .collect();
     let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
     let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
-    let (i, n) = &mut *state;
+    let (i, n, base) = &mut *state;
     *n += 1;
     let Some((name, at, tf)) = views.get(*i) else {
         if *n > 12 {
@@ -381,13 +383,41 @@ fn shot_tour(
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
+    // Упрощённые копии людей ещё строятся — снимать и мерить рано.
+    if crate::person_lod::building() {
+        *n = 0;
+        return;
+    }
     // Сменилось время — ждём дольше: свет неба пересчитывается в фоне.
     let changed = *i > 0 && at.is_some() && views[*i - 1].1 != *at;
     let next: u32 = std::env::var("MRPG_TOUR_NEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+    // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди с исходными мешами,
+    // без упрощённых копий. Время мира с первого снимка стоит: люди на обоих снимках в тех же
+    // позах, и разница снимков — только от копий.
+    if *base {
+        // Кадр первого снимка уже нарисован — теперь можно менять меши.
+        if *n == 1 {
+            crate::person_lod::set_off(true);
+        }
+        if *n >= next {
+            info!("обход: снимок {name}_base");
+            commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}_base.png")));
+            crate::person_lod::set_off(false);
+            *base = false;
+            *i += 1;
+            *n = 0;
+        }
+        return;
+    }
     if *n >= if *i == 0 { first } else if changed { next.max(16) } else { next } {
         info!("обход: снимок {name}");
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
-        *i += 1;
+        if std::env::var_os("MRPG_TOUR_AB").is_some() {
+            world_time.pause();
+            *base = true;
+        } else {
+            *i += 1;
+        }
         *n = 0;
     }
 }

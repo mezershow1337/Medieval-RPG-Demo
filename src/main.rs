@@ -100,6 +100,7 @@ mod court;
 mod court_ui;
 mod court_look;
 mod crowd_lod;
+mod person_lod;
 mod rig;
 mod saves;
 mod saves_server;

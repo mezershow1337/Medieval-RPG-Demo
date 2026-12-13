@@ -66,6 +66,31 @@ const PARENT: [Option<usize>; BONES] = [None, Some(0), Some(1), Some(1), Some(3)
 
 const PELVIS_HEIGHT: f32 = REST[0].y;
 
+/// Положение сустава `bone` в покое в системе корня скелета.
+pub fn rest_position(bone: usize) -> Vec3 {
+    let mut p = REST[bone];
+    let mut up = PARENT[bone];
+    while let Some(i) = up {
+        p += REST[i];
+        up = PARENT[i];
+    }
+    p
+}
+
+/// Матрицы скина в позе `rot` (локальные повороты суставов, таз на месте): куда каждый сустав
+/// переносит точку тела из покоя. Суставы в покое не повёрнуты, так что обратная матрица
+/// привязки — сдвиг на минус положение сустава.
+pub fn skin_matrices(rot: &[Quat; BONES]) -> [Mat4; BONES] {
+    let mut posed = [Mat4::IDENTITY; BONES];
+    let mut out = [Mat4::IDENTITY; BONES];
+    for bone in 0..BONES {
+        let parent = PARENT[bone].map_or(Mat4::IDENTITY, |p| posed[p]);
+        posed[bone] = parent * Mat4::from_rotation_translation(rot[bone], REST[bone]);
+        out[bone] = posed[bone] * Mat4::from_translation(-rest_position(bone));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Снаряжение по слотам (одежда эпохи: Херсонес, 510 г.)
 
@@ -561,6 +586,28 @@ pub fn person_bounds() -> Aabb {
 }
 
 impl CharacterModels {
+    /// Меши всех деталей (каждый по разу) для упрощённых ступеней людей: (меш, виден ли вблизи —
+    /// ближе `crowd_lod::SHELL_FAR`, виден ли дальше). Вблизи — сглаженные ступени `.lod0` и
+    /// детали без них, дальше — всё, кроме `.lod0` и верхних слоёв волос. Сначала дальние: их в
+    /// толпе больше.
+    pub fn person_meshes(&self) -> Vec<(Handle<Mesh>, bool, bool)> {
+        let mut names: Vec<&String> = self.parts.keys().collect();
+        names.sort_by_key(|n| (n.ends_with(".lod0"), n.as_str()));
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for name in names {
+            let fine = name.ends_with(".lod0");
+            let has_fine = !fine && self.parts.contains_key(&format!("{name}.lod0"));
+            for (mesh, _, mat_name, _) in &self.parts[name] {
+                let shell = crate::crowd_lod::PartLod::of(name.trim_end_matches(".lod0"), mat_name) == crate::crowd_lod::PartLod::Shell;
+                if seen.insert(mesh.id()) {
+                    out.push((mesh.clone(), !has_fine, !fine && !shell));
+                }
+            }
+        }
+        out
+    }
+
     /// Создаёт примитивы детали как дочерние сущности. `skin` — суставы для скинованной детали.
     /// `crowd` — деталь человека, которого ведёт ЛОД толпы: у детали с ближней ступенью
     /// (подразделённая сетка `<имя>.lod0`) создаются обе, видна одна по расстоянию. Рука от
@@ -570,16 +617,17 @@ impl CharacterModels {
         let fine = format!("{name}.lod0");
         let has_fine = skin.is_some() && crate::crowd_lod::enabled() && self.parts.contains_key(&fine);
         if !has_fine {
-            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, None);
+            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, crowd, None);
         } else if crowd {
-            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, Some(crate::crowd_lod::DetailStep::Near));
-            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, Some(crate::crowd_lod::DetailStep::Far));
+            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, crowd, Some(crate::crowd_lod::DetailStep::Near));
+            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, crowd, Some(crate::crowd_lod::DetailStep::Far));
         } else {
-            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, None);
+            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, crowd, None);
         }
     }
 
-    /// Примитивы меша `mesh_name` детали `name`; `step` — ступень детализации (если их две).
+    /// Примитивы меша `mesh_name` детали `name`; `step` — ступень детализации (если их две),
+    /// `crowd` — человек под ЛОДом толпы (вдали деталь подменяется упрощённой копией).
     #[allow(clippy::too_many_arguments)]
     fn spawn_prims(
         &mut self,
@@ -590,6 +638,7 @@ impl CharacterModels {
         outfit: Option<&Outfit>,
         skin: Option<&[Entity]>,
         blade: bool,
+        crowd: bool,
         step: Option<crate::crowd_lod::DetailStep>,
     ) {
         let Some(prims) = self.parts.get(mesh_name).cloned() else {
@@ -606,7 +655,7 @@ impl CharacterModels {
                 Some(c) => self.tint(materials, &mat_name, &mat, c),
                 None => mat,
             };
-            let mut e = parent.spawn((Mesh3d(mesh), MeshMaterial3d(mat.clone()), Transform::default()));
+            let mut e = parent.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::default()));
             // Телосложение и черты лица: веса целей формы по облику.
             if !targets.is_empty() {
                 let shape = outfit.map(|o| o.shape).unwrap_or_default();
@@ -627,6 +676,9 @@ impl CharacterModels {
                     e.insert((person_bounds(), NoAutoAabb, lod));
                     if let Some(step) = step {
                         e.insert(step);
+                    }
+                    if crowd {
+                        e.insert(crate::person_lod::PartBase(mesh));
                     }
                     if !lod.casts_shadow() {
                         e.insert(bevy::light::NotShadowCaster);

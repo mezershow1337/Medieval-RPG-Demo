@@ -18,10 +18,15 @@
 //!
 //! Верхние слои волос, глаза, брови, пояс и щетина теней не дают никогда: они лежат на
 //! теле или внутри головы, и их тень ничего не добавляет.
+//!
+//! Кроме того, каждая видимая деталь вдали подменяется упрощённой копией с отличием меньше
+//! полпикселя (см. `person_lod`).
 
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
+
+use crate::person_lod::{PartBase, PersonSteps};
 
 /// Ближе этого — все слои волос и бороды.
 pub const SHELL_FAR: f32 = 14.0;
@@ -94,9 +99,13 @@ pub fn part_shown(lod: PartLod, step: Option<DetailStep>, tier: u8) -> bool {
 #[derive(Component)]
 struct LodShadowOff;
 
-/// Текущая ступень детализации человека (на корне скелета).
+/// Текущая ступень детализации человека (на корне скелета): какие детали видны (`tier`) и
+/// какая упрощённая копия у видимых (`level`, см. `person_lod::level_for`).
 #[derive(Component, Default, Clone, Copy, PartialEq, Eq, Debug)]
-pub struct CrowdTier(pub u8);
+pub struct CrowdTier {
+    pub tier: u8,
+    pub level: u8,
+}
 
 /// Ступень по расстоянию с учётом прежней (запас против мигания).
 pub fn tier_for(dist: f32, prev: u8) -> u8 {
@@ -125,46 +134,78 @@ pub struct CrowdLodPlugin;
 impl Plugin for CrowdLodPlugin {
     fn build(&self, app: &mut App) {
         if enabled() {
-            app.add_systems(PostUpdate, crowd_lod.before(VisibilitySystems::VisibilityPropagate));
+            app.add_systems(PostUpdate, crowd_lod.after(bevy::transform::TransformSystems::Propagate).before(VisibilitySystems::VisibilityPropagate));
+            if crate::person_lod::enabled() {
+                app.add_plugins(crate::person_lod::PersonLodPlugin);
+            }
         }
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn crowd_lod(
     mut commands: Commands,
-    camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    cameras: Query<(&Camera, &Projection, &GlobalTransform), With<Camera3d>>,
+    steps: Option<Res<PersonSteps>>,
+    mut seen_steps: Local<u32>,
     mut roots: Query<(Entity, &GlobalTransform, &Children, Option<&mut CrowdTier>), With<crate::rig::Rig>>,
     fresh: Query<&ChildOf, Added<PartLod>>,
-    mut parts: Query<(&PartLod, Option<&DetailStep>, &mut Visibility, Has<NotShadowCaster>, Has<LodShadowOff>)>,
+    mut parts: Query<(&PartLod, Option<&DetailStep>, &mut Visibility, Has<NotShadowCaster>, Has<LodShadowOff>, Option<&PartBase>, &mut Mesh3d)>,
 ) {
-    let Some(eye) = camera.iter().find(|(c, _)| c.is_active).map(|(_, t)| t.translation()) else {
+    // Расстояние — до ближней активной камеры, угол пикселя — у самой «зоркой» (как у мелочи
+    // уровня, см. `detail_lod`).
+    let mut eyes: Vec<Vec3> = Vec::with_capacity(2);
+    let mut px = f32::INFINITY;
+    for (camera, projection, transform) in &cameras {
+        if !camera.is_active {
+            continue;
+        }
+        eyes.push(transform.translation());
+        if let (Projection::Perspective(p), Some(size)) = (projection, camera.physical_viewport_size()) {
+            px = px.min(2.0 * (p.fov * 0.5).tan() / size.y.max(1) as f32);
+        }
+    }
+    if eyes.is_empty() {
         return;
-    };
+    }
+    let near = |at: Vec3| eyes.iter().map(|e| e.distance(at)).fold(f32::INFINITY, f32::min);
+    // Появились новые упрощённые копии — меши пересчитывают все.
+    let generation = steps.as_ref().map_or(0, |s| s.generation());
+    let all = generation != *seen_steps;
+    *seen_steps = generation;
     // Новые детали (скелет только собран или переодет) получают ступень своего человека.
     let mut dirty: Vec<Entity> = fresh.iter().map(|c| c.parent()).collect();
     dirty.sort_unstable();
     dirty.dedup();
-    for (root, at, children, tier) in &mut roots {
-        let prev = tier.as_deref().copied();
-        let want = tier_for(at.translation().distance(eye), prev.map_or(0, |t| t.0));
-        let changed = prev != Some(CrowdTier(want));
-        if !changed && dirty.binary_search(&root).is_err() {
+    for (root, at, children, state) in &mut roots {
+        let prev = state.as_deref().copied();
+        let tier = tier_for(near(at.translation()), prev.map_or(0, |t| t.tier));
+        let level = if steps.is_some() { crate::person_lod::level_for(near(at.transform_point(crate::person_lod::CENTER)), px, prev.map_or(0, |t| t.level)) } else { 0 };
+        let want = CrowdTier { tier, level };
+        if prev == Some(want) && !all && dirty.binary_search(&root).is_err() {
             continue;
         }
-        match tier {
-            Some(mut t) => t.0 = want,
+        match state {
+            Some(mut t) => *t = want,
             None => {
-                commands.entity(root).insert(CrowdTier(want));
+                commands.entity(root).insert(want);
             }
         }
         for child in children.iter() {
-            let Ok((lod, step, mut vis, no_shadow, lod_off)) = parts.get_mut(child) else { continue };
-            vis.set_if_neq(if part_shown(*lod, step.copied(), want) { Visibility::Inherited } else { Visibility::Hidden });
+            let Ok((lod, step, mut vis, no_shadow, lod_off, base, mut mesh)) = parts.get_mut(child) else { continue };
+            let shown = part_shown(*lod, step.copied(), tier);
+            vis.set_if_neq(if shown { Visibility::Inherited } else { Visibility::Hidden });
+            // Меш ступени — только у видимых: спрятанная получит свой, когда появится.
+            if let (true, Some(base), Some(steps)) = (shown, base, &steps) {
+                let h = steps.mesh_for(&base.0, level);
+                if mesh.0 != *h {
+                    mesh.0 = h.clone();
+                }
+            }
             if !lod.casts_shadow() {
                 continue;
             }
-            let shadow = want < 3;
+            let shadow = tier < 3;
             if !shadow && !no_shadow {
                 commands.entity(child).insert((NotShadowCaster, LodShadowOff));
             } else if shadow && lod_off {
