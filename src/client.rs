@@ -383,8 +383,8 @@ fn shot_tour(
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
-    // Упрощённые копии людей ещё строятся — снимать и мерить рано.
-    if crate::person_lod::building() {
+    // Упрощённые копии людей или участки дальней земли ещё строятся — снимать и мерить рано.
+    if crate::person_lod::building() || crate::far_terrain::building() {
         *n = 0;
         return;
     }

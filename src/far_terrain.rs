@@ -165,14 +165,17 @@ struct Built {
 struct FarTerrain {
     built: HashMap<Key, Built>,
     tasks: HashMap<Key, Task<Mesh>>,
+    /// Показанные участки, построенные по прежнему куполу неба: стоят, пока не готова замена.
+    stale: HashSet<Key>,
     shown: HashSet<Key>,
     photo: Option<Handle<SurfaceMaterial>>,
     plain: Option<Handle<SurfaceMaterial>>,
     /// Где была камера при последнем выборе участков.
     eye: Vec3,
     dome: f32,
-    /// С каким SPLIT построены участки.
+    /// С каким SPLIT и куполом неба (упрощение внутри карты, `tolerance`) построены участки.
     split: f32,
+    mesh_dome: f32,
 }
 
 /// Метка участка дальней земли (для отсечения по направлению взгляда).
@@ -220,6 +223,7 @@ fn drive(
     settings: Res<crate::settings::Settings>,
 ) {
     if !far_active() {
+        PENDING.store(0, std::sync::atomic::Ordering::Relaxed);
         // Выключили в настройках — убираем показанное (построенное остаётся в запасе).
         for b in state.built.values_mut() {
             if let Some(e) = b.entity.take() {
@@ -243,9 +247,7 @@ fn drive(
                 m.extension.far = far_flags(mode, dome);
             }
         }
-        if (state.dome - dome).abs() > 0.5 {
-            state.eye = Vec3::splat(f32::MAX);
-        }
+        state.eye = Vec3::splat(f32::MAX);
         state.dome = dome;
     }
     let (radius, split, photo_levels, shadow_levels) = detail(&settings);
@@ -258,7 +260,24 @@ fn drive(
         }
         state.tasks.clear();
         state.shown.clear();
+        state.stale.clear();
         state.split = split;
+        state.mesh_dome = dome;
+        state.eye = Vec3::splat(f32::MAX);
+    }
+    // Упрощение участков внутри карты рассчитано на купол неба (`tolerance`): сменился — они
+    // перестраиваются, а пока стоят прежние (не показанные — сразу долой).
+    if (state.mesh_dome - dome).abs() > 0.5 {
+        let inside: Vec<Key> = state.built.keys().copied().filter(|k| inside_map(*k)).collect();
+        for k in inside {
+            if state.built[&k].entity.is_some() {
+                state.stale.insert(k);
+            } else if let Some(b) = state.built.remove(&k) {
+                meshes.remove(&b.mesh);
+            }
+        }
+        state.tasks.retain(|k, _| !inside_map(*k));
+        state.mesh_dome = dome;
         state.eye = Vec3::splat(f32::MAX);
     }
 
@@ -269,7 +288,14 @@ fn drive(
         state.tasks.remove(&k);
         let span = height_span(&m);
         let h = meshes.add(m);
-        state.built.insert(k, Built { mesh: h, entity: None, span });
+        // Замена участку по прежнему куполу: старый меш долой, новый ставится ниже в этом же кадре.
+        if let Some(old) = state.built.insert(k, Built { mesh: h, entity: None, span }) {
+            if let Some(e) = old.entity {
+                commands.entity(e).despawn();
+            }
+            meshes.remove(&old.mesh);
+        }
+        state.stale.remove(&k);
         done.push(k);
     }
 
@@ -284,15 +310,21 @@ fn drive(
     select(eye, dome, (radius, split), &mut want);
     let p = Vec2::new(eye.x, eye.z);
     // Недостающие — в работу, ближние и крупные (дальние уровни видны сразу) — первыми.
-    let mut missing: Vec<Key> = want.iter().copied().filter(|k| !state.built.contains_key(k) && !state.tasks.contains_key(k)).collect();
+    let mut missing: Vec<Key> =
+        want.iter().copied().filter(|k| (!state.built.contains_key(k) || state.stale.contains(k)) && !state.tasks.contains_key(k)).collect();
     missing.sort_by(|a, b| (rect_distance(p, *a) / a.size()).total_cmp(&(rect_distance(p, *b) / b.size())));
     let pool = AsyncComputeTaskPool::get();
     for k in missing.into_iter().take(MAX_TASKS.saturating_sub(state.tasks.len())) {
-        state.tasks.insert(k, pool.spawn(async move { chunk_mesh(k, split) }));
+        state.tasks.insert(k, pool.spawn(async move { chunk_mesh(k, split, dome) }));
     }
     // Что показывать: готовые нужные, а вместо ещё не готовых — то, что уже стояло на их месте.
     let mut show: HashSet<Key> = want.iter().copied().filter(|k| state.built.contains_key(k)).collect();
     let pending: Vec<Key> = want.iter().copied().filter(|k| !state.built.contains_key(k)).collect();
+    let stale = want.iter().filter(|k| state.stale.contains(k)).count();
+    PENDING.store(pending.len() + stale, std::sync::atomic::Ordering::Relaxed);
+    if !pending.is_empty() {
+        debug!("дальняя земля: нужно {}, не построено {}, строится {}, построено {}", want.len(), pending.len(), state.tasks.len(), state.built.len());
+    }
     if !pending.is_empty() {
         for &old in &state.shown {
             if !show.contains(&old) && pending.iter().any(|k| k.overlaps(old)) {
@@ -329,17 +361,35 @@ fn drive(
         b.entity = Some(e.id());
     }
     state.shown = show;
-    // Запас построенных участков не бесконечный: дальние лишние выбрасываем.
+    // Запас построенных участков не бесконечный: дальние лишние выбрасываем. Нужные сейчас — нет,
+    // даже если пока не показаны (ждут, пока достроятся соседи под одним старым участком): иначе
+    // их выбрасывало и строило заново по кругу, и на их месте так и стоял старый участок.
     if state.built.len() > CACHE {
-        let mut spare: Vec<(Key, f32)> = state.built.iter().filter(|(k, b)| b.entity.is_none() && !state.shown.contains(k)).map(|(k, _)| (*k, rect_distance(p, *k) / k.size())).collect();
+        let wanted: HashSet<Key> = want.iter().copied().collect();
+        let mut spare: Vec<(Key, f32)> = state
+            .built
+            .iter()
+            .filter(|(k, b)| b.entity.is_none() && !state.shown.contains(k) && !wanted.contains(k))
+            .map(|(k, _)| (*k, rect_distance(p, *k) / k.size()))
+            .collect();
         spare.sort_by(|a, b| b.1.total_cmp(&a.1));
         let extra = state.built.len() - CACHE;
         for (k, _) in spare.into_iter().take(extra) {
             if let Some(b) = state.built.remove(&k) {
                 meshes.remove(&b.mesh);
             }
+            state.stale.remove(&k);
         }
     }
+}
+
+/// Сколько нужных участков для нынешнего места камеры ещё не построено.
+static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Достраиваются ли участки для нынешнего места камеры: пока да, на их месте стоят прежние
+/// (другой подробности) или дыра — снимки ждут (`client::shot_tour`).
+pub fn building() -> bool {
+    PENDING.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
 /// Участки за спиной не рисуем (отсечение камеры тут не помогает: её дальность — край
@@ -442,8 +492,14 @@ fn cavity(p: Vec2, y: f32, s: f32) -> f32 {
 }
 
 /// Меш участка: сетка (CELLS+1)² узлов по аналитической высоте, нормали по соседям и «юбка»
-/// по краю (стенка вниз): на стыке участков разной подробности не видно щелей.
-fn chunk_mesh(k: Key, split: f32) -> Mesh {
+/// по краю (стенка вниз): на стыке участков разной подробности не видно щелей. Вдали ровные
+/// места упрощаются (`simplify_grid`).
+fn chunk_mesh(k: Key, split: f32, dome: f32) -> Mesh {
+    chunk_mesh_with(k, split, simplify_on().then(|| tolerance(k, split, dome)).flatten())
+}
+
+/// Меш участка; `tol` — допуск упрощения (`tolerance`), `None` — полная сетка.
+fn chunk_mesh_with(k: Key, split: f32, tol: Option<f32>) -> Mesh {
     let n = CELLS + 1;
     let s = k.spacing();
     let o = k.min();
@@ -545,7 +601,7 @@ fn chunk_mesh(k: Key, split: f32) -> Mesh {
             uv_b.push([hv.x, hv.y]);
         }
     }
-    let mut idx: Vec<u32> = Vec::with_capacity(CELLS * CELLS * 6 + 4 * CELLS * 6);
+    let mut idx: Vec<u32> = Vec::with_capacity(CELLS * CELLS * 6 + 4 * CELLS * 12);
     let id = |i: usize, j: usize| (j * n + i) as u32;
     for j in 0..CELLS {
         for i in 0..CELLS {
@@ -558,7 +614,18 @@ fn chunk_mesh(k: Key, split: f32) -> Mesh {
             }
         }
     }
-    // Юбка: по каждому краю — копия узлов ниже на пару шагов сетки.
+    // Вдали сетка через каждую CELLS-ю долю участка у горизонта ложится по нескольку
+    // треугольников на точку экрана (особенно гладь моря и степь, видные почти вскользь), и
+    // видеокарта красит каждую точку много раз. Ровные места упрощаем так, что и с самого
+    // близкого расстояния, с которого видна земля участка, отличие меньше полпикселя
+    // (`tolerance`, `simplify_grid`).
+    let simplified = tol.and_then(|e| simplify_grid(&Grid { pos: &pos, nrm: &nrm, uv: &uv, uv_b: &uv_b, col: &col }, &idx, e));
+    let compact = simplified.is_some();
+    if let Some(simple) = simplified {
+        idx = simple;
+    }
+    // Юбка: по каждому краю — копия узлов ниже на пару шагов сетки (узлы края упрощение не
+    // убирает).
     let drop = s * 2.0 + 4.0;
     let edges: [Vec<(usize, usize)>; 4] = [
         (0..n).map(|i| (i, 0)).collect(),
@@ -587,6 +654,29 @@ fn chunk_mesh(k: Key, split: f32) -> Mesh {
             idx.extend_from_slice(&[a, a2, b, b, a2, b2, a, b, a2, b, b2, a2]);
         }
     }
+    if compact {
+        // Только оставшиеся узлы, в порядке первого использования после перестановки
+        // треугольников под кэш вершин видеокарты.
+        let reordered = meshopt::optimize_vertex_cache(&idx, pos.len());
+        let mut remap = vec![u32::MAX; pos.len()];
+        let mut order: Vec<u32> = Vec::new();
+        idx = reordered
+            .iter()
+            .map(|&v| {
+                let r = &mut remap[v as usize];
+                if *r == u32::MAX {
+                    *r = order.len() as u32;
+                    order.push(v);
+                }
+                *r
+            })
+            .collect();
+        pos = take(&pos, &order);
+        nrm = take(&nrm, &order);
+        uv = take(&uv, &order);
+        uv_b = take(&uv_b, &order);
+        col = take(&col, &order);
+    }
     Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nrm)
@@ -596,9 +686,323 @@ fn chunk_mesh(k: Key, split: f32) -> Mesh {
         .with_inserted_indices(Indices::U32(idx))
 }
 
+/// Угол точки экрана (рад), по которому считается допуск упрощения: как у 4K с обзором 80° или
+/// 1440p с обзором 55°. У 1080p с обзором 80° точка вдвое крупнее (0,00155), так что там
+/// отличие и вовсе меньше четверти пикселя.
+const PX_REF: f32 = 0.0008;
+/// Допуски упрощения, кроме высоты. Нормаль (рад): от неё освещение, а у низкого солнца N·L
+/// около 0,1 — 0,004 рад дают не больше 4 % яркости. Её вертикальная составляющая — отдельно и
+/// строже: по крутизне шейдер резко (smoothstep шириной 0,1–0,3) меняет траву, голую землю,
+/// скалу и снег, и с допуском 2° на склонах проступали пятна скалы в снегу. Ещё — густота леса,
+/// затенённость складок (доля от 1) и углы горизонта (в единицах второго UV — угол / 4).
+const NORMAL_TOL: f32 = 0.004;
+const SLOPE_TOL: f32 = 0.001;
+const FOREST_TOL: f32 = 0.02;
+const CAVITY_TOL: f32 = 0.01;
+const HORIZON_TOL: f32 = 0.001;
+
+/// `MRPG_FAR_SIMPLIFY=0` — участки дальней земли без упрощения (сравнить картинку и замеры).
+fn simplify_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MRPG_FAR_SIMPLIFY").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Допуск высоты упрощённого участка, м, — полпикселя ([`crate::detail_lod::MAX_PX`]) при точке
+/// [`PX_REF`] с самого близкого расстояния, с которого видна земля участка:
+/// - участок уровня выше нулевого не делится, пока камера не ближе `split` его сторон
+///   (`select`), а по прямой точка участка может быть ближе, если камера высоко над землёй под
+///   собой, — берём вдвое ближе (камера до 0,87 этого расстояния над землёй);
+/// - внутри старой карты дальняя земля видна только за куполом неба `dome` (ближе её отбрасывает
+///   шейдер, `far_hidden` в surface.wesl), так что там упрощается и нулевой уровень.
+///
+/// `None` — не упрощать: нулевой уровень вне карты (камера бывает над ним вплотную) и участки
+/// на краю карты (там узлы прячутся под её землю по одному, surface_vertex.wesl).
+fn tolerance(k: Key, split: f32, dome: f32) -> Option<f32> {
+    let lod = if k.level > 0 { 0.5 * split * k.size() } else { 0.0 };
+    let near = if inside_map(k) {
+        lod.max(dome - 3.0)
+    } else if near_map(k) {
+        0.0
+    } else {
+        lod
+    };
+    (near > 0.0).then(|| crate::detail_lod::MAX_PX * PX_REF * near)
+}
+
+/// Участок целиком внутри старой карты (с запасом: у края шейдер её землю не прячет).
+fn inside_map(k: Key) -> bool {
+    let r = map_rect();
+    let (a, b) = (k.min(), k.min() + Vec2::splat(k.size()));
+    a.x > r.x + 8.0 && b.x < r.y - 8.0 && a.y > r.z + 8.0 && b.y < r.w - 8.0
+}
+
+/// Задевает ли участок старую карту (с запасом на края, где узлы прячутся под её землю).
+fn near_map(k: Key) -> bool {
+    let r = map_rect();
+    let m = 3.0 * k.spacing() + 8.0;
+    let (a, b) = (k.min(), k.min() + Vec2::splat(k.size()));
+    a.x < r.y + m && b.x > r.x - m && a.y < r.w + m && b.y > r.z - m
+}
+
+/// Узлы полной сетки участка и их атрибуты (как в меше).
+struct Grid<'a> {
+    pos: &'a [[f32; 3]],
+    nrm: &'a [[f32; 3]],
+    uv: &'a [[f32; 2]],
+    uv_b: &'a [[f32; 2]],
+    col: &'a [[f32; 4]],
+}
+
+impl Grid<'_> {
+    /// Значения узла, которые видеокарта интерполирует по треугольнику: высота, нормаль, сдвиг
+    /// морфа, густота леса, затенённость складок, углы горизонта.
+    fn attrs(&self, v: u32) -> [f32; 9] {
+        let v = v as usize;
+        let (p, n) = (self.pos[v], self.nrm[v]);
+        [p[1], n[0], n[1], n[2], self.col[v][0], self.uv[v][0], self.uv[v][1].fract(), self.uv_b[v][0], self.uv_b[v][1]]
+    }
+}
+
+/// Значения в точке `q` (в шагах сетки от угла участка), интерполированные по тому из
+/// треугольников `tris`, в который она попала; `None` — ни в один.
+fn sample(g: &Grid, tris: &[[u32; 3]], q: Vec2) -> Option<[f32; 9]> {
+    let n = CELLS + 1;
+    let at = |v: u32| Vec2::new((v as usize % n) as f32, (v as usize / n) as f32);
+    tris.iter().find_map(|t| {
+        let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
+        let det = (b - a).perp_dot(c - a);
+        let wb = (q - a).perp_dot(c - a) / det;
+        let wc = (b - a).perp_dot(q - a) / det;
+        let wa = 1.0 - wb - wc;
+        (det.abs() > 1e-6 && wa >= -1e-4 && wb >= -1e-4 && wc >= -1e-4).then(|| {
+            let (va, vb, vc) = (g.attrs(t[0]), g.attrs(t[1]), g.attrs(t[2]));
+            std::array::from_fn(|k| wa * va[k] + wb * vb[k] + wc * vc[k])
+        })
+    })
+}
+
+/// Значения упрощённой сетки `got` отличаются от полной `want` не больше допусков: высота и
+/// сдвиг морфа — `e` м, нормаль, лес, складки и горизонт — константы выше.
+fn close(got: &[f32; 9], want: &[f32; 9], e: f32) -> bool {
+    let (ng, nw) = (Vec3::new(got[1], got[2], got[3]).normalize_or_zero(), Vec3::new(want[1], want[2], want[3]).normalize_or_zero());
+    (got[0] - want[0]).abs() <= e
+        && ng.distance(nw) <= NORMAL_TOL
+        && (ng.y - nw.y).abs() <= SLOPE_TOL
+        && (got[4] - want[4]).abs() <= e
+        && (got[5] - want[5]).abs() <= FOREST_TOL
+        && (got[6] - want[6]).abs() <= CAVITY_TOL
+        && (got[7] - want[7]).abs() <= HORIZON_TOL
+        && (got[8] - want[8]).abs() <= HORIZON_TOL
+}
+
+/// Значения полной сетки (треугольники `full`) в точке `q`: в узле — его, между узлами — по
+/// треугольнику клетки.
+fn full_at(g: &Grid, full: &[u32], q: Vec2) -> Option<[f32; 9]> {
+    let (i, j) = ((q.x as usize).min(CELLS - 1), (q.y as usize).min(CELLS - 1));
+    let c = (j * CELLS + i) * 6;
+    sample(g, &[[full[c], full[c + 1], full[c + 2]], [full[c + 3], full[c + 4], full[c + 5]]], q)
+}
+
+/// Укладываются ли треугольники `tris` блока 2×2 клетки с углом в узле (x, z) в допуски. Обе
+/// сетки на блоке кусочно-линейны, так что их разность линейна на кусках общего разбиения и
+/// больше всего в его вершинах: в узлах блока и там, где рёбра `tris` пересекают рёбра клеток
+/// полной сетки (стороны и диагонали) — там и проверяем.
+fn block_fits(g: &Grid, full: &[u32], tris: &[[u32; 3]], x: usize, z: usize, e: f32) -> bool {
+    let n = CELLS + 1;
+    let at = |v: u32| Vec2::new((v as usize % n) as f32, (v as usize / n) as f32);
+    let mut cells: Vec<(Vec2, Vec2)> = Vec::with_capacity(16);
+    for k in 0..3 {
+        for m in 0..2 {
+            let (u, v) = ((x + m) as f32, (z + k) as f32);
+            cells.push((Vec2::new(u, v), Vec2::new(u + 1.0, v)));
+            let (u, v) = ((x + k) as f32, (z + m) as f32);
+            cells.push((Vec2::new(u, v), Vec2::new(u, v + 1.0)));
+        }
+    }
+    for (ci, cj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let c = ((z + cj) * CELLS + x + ci) * 6;
+        let t = &full[c..c + 6];
+        // Клетка — [a, cc, b, a, d, cc] (диагональ a–cc) или [a, d, b, b, d, cc] (b–d).
+        let tl = ((z + cj + 1) * n + x + ci + 1) as u32;
+        cells.push(if t[1] == tl { (at(t[0]), at(t[1])) } else { (at(t[2]), at(t[1])) });
+    }
+    let fits = |q: Vec2| match (sample(g, tris, q), full_at(g, full, q)) {
+        (Some(got), Some(want)) => close(&got, &want, e),
+        _ => false,
+    };
+    if !(0..9).all(|k| fits(Vec2::new((x + k % 3) as f32, (z + k / 3) as f32))) {
+        return false;
+    }
+    // Пересечения внутри рёбер (на концах — узлы, они уже проверены).
+    let inner = |t: f32| t > 1e-4 && t < 1.0 - 1e-4;
+    tris.iter().all(|t| {
+        (0..3).all(|k| {
+            let (p, r) = (at(t[k]), at(t[(k + 1) % 3]) - at(t[k]));
+            cells.iter().all(|&(q, q2)| {
+                let s = q2 - q;
+                let den = r.perp_dot(s);
+                let (u, w) = ((q - p).perp_dot(s) / den, (q - p).perp_dot(r) / den);
+                den.abs() < 1e-6 || !inner(u) || !inner(w) || fits(p + r * u)
+            })
+        })
+    })
+}
+
+/// Упрощённая сетка участка (номера узлов полной `full`), если она хотя бы на 10 % меньше.
+///
+/// Блок 2×2 клетки, где плоскость по его четырём углам укладывается в допуски
+/// (`block_fits`), рисуется двумя треугольниками вместо восьми. Узлы сторон блока на краю
+/// участка и рядом с подробным соседом сохраняются, так что щелей нет ни внутри участка, ни с
+/// соседними участками: в щель была бы видна юбка, а она скалой — тёмные точки на снегу. Такой
+/// блок — веер из сохранённого узла стороны, а если он не в допусках — веер из середины блока;
+/// не годится и он — блок остаётся подробным (и так до устойчивого состояния).
+///
+/// Крупнее двух клеток треугольники не делаем: вдали глубина сжимается по каждой вершине
+/// (`far_clip` в surface_vertex.wesl), и середина большого треугольника выходит к камере
+/// (на радиус × угол² / 8) — дно моря пробивало бы воду над ним.
+fn simplify_grid(g: &Grid, full: &[u32], e: f32) -> Option<Vec<u32>> {
+    const B: usize = CELLS / 2;
+    let n = CELLS + 1;
+    let id = |i: usize, j: usize| (j * n + i) as u32;
+    // Углы блока и узлы на серединах его сторон: юг, восток, север, запад.
+    let corners = |bi: usize, bj: usize| {
+        let (x, z) = (bi * 2, bj * 2);
+        [id(x, z), id(x + 2, z), id(x + 2, z + 2), id(x, z + 2)]
+    };
+    let sides = |bi: usize, bj: usize| {
+        let (x, z) = (bi * 2, bj * 2);
+        [id(x + 1, z), id(x + 2, z + 1), id(x + 1, z + 2), id(x, z + 1)]
+    };
+    // Два треугольника по диагонали через углы 0 и 2 (`diag`) или 1 и 3.
+    let two = |bi: usize, bj: usize, diag: bool| {
+        let c = corners(bi, bj);
+        if diag {
+            vec![[c[0], c[2], c[1]], [c[0], c[3], c[2]]]
+        } else {
+            vec![[c[0], c[3], c[1]], [c[1], c[3], c[2]]]
+        }
+    };
+    // Обход блока по углам и сохранённым узлам сторон (`keep`).
+    let ring = |bi: usize, bj: usize, keep: [bool; 4]| {
+        let (c, s) = (corners(bi, bj), sides(bi, bj));
+        let mut r = Vec::with_capacity(8);
+        for k in 0..4 {
+            r.push(c[k]);
+            if keep[k] {
+                r.push(s[k]);
+            }
+        }
+        r
+    };
+    // Веер из середины блока.
+    let fan = |bi: usize, bj: usize, keep: [bool; 4]| {
+        let r = ring(bi, bj, keep);
+        let m = id(bi * 2 + 1, bj * 2 + 1);
+        (0..r.len()).map(|t| [m, r[(t + 1) % r.len()], r[t]]).collect::<Vec<_>>()
+    };
+    // Веер из первого сохранённого узла стороны: треугольников на два меньше.
+    let poly = |bi: usize, bj: usize, keep: [bool; 4]| {
+        let r = ring(bi, bj, keep);
+        let a = (0..4).find(|&k| keep[k]).map_or(0, |k| r.iter().position(|&v| v == sides(bi, bj)[k]).unwrap_or(0));
+        (1..r.len() - 1).map(|t| [r[a], r[(a + t + 1) % r.len()], r[(a + t) % r.len()]]).collect::<Vec<_>>()
+    };
+    // Диагональ — сначала как у участка на уровень грубее: к его сетке узлы приходят морфом.
+    let coarse = |v: u32| g.pos[v as usize][1] + g.col[v as usize][0];
+    let diag: Vec<Option<bool>> = (0..B * B)
+        .map(|b| {
+            let (bi, bj) = (b % B, b / B);
+            let c = corners(bi, bj);
+            let first = (coarse(c[0]) - coarse(c[2])).abs() <= (coarse(c[1]) - coarse(c[3])).abs();
+            [first, !first].into_iter().find(|&d| block_fits(g, full, &two(bi, bj, d), bi * 2, bj * 2, e))
+        })
+        .collect();
+    let mut merged: Vec<bool> = diag.iter().map(Option::is_some).collect();
+    // Узел стороны `s` нужен: за ней край участка или подробный блок.
+    let keep = |merged: &[bool], bi: usize, bj: usize| -> [bool; 4] {
+        std::array::from_fn(|s| {
+            let (i, j) = match s {
+                0 => (bi as isize, bj as isize - 1),
+                1 => (bi as isize + 1, bj as isize),
+                2 => (bi as isize, bj as isize + 1),
+                _ => (bi as isize - 1, bj as isize),
+            };
+            !(0..B as isize).contains(&i) || !(0..B as isize).contains(&j) || !merged[j as usize * B + i as usize]
+        })
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Form {
+        Two,
+        Poly,
+        Fan,
+        Full,
+    }
+    // Вид каждого упрощённого блока при его сохранённых узлах — запоминается: от прохода к
+    // проходу они меняются лишь у соседей блоков, ставших подробными.
+    let mut memo: Vec<Option<([bool; 4], Form)>> = vec![None; B * B];
+    let mut fan_ok: Vec<Option<bool>> = vec![None; B * B];
+    loop {
+        let mut changed = false;
+        for b in 0..B * B {
+            let (bi, bj) = (b % B, b / B);
+            if !merged[b] {
+                continue;
+            }
+            let k = keep(&merged, bi, bj);
+            if memo[b].is_some_and(|(mk, _)| mk == k) {
+                continue;
+            }
+            let form = match k.iter().filter(|&&x| x).count() {
+                0 => Form::Two,
+                4 => Form::Full,
+                _ if block_fits(g, full, &poly(bi, bj, k), bi * 2, bj * 2, e) => Form::Poly,
+                // В веере из середины значения в узлах сторон те же, что у двух треугольников
+                // (между углами), а сохранённые узлы точны, — так что он годится при любых
+                // сохранённых, если годится со всеми.
+                _ if *fan_ok[b].get_or_insert_with(|| block_fits(g, full, &fan(bi, bj, [true; 4]), bi * 2, bj * 2, e)) => Form::Fan,
+                _ => Form::Full,
+            };
+            memo[b] = Some((k, form));
+            if form == Form::Full {
+                merged[b] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(full.len());
+    for b in 0..B * B {
+        let (bi, bj) = (b % B, b / B);
+        let tris = match memo[b].filter(|_| merged[b]) {
+            Some((_, Form::Two)) => two(bi, bj, diag[b].unwrap_or(true)),
+            Some((k, Form::Poly)) => poly(bi, bj, k),
+            Some((k, Form::Fan)) => fan(bi, bj, k),
+            // Подробный блок: клетки полной сетки.
+            _ => {
+                for (ci, cj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let c = ((bj * 2 + cj) * CELLS + bi * 2 + ci) * 6;
+                    out.extend_from_slice(&full[c..c + 6]);
+                }
+                continue;
+            }
+        };
+        out.extend(tris.into_iter().flatten());
+    }
+    (out.len() * 10 <= full.len() * 9).then_some(out)
+}
+
+/// Значения `a` для узлов `order`.
+fn take<T: Copy>(a: &[T], order: &[u32]) -> Vec<T> {
+    order.iter().map(|&i| a[i as usize]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Купол неба при средних настройках (дальность 350 м).
+    const DOME: f32 = 315.0;
 
     /// Участки покрывают землю вокруг камеры без дыр: каждая точка в пределах дальности
     /// попадает ровно в один участок (или в старую карту ближе купола).
@@ -645,9 +1049,222 @@ mod tests {
     #[test]
     fn chunk_mesh_is_finite() {
         for k in [Key { level: 0, ix: 512, iz: 520 }, Key { level: 4, ix: 33, iz: 34 }, Key { level: 9, ix: 1, iz: 1 }] {
-            let m = chunk_mesh(k, SPLIT);
+            let m = chunk_mesh(k, SPLIT, DOME);
             let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
             assert!(p.iter().all(|v| v.iter().all(|c| c.is_finite())));
+        }
+    }
+
+    /// Участок уровня `level`, накрывающий точку мира (x, z).
+    fn key_at(level: u8, x: f32, z: f32) -> Key {
+        let size = LEAF * (1u32 << level) as f32;
+        Key { level, ix: ((x - ORIGIN.x) / size).floor() as i32, iz: ((z - ORIGIN.y) / size).floor() as i32 }
+    }
+
+    /// Полная сетка участка (узлы и треугольники без юбки).
+    struct Full {
+        pos: Vec<[f32; 3]>,
+        nrm: Vec<[f32; 3]>,
+        uv: Vec<[f32; 2]>,
+        uv_b: Vec<[f32; 2]>,
+        col: Vec<[f32; 4]>,
+        idx: Vec<u32>,
+    }
+
+    impl Full {
+        fn new(k: Key) -> Self {
+            use bevy::mesh::VertexAttributeValues as V;
+            let m = chunk_mesh_with(k, SPLIT, None);
+            let nodes = (CELLS + 1) * (CELLS + 1);
+            let f3 = |a| match m.attribute(a) {
+                Some(V::Float32x3(v)) => v[..nodes].to_vec(),
+                _ => panic!(),
+            };
+            let f2 = |a| match m.attribute(a) {
+                Some(V::Float32x2(v)) => v[..nodes].to_vec(),
+                _ => panic!(),
+            };
+            let Some(V::Float32x4(col)) = m.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
+            let Some(Indices::U32(idx)) = m.indices() else { panic!() };
+            Full {
+                pos: f3(Mesh::ATTRIBUTE_POSITION),
+                nrm: f3(Mesh::ATTRIBUTE_NORMAL),
+                uv: f2(Mesh::ATTRIBUTE_UV_0),
+                uv_b: f2(Mesh::ATTRIBUTE_UV_1),
+                col: col[..nodes].to_vec(),
+                idx: idx[..CELLS * CELLS * 6].to_vec(),
+            }
+        }
+        fn grid(&self) -> Grid<'_> {
+            Grid { pos: &self.pos, nrm: &self.nrm, uv: &self.uv, uv_b: &self.uv_b, col: &self.col }
+        }
+    }
+
+    /// Укладывается ли сетка `simple` в допуски по всей площади участка: в узлах полной сетки
+    /// `full`, серединах её клеток и рёбер значения по треугольнику упрощённой близки к полной.
+    /// Точка, не накрытая ни одним треугольником, — нет.
+    fn within(g: &Grid, full: &[u32], simple: &[u32], e: f32) -> bool {
+        let (n, m) = (CELLS + 1, 2 * CELLS + 1);
+        let at = |v: u32| Vec2::new((v as usize % n) as f32, (v as usize / n) as f32);
+        let mut seen = vec![false; m * m];
+        for t in simple.chunks_exact(3) {
+            let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
+            let (lo, hi) = (a.min(b).min(c) * 2.0, a.max(b).max(c) * 2.0);
+            for j in lo.y as usize..=hi.y as usize {
+                for i in lo.x as usize..=hi.x as usize {
+                    let q = Vec2::new(i as f32, j as f32) * 0.5;
+                    let Some(got) = sample(g, &[[t[0], t[1], t[2]]], q) else { continue };
+                    match full_at(g, full, q) {
+                        Some(want) if close(&got, &want, e) => seen[j * m + i] = true,
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        seen.iter().all(|&x| x)
+    }
+
+    /// Все узлы края участка остались: стык с соседними участками — как у полной сетки (щель
+    /// показала бы юбку).
+    fn keeps_border(simple: &[u32]) -> bool {
+        let n = CELLS + 1;
+        let mut used = vec![false; n * n];
+        for &v in simple {
+            used[v as usize] = true;
+        }
+        (0..n).all(|k| used[k] && used[(n - 1) * n + k] && used[k * n] && used[k * n + n - 1])
+    }
+
+    /// Ни один узел упрощённой сетки не лежит внутри чужого ребра (Т-стык — щель с небом).
+    fn no_t_junctions(simple: &[u32]) -> bool {
+        let n = CELLS + 1;
+        let mut used = vec![false; n * n];
+        for &v in simple {
+            used[v as usize] = true;
+        }
+        let at = |v: u32| ((v as usize % n) as i32, (v as usize / n) as i32);
+        let gcd = |mut a: i32, mut b: i32| {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        };
+        simple.chunks_exact(3).all(|t| {
+            (0..3).all(|k| {
+                let (a, b) = (at(t[k]), at(t[(k + 1) % 3]));
+                let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+                let steps = gcd(dx.abs(), dz.abs());
+                (1..steps).all(|s| !used[((a.1 + dz / steps * s) * n as i32 + a.0 + dx / steps * s) as usize])
+            })
+        })
+    }
+
+    /// Проверка допусков отличает грубую замену от точной: полная сетка проходит, два
+    /// треугольника на весь участок со склонами — нет.
+    #[test]
+    fn within_rejects_coarse_replacement() {
+        let k = key_at(3, 2000.0, 9000.0);
+        let full = Full::new(k);
+        let e = tolerance(k, SPLIT, DOME).unwrap();
+        assert!(within(&full.grid(), &full.idx, &full.idx, e));
+        let n = (CELLS + 1) as u32;
+        let corners = [0, CELLS as u32, n * n - 1, n * (n - 1)];
+        let two = [corners[0], corners[2], corners[1], corners[0], corners[3], corners[2]];
+        assert!(!within(&full.grid(), &full.idx, &two, e));
+    }
+
+    /// Упрощённые участки вдали и внутри карты за куполом — в допусках, без Т-стыков и со всеми
+    /// узлами края, а гладь открытого моря упрощается почти вчетверо. Нулевой уровень вне карты и участки на её краю не
+    /// упрощаются.
+    #[test]
+    fn far_chunks_simplify_within_tolerance() {
+        assert_eq!(tolerance(key_at(0, 300.0, -1400.0), SPLIT, DOME), None, "нулевой уровень вне карты");
+        assert_eq!(tolerance(key_at(1, 905.0, 0.0), SPLIT, DOME), None, "на краю карты");
+        let mut sea_gain = 0.0;
+        let keys = [
+            (key_at(4, 300.0, -14000.0), true),
+            (key_at(2, -2500.0, -4000.0), false),
+            (key_at(5, 9000.0, 16000.0), false),
+            (key_at(3, 2000.0, 9000.0), false),
+            // Внутри карты: город и склон над ним.
+            (key_at(0, -150.0, 150.0), false),
+            (key_at(0, 500.0, 2200.0), false),
+            (key_at(1, -600.0, 1800.0), false),
+        ];
+        for (k, sea) in keys {
+            let e = tolerance(k, SPLIT, DOME).unwrap_or_else(|| panic!("{k:?} не упрощается"));
+            let full = Full::new(k);
+            let tris = full.idx.len() / 3;
+            if let Some(simple) = simplify_grid(&full.grid(), &full.idx, e) {
+                assert!(within(&full.grid(), &full.idx, &simple, e), "{k:?} не в допусках");
+                assert!(no_t_junctions(&simple), "{k:?}: Т-стык");
+                assert!(keeps_border(&simple), "{k:?}: пропал узел края");
+                assert!(simple.len() < full.idx.len());
+                if sea {
+                    sea_gain = tris as f32 / (simple.len() / 3) as f32;
+                }
+            }
+            // Меш участка с упрощением конечен и не больше полного.
+            let m = chunk_mesh_with(k, SPLIT, Some(e));
+            assert!(m.indices().unwrap().len() <= chunk_mesh_with(k, SPLIT, None).indices().unwrap().len());
+        }
+        // Блоки 2×2 клетки: гладь — почти вчетверо (два треугольника вместо восьми, у края
+        // участка — три).
+        assert!(sea_gain > 3.5, "гладь моря упростилась только в {sea_gain} раз");
+    }
+
+    /// Сколько треугольников дальней земли в кадре общего вида города (bench: overview) без
+    /// упрощения и с ним; все упрощённые участки в кадре — в допусках и без Т-стыков.
+    /// `cargo test --release far_overview_stats -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn far_overview_stats() {
+        let agora = crate::level::place_pos("agora").unwrap_or_default();
+        let eye = agora + Vec3::new(90.0, 70.0, 90.0);
+        // Купол — как у средних (дальность 350 м) и высоких (600 м) настроек; второй кадр — с
+        // агоры на горы (bench: mountains).
+        let views = [(eye, agora, 315.0), (eye, agora, 540.0), (agora + Vec3::new(-8.0, 1.7, 6.0), agora + Vec3::new(10.0, 1.5, -6.0), 315.0)];
+        for (eye, at, dome) in views {
+            let cam = Transform::from_translation(eye).looking_at(at, Vec3::Y);
+            let proj = PerspectiveProjection { fov: 80f32.to_radians(), aspect_ratio: 16.0 / 9.0, far: dome / 0.9, ..default() };
+            let frustum = bevy::camera::CameraProjection::compute_frustum(&proj, &GlobalTransform::from(cam));
+            let mut keys = Vec::new();
+            select(eye, dome, (FAR_RADIUS, SPLIT), &mut keys);
+            let (mut full_t, mut simple_t, mut shown) = (0usize, 0usize, 0usize);
+            let mut by_level = [(0usize, 0usize); LEVELS as usize + 1];
+            for k in keys {
+                let simple = chunk_mesh_with(k, SPLIT, tolerance(k, SPLIT, dome));
+                if !chunk_in_view(&frustum, k, height_span(&simple)) {
+                    continue;
+                }
+                let full = chunk_mesh_with(k, SPLIT, None).indices().unwrap().len() / 3;
+                let s = simple.indices().unwrap().len() / 3;
+                if let Some(e) = tolerance(k, SPLIT, dome) {
+                    let f = Full::new(k);
+                    if let Some(t) = simplify_grid(&f.grid(), &f.idx, e) {
+                        assert!(within(&f.grid(), &f.idx, &t, e) && no_t_junctions(&t) && keeps_border(&t), "{k:?}");
+                    }
+                }
+                shown += 1;
+                full_t += full;
+                simple_t += s;
+                by_level[k.level as usize].0 += full;
+                by_level[k.level as usize].1 += s;
+            }
+            println!("{eye:?} купол {dome}: участков в кадре {shown}, треугольников {full_t} → {simple_t} ({:.1}×)", full_t as f32 / simple_t.max(1) as f32);
+            for (l, (f, s)) in by_level.iter().enumerate().filter(|(_, (f, _))| *f > 0) {
+                println!("  уровень {l}: {f} → {s}");
+            }
+        }
+        // Время постройки всех выбранных участков без упрощения и с ним (в одном потоке).
+        let mut keys = Vec::new();
+        select(eye, 315.0, (FAR_RADIUS, SPLIT), &mut keys);
+        for simplify in [false, true] {
+            let t = std::time::Instant::now();
+            for &k in &keys {
+                std::hint::black_box(chunk_mesh_with(k, SPLIT, if simplify { tolerance(k, SPLIT, DOME) } else { None }));
+            }
+            println!("постройка {} участков, упрощение {simplify}: {:.2} с", keys.len(), t.elapsed().as_secs_f32());
         }
     }
 }
