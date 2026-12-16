@@ -22,6 +22,10 @@ twox-hash = { version = "2", default-features = false, features = ["std", "xxhas
 meshopt = "0.7"
 
 # Системный буфер обмена (Ctrl+V адреса в меню). Только Windows: в Linux он тянет wayland-библиотеки.
+[features]
+# Профилировщик для замеров на ПК: время каждой системы Bevy — в prof.txt рядом с exe (src/prof.rs).
+prof = ["bevy/trace", "bevy/debug"]
+
 [target.'cfg(windows)'.dependencies]
 bevy = { version = "0.20.1", features = ["system_clipboard"] }
 # Потоки сжатия текстур — с пониженным приоритетом (tex_compress.rs).

@@ -157,7 +157,9 @@ fn setup_fish_assets(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, m
     let cork = materials.add(StandardMaterial { base_color: Color::srgb(0.62, 0.46, 0.3), perceptual_roughness: 0.85, ..default() });
     let paint = materials.add(StandardMaterial { base_color: Color::srgb(0.72, 0.12, 0.08), perceptual_roughness: 0.5, ..default() });
     let ring = meshes.add(Annulus::new(0.9, 1.0));
-    let ring_mat = materials.add(StandardMaterial { base_color: Color::srgba(0.9, 0.95, 1.0, 0.35), alpha_mode: AlphaMode::Blend, unlit: true, ..default() });
+    // Цвет задаётся здесь раз и навсегда: правка материала каждый кадр (даже тем же цветом)
+    // заставляла Bevy перепроверять все меши со стандартным материалом.
+    let ring_mat = materials.add(StandardMaterial { base_color: Color::srgba(0.92, 0.96, 1.0, 0.3), alpha_mode: AlphaMode::Blend, unlit: true, ..default() });
     commands.insert_resource(FishAssets { float, cork, paint, ring, ring_mat });
 }
 
@@ -569,7 +571,6 @@ fn draw_fishing(
     mut bobbers: Query<(Entity, &mut Transform, &mut Visibility), (With<Bobber>, Without<Ripple>, Without<CaughtFish>)>,
     mut ripples: Query<(Entity, &mut Transform, &MeshMaterial3d<StandardMaterial>), (With<Ripple>, Without<Bobber>, Without<CaughtFish>)>,
     mut fish: Query<(Entity, &CaughtFish, &mut Transform), (Without<Bobber>, Without<Ripple>)>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     cams: Query<&GlobalTransform, With<PlayerCamera>>,
 ) {
     let Some(a) = assets else { return };
@@ -580,9 +581,6 @@ fn draw_fishing(
         if tf.scale.x > 1.3 {
             commands.entity(e).despawn();
         }
-    }
-    if let Some(mut m) = materials.get_mut(&a.ring_mat) {
-        m.base_color = Color::srgba(0.92, 0.96, 1.0, 0.3);
     }
     let showing = !matches!(state.phase, Phase::Idle | Phase::Charging { .. });
     let hanging = matches!(state.phase, Phase::Landed { .. }) && state.caught.is_some();
