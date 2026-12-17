@@ -5,6 +5,10 @@
 //! рендера. Слой ниже складывает собственное время каждого спана (без вложенных) по всем потокам
 //! и раз в 10 с дописывает в `prof.txt` рядом с exe самые дорогие за эти 10 с: мс на кадр,
 //! сколько раз за кадр, худший раз. Кадр — один проход рендера клиента.
+//!
+//! Под общим списком — загрузка по потокам (мс работы на кадр) и отдельно самое дорогое на
+//! главном потоке и потоке рендера: кадр не короче самого занятого из них. Затем системы и
+//! расписания по полному времени (с вложенными): сколько длится каждая от начала до конца.
 
 use bevy::log::tracing::{field::Field, field::Visit, span, Subscriber};
 use bevy::log::tracing_subscriber::{layer::Context, registry::LookupSpan, Layer};
@@ -18,6 +22,10 @@ use std::time::Instant;
 const WINDOW_SECS: u64 = 10;
 /// Строк в окне.
 const TOP: usize = 45;
+/// Строк для главного потока и потока рендера.
+const TOP_THREAD: usize = 15;
+/// Строк в списке по полному времени.
+const TOP_TOTAL: usize = 25;
 /// Спан, по которому считаются кадры.
 const FRAME_KEY: &str = "system bevy_render::renderer::render_system";
 
@@ -34,8 +42,8 @@ type Stats = Arc<Mutex<Vec<Stat>>>;
 struct Global {
     /// Имя спана → номер, и обратно.
     keys: Mutex<(HashMap<String, usize>, Vec<String>)>,
-    /// Счётчики каждого потока (поток пишет только в свои — без борьбы за замок).
-    threads: Mutex<Vec<Stats>>,
+    /// Счётчики каждого потока с его именем (поток пишет только в свои — без борьбы за замок).
+    threads: Mutex<Vec<(String, Stats)>>,
     start: Instant,
     next_dump_ms: AtomicU64,
     written: AtomicU64,
@@ -117,7 +125,8 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ProfLayer {
             let mut l = l.borrow_mut();
             let (_, open) = l.get_or_insert_with(|| {
                 let stats: Stats = Arc::default();
-                global().threads.lock().unwrap().push(stats.clone());
+                let name = std::thread::current().name().unwrap_or("?").to_string();
+                global().threads.lock().unwrap().push((name, stats.clone()));
                 (stats, Vec::new())
             });
             open.push((i, Instant::now(), 0));
@@ -156,28 +165,63 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ProfLayer {
     }
 }
 
+/// Пул потоков без номера: «Compute Task Pool (3)» → «Compute Task Pool».
+fn group(name: &str) -> &str {
+    match name.rfind(" (") {
+        Some(at) if name.ends_with(')') => &name[..at],
+        _ => name,
+    }
+}
+
+/// Строка таблицы: мс на кадр (своё и всего), раз на кадр, худший раз, имя.
+fn row(keys: &[String], i: usize, s: &Stat, n: f64) -> String {
+    let mut name = keys[i].clone();
+    if name.chars().count() > 200 {
+        name = name.chars().take(200).collect::<String>() + "…";
+    }
+    format!(
+        "  {:>11.2}  {:>13.2}  {:>8.1}  {:>9.1}  {name}\n",
+        s.own_ns as f64 / 1e6 / n,
+        s.total_ns as f64 / 1e6 / n,
+        s.count as f64 / n,
+        s.worst_ns as f64 / 1e6
+    )
+}
+
+fn add(sum: &mut Vec<Stat>, s: &[Stat]) {
+    if sum.len() < s.len() {
+        sum.resize(s.len(), Stat::default());
+    }
+    for (a, b) in sum.iter_mut().zip(s.iter()) {
+        a.count += b.count;
+        a.own_ns += b.own_ns;
+        a.total_ns += b.total_ns;
+        a.worst_ns = a.worst_ns.max(b.worst_ns);
+    }
+}
+
+fn sorted(stats: &[Stat], by: impl Fn(&Stat) -> u64) -> Vec<(usize, Stat)> {
+    let mut rows: Vec<(usize, Stat)> = stats.iter().copied().enumerate().filter(|(_, s)| s.count > 0).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(by(&r.1)));
+    rows
+}
+
 /// Сводка окна: собирает счётчики всех потоков, обнуляет их и дописывает в `prof.txt`.
 fn dump(ms: u64) {
     let g = global();
     let mut sum: Vec<Stat> = Vec::new();
-    for t in g.threads.lock().unwrap().iter() {
+    // Поток → (имя, его счётчики за окно); пулы потом складываются по имени без номера.
+    let mut per_thread: Vec<(String, Vec<Stat>)> = Vec::new();
+    for (name, t) in g.threads.lock().unwrap().iter() {
         let mut s = t.lock().unwrap();
-        if sum.len() < s.len() {
-            sum.resize(s.len(), Stat::default());
-        }
-        for (a, b) in sum.iter_mut().zip(s.iter()) {
-            a.count += b.count;
-            a.own_ns += b.own_ns;
-            a.total_ns += b.total_ns;
-            a.worst_ns = a.worst_ns.max(b.worst_ns);
-        }
+        add(&mut sum, &s);
+        per_thread.push((name.clone(), s.clone()));
         s.iter_mut().for_each(|x| *x = Stat::default());
     }
     let keys = g.keys.lock().unwrap().1.clone();
     let frames = keys.iter().position(|k| k == FRAME_KEY).and_then(|i| sum.get(i)).map_or(0, |s| s.count);
     let n = frames.max(1) as f64;
-    let mut rows: Vec<(usize, Stat)> = sum.into_iter().enumerate().filter(|(_, s)| s.count > 0).collect();
-    rows.sort_by(|a, b| b.1.own_ns.cmp(&a.1.own_ns));
+    let rows = sorted(&sum, |s| s.own_ns);
     let busy: u64 = rows.iter().map(|r| r.1.own_ns).sum();
     let secs = ms as f64 / 1000.0;
     let mut out = format!(
@@ -188,17 +232,48 @@ fn dump(ms: u64) {
         busy as f64 / 1e9 / WINDOW_SECS as f64,
     );
     for (i, s) in rows.iter().take(TOP) {
-        let mut name = keys[*i].clone();
-        if name.chars().count() > 200 {
-            name = name.chars().take(200).collect::<String>() + "…";
+        out += &row(&keys, *i, s, n);
+    }
+    // Загрузка по потокам: своё время всех спанов потока (для главного потока и рендера — и
+    // ожидание внутри расписания: оно тоже «спан расписания»).
+    let mut groups: Vec<(String, usize, u64)> = Vec::new();
+    for (name, s) in &per_thread {
+        let own: u64 = s.iter().map(|x| x.own_ns).sum();
+        let gname = group(name).to_string();
+        match groups.iter_mut().find(|g| g.0 == gname) {
+            Some(g) => {
+                g.1 += 1;
+                g.2 += own;
+            }
+            None => groups.push((gname, 1, own)),
         }
-        out += &format!(
-            "  {:>11.2}  {:>13.2}  {:>8.1}  {:>9.1}  {name}\n",
-            s.own_ns as f64 / 1e6 / n,
-            s.total_ns as f64 / 1e6 / n,
-            s.count as f64 / n,
-            s.worst_ns as f64 / 1e6
-        );
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.2));
+    out += "  Потоки, мс работы на кадр:";
+    for (name, k, own) in &groups {
+        let k = if *k > 1 { format!(" ×{k}") } else { String::new() };
+        out += &format!("  {name}{k} {:.1};", *own as f64 / 1e6 / n);
+    }
+    out += "\n";
+    for wanted in ["main", "Render thread"] {
+        let mut mine: Vec<Stat> = Vec::new();
+        for (name, s) in &per_thread {
+            if name == wanted {
+                add(&mut mine, s);
+            }
+        }
+        if mine.is_empty() {
+            continue;
+        }
+        out += &format!("  -- поток «{wanted}», своё время:\n");
+        for (i, s) in sorted(&mine, |s| s.own_ns).iter().take(TOP_THREAD) {
+            out += &row(&keys, *i, s, n);
+        }
+    }
+    out += "  -- системы и расписания по полному времени:\n";
+    let whole: Vec<(usize, Stat)> = sorted(&sum, |s| s.total_ns).into_iter().filter(|(i, _)| keys[*i].starts_with("system ") || keys[*i].starts_with("schedule ")).collect();
+    for (i, s) in whole.iter().take(TOP_TOTAL) {
+        out += &row(&keys, *i, s, n);
     }
     let Some(path) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("prof.txt"))) else { return };
     let first = g.written.fetch_add(1, Ordering::Relaxed) == 0;
