@@ -257,6 +257,8 @@ pub fn log_plugin() -> bevy::log::LogPlugin {
         filter: format!("{},wgpu_hal=warn", bevy::log::DEFAULT_FILTER),
         custom_layer: |_| {
             let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_target(true).with_writer(|| LogWriter);
+            #[cfg(feature = "prof")]
+            let layer = tracing_subscriber::Layer::and_then(layer, crate::prof::ProfLayer);
             Some(Box::new(layer))
         },
         ..default()

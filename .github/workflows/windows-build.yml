@@ -116,3 +116,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONUTF8: "1"
         run: python tools/release_notes.py --backfill 12
+
+      # Для замеров на ПК (только в PR, в релиз не идёт): тот же exe со встроенным
+      # профилировщиком — время каждой системы Bevy раз в 10 с пишется в prof.txt рядом с exe.
+      # Последним шагом: сборка перезаписывает target/release/medieval_rpg.exe.
+      - name: Сборка с профилировщиком
+        if: github.event_name == 'pull_request'
+        run: cargo build --release --features prof
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: MedievalRPG-prof-exe
+          path: target/release/medieval_rpg.exe
+          retention-days: 7

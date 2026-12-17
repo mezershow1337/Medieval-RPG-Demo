@@ -937,10 +937,33 @@ fn perturb(n: vec3<f32>, grad: vec3<f32>, strength: f32) -> vec3<f32> {
 
 // Доля скалы, найденная в `far_plain` (для подсветки теней скалы, как у рельефа с фото).
 var<private> far_rock_k: f32;
+// Производные мирового положения по экрану (`far_derivs`). Шум дальней земли берёт из них
+// ширину точки экрана, поэтому его можно читать и внутри ветвлений по маскам (ниже маски с
+// нулевым весом шум вовсе не считают), где dpdx и fwidth уже нельзя: соседние точки квадрата
+// там могут идти другой веткой.
+var<private> far_dx: vec3<f32>;
+var<private> far_dy: vec3<f32>;
 
-// Шум без ряби вдали: там, где его рисунок мельче точки экрана, — его среднее.
-fn fbm_aa(p: vec2<f32>) -> f32 {
-    let w = length(fwidth(p));
+// Берёт производные; вызывать до ветвлений по точке (в начале расчёта дальней земли).
+fn far_derivs(wp: vec3<f32>) {
+    far_dx = dpdx(wp);
+    far_dy = dpdy(wp);
+}
+
+// Шум по p = wp.xz · s + сдвиг: как точка шума зависит от мирового положения (для `fbm_aa`).
+fn xz(s: f32) -> mat3x2<f32> {
+    return mat3x2<f32>(s, 0.0, 0.0, 0.0, 0.0, s);
+}
+
+// Наибольшее значение `fbm` (октавы 0,5 + 0,25 + 0,125 + 0,0625 = 0,9375, с запасом): по нему
+// маски дальней земли заранее видят, где они нули при любом шуме, и шум там не считают.
+const FBM_MAX: f32 = 0.94;
+
+// Шум без ряби вдали: там, где его рисунок мельче точки экрана, — его среднее. `m` — как точка
+// шума зависит от мирового положения (p = m · wp + сдвиг): ширина точки экрана в единицах шума —
+// m · far_dx и m · far_dy, то же, что fwidth(p), но без производных в самом месте вызова.
+fn fbm_aa(p: vec2<f32>, m: mat3x2<f32>) -> f32 {
+    let w = length(abs(m * far_dx) + abs(m * far_dy));
     // Вдали шум мельче пиксела — сразу его среднее, без самого шума (дальней земли на экране
     // много, и это заметно по кадру).
     if w >= 1.2 {
@@ -961,16 +984,30 @@ fn far_plain(wp: vec3<f32>, n: vec3<f32>, base_a: vec3<f32>, base_b: vec3<f32>, 
     var o: Photo;
     let slope = 1.0 - clamp(n.y, 0.0, 1.0);
     let grass = retint(mean, mean, base_a, surfaces[sidx].photo_mean.w);
-    let g_col = grass * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.02, 0.9), smoothstep(0.4, 0.85, fbm_aa(wp.xz * 0.02))) * vec3<f32>(0.42, 0.42, 0.68);
+    let g_col = grass * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.02, 0.9), smoothstep(0.4, 0.85, fbm_aa(wp.xz * 0.02, xz(0.02)))) * vec3<f32>(0.42, 0.42, 0.68);
     // Средний цвет слоя сухой почвы (L_SOIL в surface_layers.rs).
     let soil_c = mix(vec3<f32>(0.2668, 0.1841, 0.0693) * vec3<f32>(0.5, 0.54, 0.46), g_col, 0.5);
-    let dry = smoothstep(0.5, 0.78, fbm_aa(wp.xz * 0.045) + 0.12);
+    let dry = smoothstep(0.5, 0.78, fbm_aa(wp.xz * 0.045, xz(0.045)) + 0.12);
     var a = mix(g_col, soil_c, dry);
-    let bare = smoothstep(0.24, 0.33, slope + (fbm_aa(wp.xz * 0.3) - 0.47) * 0.1);
-    let stony = vec3<f32>(0.17, 0.155, 0.132) * mix(0.85, 1.12, fbm_aa(wp.xz * 0.37 + vec2<f32>(wp.y, 2.7)));
+    // Осыпь и скала — только на крутом: положе их маски нули при любом шуме, и шум для них
+    // (и для их цвета) не считаем — с нулевым весом он в цвет всё равно не входит.
+    var bare = 0.0;
+    var stony = vec3<f32>(0.0);
+    if slope + (FBM_MAX - 0.47) * 0.1 > 0.24 {
+        bare = smoothstep(0.24, 0.33, slope + (fbm_aa(wp.xz * 0.3, xz(0.3)) - 0.47) * 0.1);
+        if bare > 0.0 {
+            stony = vec3<f32>(0.17, 0.155, 0.132) * mix(0.85, 1.12, fbm_aa(wp.xz * 0.37 + vec2<f32>(wp.y, 2.7), mat3x2<f32>(0.37, 0.0, 1.0, 0.0, 0.0, 0.37)));
+        }
+    }
     a = mix(a, stony, bare);
-    let rk = smoothstep(0.31, 0.5, slope + (fbm_aa(wp.xz * 0.08) - 0.47) * 0.3);
-    let strata = fbm_aa(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.9));
+    var rk = 0.0;
+    var strata = 0.0;
+    if slope + (FBM_MAX - 0.47) * 0.3 > 0.31 {
+        rk = smoothstep(0.31, 0.5, slope + (fbm_aa(wp.xz * 0.08, xz(0.08)) - 0.47) * 0.3);
+        if rk > 0.0 {
+            strata = fbm_aa(vec2<f32>((wp.x + wp.z) * 0.05, wp.y * 0.9), mat3x2<f32>(0.05, 0.0, 0.0, 0.9, 0.05, 0.0));
+        }
+    }
     let rock_flat = 0.5 * (surfaces[sidx].photo_mean_b.rgb + base_b);
     let rock_c = rock_flat * vec3<f32>(0.47, 0.455, 0.42) * mix(0.72, 1.12, strata) * 0.85;
     a = mix(a, rock_c, rk);
@@ -990,24 +1027,41 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     let slope = 1.0 - clamp(n.y, 0.0, 1.0);
     let p = wp.xz;
     let y = wp.y;
-    let fold = fbm_aa(p / 700.0);
+    let fold = fbm_aa(p / 700.0, xz(1.0 / 700.0));
     let line = 1950.0 + (fold - 0.47) * 520.0;
     let veg = 1.0 - smoothstep(0.31, 0.5, slope);
-    let alp = smoothstep(line - 150.0, line + 250.0, y + (fbm_aa(p * 0.01) - 0.47) * 220.0);
-    let high = smoothstep(line + 450.0, line + 1100.0, y + (fbm_aa(p * 0.006 + vec2<f32>(3.1, 0.4)) - 0.47) * 400.0);
+    // Маски ниже — нули там, где они нули при любом шуме (ниже своей высоты, дальше своего
+    // расстояния, без своей доли): там их шум не считаем, цвет от этого тот же.
+    var alp = 0.0;
+    if y + (FBM_MAX - 0.47) * 220.0 > line - 150.0 {
+        alp = smoothstep(line - 150.0, line + 250.0, y + (fbm_aa(p * 0.01, xz(0.01)) - 0.47) * 220.0);
+    }
+    var high = 0.0;
+    if y + (FBM_MAX - 0.47) * 400.0 > line + 450.0 {
+        high = smoothstep(line + 450.0, line + 1100.0, y + (fbm_aa(p * 0.006 + vec2<f32>(3.1, 0.4), xz(0.006)) - 0.47) * 400.0);
+    }
     var a = (*ph).albedo;
     a = mix(a, a * vec3<f32>(1.3, 1.12, 0.78), alp * veg);
     // Вблизи на альпийском лугу пучков травы мало (vegetation.rs редеет их выше границы
     // леса): земля — сам дёрн, светлее тёмной подложки под пучками, кочками, с камнями.
     let near_k = (1.0 - smoothstep(35.0, 75.0, d)) * alp * veg;
-    let tussock = mix(0.8, 1.16, fbm_aa(p * 1.7 + vec2<f32>(2.2, 0.3))) * mix(0.9, 1.08, fbm_aa(p * 0.35));
+    var tussock = 1.0;
+    if near_k > 0.0 {
+        tussock = mix(0.8, 1.16, fbm_aa(p * 1.7 + vec2<f32>(2.2, 0.3), xz(1.7))) * mix(0.9, 1.08, fbm_aa(p * 0.35, xz(0.35)));
+    }
     a = mix(a, a * vec3<f32>(1.75, 1.85, 1.6) * tussock, near_k * 0.85);
     // Камни в дёрне — вблизи; вдали они мельче пиксела и рябили бы белыми точками.
-    let stones = smoothstep(0.63, 0.7, fbm_aa(p * 0.7 + vec2<f32>(y * 0.02, 3.3))) * alp * veg * (1.0 - smoothstep(60.0, 160.0, d));
+    var stones = 0.0;
+    if alp * veg > 0.0 && d < 160.0 {
+        stones = smoothstep(0.63, 0.7, fbm_aa(p * 0.7 + vec2<f32>(y * 0.02, 3.3), mat3x2<f32>(0.7, 0.0, 0.02, 0.0, 0.0, 0.7))) * alp * veg * (1.0 - smoothstep(60.0, 160.0, d));
+    }
     let stone_c = retint(rock_s.albedo, vec3<f32>(0.078, 0.073, 0.062), vec3<f32>(0.12, 0.117, 0.11), 1.0);
     a = mix(a, stone_c, stones * 0.8);
     (*ph).n = normalize(mix((*ph).n, rock_s.n, stones * 0.7));
-    let scree = vec3<f32>(0.15, 0.145, 0.135) * mix(0.75, 1.2, fbm_aa(p * 0.17 + vec2<f32>(y * 0.05, 1.7)));
+    var scree = vec3<f32>(0.0);
+    if high * veg > 0.0 {
+        scree = vec3<f32>(0.15, 0.145, 0.135) * mix(0.75, 1.2, fbm_aa(p * 0.17 + vec2<f32>(y * 0.05, 1.7), mat3x2<f32>(0.17, 0.0, 0.05, 0.0, 0.0, 0.17)));
+    }
     a = mix(a, scree, high * veg * 0.85);
     // Скала гор — серый известняк и сланец, без рыжины предгорий.
     // Выше границы леса известняк предгорий сменяется серым сланцем (фото Rock030, слой
@@ -1015,7 +1069,10 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     let rockish = 1.0 - veg;
     let up_k = rockish * smoothstep(line - 300.0, line + 700.0, y);
     let lum = dot(a, vec3<f32>(0.3, 0.59, 0.11));
-    let slate = retint(rock_s.albedo, vec3<f32>(0.078, 0.073, 0.062), vec3<f32>(0.15, 0.148, 0.142), 1.0) * mix(0.8, 1.15, fbm_aa(vec2<f32>((wp.x + wp.z) * 0.03, wp.y * 0.4)));
+    var slate = vec3<f32>(0.0);
+    if up_k > 0.0 {
+        slate = retint(rock_s.albedo, vec3<f32>(0.078, 0.073, 0.062), vec3<f32>(0.15, 0.148, 0.142), 1.0) * mix(0.8, 1.15, fbm_aa(vec2<f32>((wp.x + wp.z) * 0.03, wp.y * 0.4), mat3x2<f32>(0.03, 0.0, 0.0, 0.4, 0.03, 0.0)));
+    }
     a = mix(a, mix(vec3<f32>(lum) * vec3<f32>(0.97, 1.0, 1.04), slate, 0.7), up_k * 0.85);
     (*ph).n = normalize(mix((*ph).n, rock_s.n, up_k * 0.6));
     // Крупный рисунок скалы (то же фото сланца в масштабе 60 м): вдали на крутом видны
@@ -1027,16 +1084,29 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     // Снег.
     // Снеговая линия — выше границы леса и альпийских лугов (около 2,5 км, где по складкам
     // ниже, где выше): склоны под вершинами — луг, щебень и скала, снег — на верхах.
-    let sn_line = 2500.0 + (fold - 0.47) * 700.0 + (fbm_aa(p * 0.004 + vec2<f32>(7.7, 2.2)) - 0.47) * 360.0;
-    let alt = smoothstep(sn_line, sn_line + 650.0, y);
-    let blot = fbm_aa(p * 0.03 + vec2<f32>(1.3, 5.1)) * 0.6 + fbm_aa(p * 0.13) * 0.4;
-    let hold = 1.0 - smoothstep(0.4, 0.7, slope + (blot - 0.47) * 0.3 - alt * 0.12);
-    let snow = smoothstep(0.25, 0.6, alt * hold + (blot - 0.47) * 0.5 * (1.0 - alt));
-    // Снег — ровный, с мягкими застругами; в тени чуть синее (это даёт уже свет неба).
-    // Фото снега (Snow006) с застругами; крупные волны надувов — шумом.
-    let gx = fbm_aa(p * 0.09 + vec2<f32>(0.037, 0.0)) - fbm_aa(p * 0.09 - vec2<f32>(0.037, 0.0));
-    let gz = fbm_aa(p * 0.09 + vec2<f32>(0.0, 0.037)) - fbm_aa(p * 0.09 - vec2<f32>(0.0, 0.037));
-    let sn_n = normalize(snow_s.n + vec3<f32>(gx, 0.0, gz) * 1.2);
+    // Ниже снеговой линии снега нет и пятнами: `blot` без высоты даёт не больше
+    // (0,94 − 0,47) · 0,5 < 0,25 — порога снега. А сама линия не ниже sn_base − 0,47 · 360 при
+    // любом шуме, так что ниже этого шум снега (семь выборок) не считаем.
+    let sn_base = 2500.0 + (fold - 0.47) * 700.0;
+    var snow = 0.0;
+    var blot = 0.0;
+    var sn_n = (*ph).n;
+    if y > sn_base - 0.47 * 360.0 {
+        let sn_line = sn_base + (fbm_aa(p * 0.004 + vec2<f32>(7.7, 2.2), xz(0.004)) - 0.47) * 360.0;
+        let alt = smoothstep(sn_line, sn_line + 650.0, y);
+        if alt > 0.0 {
+            blot = fbm_aa(p * 0.03 + vec2<f32>(1.3, 5.1), xz(0.03)) * 0.6 + fbm_aa(p * 0.13, xz(0.13)) * 0.4;
+            let hold = 1.0 - smoothstep(0.4, 0.7, slope + (blot - 0.47) * 0.3 - alt * 0.12);
+            snow = smoothstep(0.25, 0.6, alt * hold + (blot - 0.47) * 0.5 * (1.0 - alt));
+            // Снег — ровный, с мягкими застругами; в тени чуть синее (это даёт уже свет неба).
+            // Фото снега (Snow006) с застругами; крупные волны надувов — шумом.
+            if snow > 0.0 {
+                let gx = fbm_aa(p * 0.09 + vec2<f32>(0.037, 0.0), xz(0.09)) - fbm_aa(p * 0.09 - vec2<f32>(0.037, 0.0), xz(0.09));
+                let gz = fbm_aa(p * 0.09 + vec2<f32>(0.0, 0.037), xz(0.09)) - fbm_aa(p * 0.09 - vec2<f32>(0.0, 0.037), xz(0.09));
+                sn_n = normalize(snow_s.n + vec3<f32>(gx, 0.0, gz) * 1.2);
+            }
+        }
+    }
     let snow_c = snow_s.albedo / vec3<f32>(0.566, 0.573, 0.576) * vec3<f32>(0.7, 0.72, 0.76) * mix(0.88, 1.0, blot);
     a = mix(a, snow_c, snow);
     (*ph).rough = mix((*ph).rough, 0.7, snow);
@@ -1047,7 +1117,10 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     let c0 = min(620.0, surface.far.y * 0.78);
     let c1 = min(820.0, surface.far.y * 0.96);
     let canopy = forest * smoothstep(c0, c1, d) * (1.0 - snow);
-    let crowns = fbm_aa(p * 0.11 + vec2<f32>(4.4, 9.9));
+    var crowns = 0.47;
+    if canopy > 0.0 {
+        crowns = fbm_aa(p * 0.11 + vec2<f32>(4.4, 9.9), xz(0.11));
+    }
     let can_c = vec3<f32>(0.026, 0.04, 0.024) * mix(0.55, 1.35, crowns);
     a = mix(a, can_c, canopy);
     (*ph).n = normalize(mix((*ph).n, normalize(n + vec3<f32>(crowns - 0.47, 0.0, fold - 0.47) * 0.6), canopy * 0.5));
@@ -1531,6 +1604,10 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
         var mean = surfaces[sidx].photo_mean.rgb;
 @if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2) {
         if kind == 19 {
+@if(!SURF_SPLIT || SURF_FAR1 || SURF_FAR2) {
+            // Здесь ветвлений по точке ещё нет: производные для шума дальней земли.
+            far_derivs(wp);
+}
 @if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1) {
             if surface.far.x < 1.5 {
                 // Рельеф: трава и сухая почва на пологих местах, скала на крутых, галька у воды.
@@ -1814,7 +1891,10 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 if wp.y < SEA_Y - 1.0 {
                     let dd = length(view.world_position.xz - wp.xz);
                     let sea_k = smoothstep(2200.0, 2450.0, dd);
-                    let ripple = vec3<f32>(fbm_aa(wp.xz * 0.004) - 0.47, 0.0, fbm_aa(wp.xz * 0.004 + vec2<f32>(5.3, 1.7)) - 0.47) * 0.06;
+                    var ripple = vec3<f32>(0.0);
+                    if sea_k > 0.0 {
+                        ripple = vec3<f32>(fbm_aa(wp.xz * 0.004, xz(0.004)) - 0.47, 0.0, fbm_aa(wp.xz * 0.004 + vec2<f32>(5.3, 1.7), xz(0.004)) - 0.47) * 0.06;
+                    }
                     ph.albedo = mix(ph.albedo, vec3<f32>(0.012, 0.03, 0.04), sea_k);
                     ph.n = normalize(mix(ph.n, normalize(vec3<f32>(0.0, 1.0, 0.0) + ripple), sea_k));
                     ph.rough = mix(ph.rough, 0.12, sea_k);

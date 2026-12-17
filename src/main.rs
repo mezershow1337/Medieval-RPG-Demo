@@ -90,6 +90,8 @@ mod medicine_client;
 mod health_ui;
 mod npc;
 mod player;
+#[cfg(feature = "prof")]
+mod prof;
 mod props;
 mod rep_demo;
 mod props_client;
