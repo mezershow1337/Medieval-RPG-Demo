@@ -9,6 +9,9 @@
 //! списки теней те же, что были. А каскады 2D-камер (облака, панорама гор, интерфейс) Bevy
 //! строит, но теней для них не рисует — их не проверяем вовсе.
 //!
+//! Дальность ступеней LOD считается на месте той же формулой, что у Bevy (`fast_views::in_range`),
+//! без таблицы `VisibleEntityRanges`: так её проход можно не делать вовсе (см. `fast_views`).
+//!
 //! `MRPG_CASCADES=bevy` — проверка Bevy как есть (для замеров «до/после»).
 //! `MRPG_CASCADE_CHECK=1` — каждый отброшенный общей коробкой меш ещё и проверяется как у Bevy;
 //! расхождения (их быть не должно) — в журнал, а меш тогда проверяется по каскадам как обычно.
@@ -25,6 +28,7 @@ use bevy::math::{Affine3A, Vec3A, Vec4};
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::utils::Parallel;
+use crate::fast_views::{in_range, RangeCheck};
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -100,11 +104,12 @@ fn check_cascades(
     mut commands: Commands,
     mut lights: Query<(&DirectionalLight, &CascadesFrusta, &mut CascadesVisibleEntities, Option<&RenderLayers>, &ViewVisibility), Without<SpotLight>>,
     casters: Query<
-        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Has<VisibilityRange>, Has<NoFrustumCulling>),
+        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
-    ranges: Option<Res<VisibleEntityRanges>>,
-    cams3d: Query<(), With<Camera3d>>,
+    check: Option<Res<RangeCheck>>,
+    table: Option<Res<VisibleEntityRanges>>,
+    cams3d: Query<&GlobalTransform, With<Camera3d>>,
     mut defer_queue: Local<Parallel<Vec<Entity>>>,
     mut view_queue: Local<Parallel<Vec<Vec<Entity>>>>,
     mut flags: Local<Option<(bool, bool)>>,
@@ -117,7 +122,9 @@ fn check_cascades(
         (on("MRPG_CASCADE_CHECK"), on("MRPG_CASCADE_STATS"))
     });
     let counts: [AtomicUsize; 4] = Default::default();
-    let ranges = ranges.as_deref();
+    // `MRPG_VIEWS_CHECK=1`: дальность на месте сверяется с таблицей Bevy.
+    let table = table.as_deref().filter(|_| check.is_some());
+    let wrong_ranges = AtomicUsize::new(0);
     let wrong = AtomicUsize::new(0);
     for (light, frusta, mut visible, light_mask, light_visible) in &mut lights {
         // Списки по камерам — как у Bevy: лишние камеры долой, новые — пустыми списками.
@@ -143,12 +150,13 @@ fn check_cascades(
             // Каскады Bevy строит для каждой включённой камеры, и для 2D тоже (полосы облаков,
             // панорама гор, интерфейс), а тени рисует только для 3D (`prepare_lights`). Проверять
             // десятки тысяч мешей для теней, которые никто не нарисует, незачем.
-            if !cams3d.contains(*view) {
+            let Ok(camera) = cams3d.get(*view) else {
                 for list in visible.entities.get_mut(view).into_iter().flatten() {
                     list.entities.clear();
                 }
                 continue;
-            }
+            };
+            let at = camera.translation_vec3a();
             let outer = outer_planes(cascades);
             for q in view_queue.iter_mut() {
                 q.resize(cascades.len(), Vec::default());
@@ -159,15 +167,15 @@ fn check_cascades(
                     lists.resize(cascades.len(), Vec::default());
                     (defer_queue.borrow_local_mut(), lists)
                 },
-                |(defer, lists), (entity, inherited, mask, aabb, transform, ranged, no_frustum)| {
+                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum)| {
                     if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
                         return;
                     }
                     if stats {
                         counts[0].fetch_add(1, Ordering::Relaxed);
                     }
-                    // Общая коробка — раньше поиска в таблице дальности: условия независимы, а
-                    // поиск по таблице (десятки тысяч мешей) дороже проверки граней.
+                    // Общая коробка — раньше дальности: условия независимы, а коробка отбрасывает
+                    // больше.
                     let affine = match (aabb, transform) {
                         (Some(aabb), Some(transform)) => {
                             let affine = transform.affine();
@@ -187,11 +195,20 @@ fn check_cascades(
                         }
                         _ => None,
                     };
-                    if ranged && ranges.is_some_and(|r| !r.entity_is_in_range_of_view(entity, *view)) {
-                        if stats {
-                            counts[2].fetch_add(1, Ordering::Relaxed);
+                    if let Some(range) = range {
+                        // У Bevy меш со ступенями без положения в таблицу не попадает — не виден.
+                        let ok = transform.is_some_and(|t| in_range(range, aabb, t, at));
+                        if let Some(table) = table
+                            && ok != table.entity_is_in_range_of_view(entity, *view)
+                        {
+                            wrong_ranges.fetch_add(1, Ordering::Relaxed);
                         }
-                        return;
+                        if !ok {
+                            if stats {
+                                counts[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                            return;
+                        }
                     }
                     let (Some(aabb), Some(affine)) = (aabb, affine) else {
                         defer.push(entity);
@@ -235,6 +252,10 @@ fn check_cascades(
             let n = frame.0 as usize;
             info!("Тени солнца за кадр: проверено {}, вне общей коробки {}, вне дальности {}, в каскадах {}", frame.1[0] / n, frame.1[1] / n, frame.1[2] / n, frame.1[3] / n);
         }
+    }
+    let wrong_ranges = wrong_ranges.into_inner();
+    if wrong_ranges > 0 {
+        warn!("Тени солнца: дальность LOD на месте разошлась с таблицей Bevy у {wrong_ranges} мешей");
     }
     let wrong = wrong.into_inner();
     if wrong > 0 {

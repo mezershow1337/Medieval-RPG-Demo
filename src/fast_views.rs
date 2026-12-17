@@ -1,0 +1,380 @@
+//! Видимость мешей для камер и для теней точечных светов (факелы, огонь кузни): то же, что
+//! системы Bevy `check_visibility_cpu_culling` и `check_point_light_mesh_visibility`, и с тем же
+//! результатом, только дешевле для процессора.
+//!
+//! 1. Bevy проходит все сущности сцены (их больше 100 тыс.) отдельно для каждой включённой
+//!    камеры: 3D-камеры, полос облаков, панорамы гор, интерфейса. Здесь проход один: сущность
+//!    читается из памяти один раз и сразу проверяется для всех камер.
+//! 2. Дальность видимости (ступени LOD) Bevy сначала раскладывает по таблице
+//!    `VisibleEntityRanges`: отдельный проход по всем мешам со ступенями для каждой камеры и
+//!    заполнение таблицы на десятки тысяч строк в одном потоке. Потом каждый меш ищется в ней для
+//!    каждой камеры и каждого света. Здесь дальность считается на месте той же формулой
+//!    ([`in_range`]), так что таблица и её проход не нужны (тени солнца тоже считают её на месте).
+//!
+//! `MRPG_VIEWS=bevy` — системы Bevy как есть (для замеров «до/после»).
+//! `MRPG_VIEWS_CHECK=1` — таблица Bevy остаётся, и каждая проверка дальности здесь и в тенях
+//! солнца сверяется с ней; расхождения (их быть не должно) — в журнал.
+
+use bevy::camera::primitives::{Aabb, CubemapFrusta, Frustum, Sphere};
+use bevy::camera::visibility::{
+    CubemapVisibleEntities, NoCpuCulling, NoFrustumCulling, RenderLayers, SetViewVisibility, VisibilityClass, VisibilityRange, VisibilitySystems, VisibleEntities,
+    VisibleEntityRanges, VisibleMeshEntities,
+};
+use bevy::camera::{RenderTarget, ShadowLodOrigin};
+use bevy::ecs::schedule::ScheduleCleanupPolicy;
+use bevy::light::cluster::ClusterVisibilityClass;
+use bevy::light::{NotShadowCaster, SimulationLightSystems};
+use bevy::math::Vec3A;
+use bevy::platform::collections::HashSet;
+use bevy::prelude::*;
+use bevy::transform::TransformSystems;
+use bevy::utils::{Parallel, TypeIdHashMap};
+use std::any::TypeId;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub struct FastViewsPlugin;
+
+/// Сверять дальность с таблицей Bevy (`MRPG_VIEWS_CHECK=1`).
+#[derive(Resource, Clone, Copy)]
+pub struct RangeCheck;
+
+impl Plugin for FastViewsPlugin {
+    fn build(&self, _app: &mut App) {}
+
+    // В `finish`: системы Bevy к этому времени точно добавлены.
+    fn finish(&self, app: &mut App) {
+        let env = |k: &str, v: &str| std::env::var(k).is_ok_and(|x| x.trim() == v);
+        if env("MRPG_VIEWS", "bevy") {
+            info!("Видимость: проверки Bevy для камер и точечных светов (MRPG_VIEWS=bevy)");
+            return;
+        }
+        let check = env("MRPG_VIEWS_CHECK", "1");
+        if check {
+            app.insert_resource(RangeCheck);
+        }
+        let replaced = |name: &str, n: Result<usize, _>| match n {
+            Ok(n) if n > 0 => true,
+            other => {
+                warn!("Видимость: систему Bevy {name} не заменить ({other:?}), остаётся она");
+                false
+            }
+        };
+        let n = app.remove_systems_in_set(PostUpdate, bevy::camera::visibility::check_visibility_cpu_culling, ScheduleCleanupPolicy::RemoveSystemsOnly);
+        let views = replaced("check_visibility_cpu_culling", n);
+        if views {
+            let system = check_views.in_set(VisibilitySystems::CheckVisibility);
+            if check {
+                app.add_systems(PostUpdate, system.after(bevy::camera::visibility::check_visibility_ranges));
+            } else {
+                app.add_systems(PostUpdate, system);
+            }
+        }
+        let n = app.remove_systems_in_set(PostUpdate, bevy::light::check_point_light_mesh_visibility, ScheduleCleanupPolicy::RemoveSystemsOnly);
+        let lights = replaced("check_point_light_mesh_visibility", n);
+        if lights {
+            // Порядок — как у системы Bevy.
+            app.add_systems(
+                PostUpdate,
+                check_point_lights
+                    .in_set(SimulationLightSystems::CheckLightVisibility)
+                    .after(VisibilitySystems::CalculateBounds)
+                    .after(TransformSystems::Propagate)
+                    .after(SimulationLightSystems::UpdateLightFrusta)
+                    .after(VisibilitySystems::CheckVisibility)
+                    .before(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
+            );
+        }
+        // Таблица дальности больше никому не нужна, если и тени солнца считают дальность на месте
+        // (`MRPG_CASCADES=bevy` — проверка Bevy, она читает таблицу).
+        let table = check || !views || !lights || env("MRPG_CASCADES", "bevy");
+        if !table {
+            let n = app.remove_systems_in_set(PostUpdate, bevy::camera::visibility::check_visibility_ranges, ScheduleCleanupPolicy::RemoveSystemsOnly);
+            replaced("check_visibility_ranges", n);
+        }
+        info!(
+            "Видимость: камеры {}, точечные светы {}, таблица дальности Bevy {}",
+            if views { "за один проход" } else { "как у Bevy" },
+            if lights { "с дальностью на месте" } else { "как у Bevy" },
+            if check { "сверяется" } else if table { "оставлена" } else { "не нужна" }
+        );
+    }
+}
+
+/// Видна ли ступень LOD с точки `view`: ровно как `check_visibility_ranges` у Bevy — расстояние
+/// до центра рамки меша (`use_aabb`) или до его начала координат.
+#[inline]
+pub fn in_range(range: &VisibilityRange, aabb: Option<&Aabb>, transform: &GlobalTransform, view: Vec3A) -> bool {
+    let model = match (range.use_aabb, aabb) {
+        (true, Some(aabb)) => transform.affine().transform_point3a(aabb.center),
+        _ => transform.translation_vec3a(),
+    };
+    range.is_visible_at_all((view - model).length())
+}
+
+/// Включённая камера на этот кадр.
+struct View {
+    entity: Entity,
+    frustum: Frustum,
+    mask: RenderLayers,
+    no_cpu_culling: bool,
+    /// Откуда меряется дальность LOD (у Bevy камера без положения в таблицу не попадает, и меши
+    /// со ступенями для неё не видны).
+    at: Option<Vec3A>,
+}
+
+/// Расхождения дальности с таблицей Bevy за кадр (только при `MRPG_VIEWS_CHECK=1`).
+fn report(what: &str, wrong: usize) {
+    if wrong > 0 {
+        warn!("Видимость ({what}): дальность LOD на месте разошлась с таблицей Bevy у {wrong} мешей");
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn check_views(
+    mut thread_queues: Local<Parallel<Vec<TypeIdHashMap<Vec<Entity>>>>>,
+    mut active: Local<Vec<View>>,
+    mut view_query: Query<(Entity, &mut VisibleEntities, &Frustum, Option<&RenderLayers>, &Camera, Has<NoCpuCulling>, Option<&GlobalTransform>)>,
+    mut visible_aabb_query: Query<
+        (
+            Entity,
+            &InheritedVisibility,
+            &mut ViewVisibility,
+            Option<&VisibilityClass>,
+            Option<&RenderLayers>,
+            Option<&Aabb>,
+            Option<&Sphere>,
+            &GlobalTransform,
+            Has<NoFrustumCulling>,
+            Option<&VisibilityRange>,
+        ),
+        Without<NoCpuCulling>,
+    >,
+    check: Option<Res<RangeCheck>>,
+    table: Option<Res<VisibleEntityRanges>>,
+) {
+    active.clear();
+    for (entity, _, frustum, mask, camera, no_cpu_culling, transform) in &view_query {
+        if camera.is_active {
+            active.push(View { entity, frustum: *frustum, mask: mask.cloned().unwrap_or_default(), no_cpu_culling, at: transform.map(GlobalTransform::translation_vec3a) });
+        }
+    }
+    if active.is_empty() {
+        return;
+    }
+    let table = table.as_deref().filter(|_| check.is_some());
+    let wrong = AtomicUsize::new(0);
+    let views = &active[..];
+    visible_aabb_query.par_iter_mut().for_each_init(
+        || {
+            let mut queues = thread_queues.borrow_local_mut();
+            if queues.len() < views.len() {
+                queues.resize_with(views.len(), Default::default);
+            }
+            queues
+        },
+        |queues, (entity, inherited, mut view_visibility, class, mask, aabb, sphere, transform, no_frustum_culling, range)| {
+            // Скрытые — пропускаем: `ViewVisibility` уже сброшена в `reset_view_visibility`.
+            if !inherited.get() {
+                return;
+            }
+            let entity_mask = mask.unwrap_or_default();
+            // Рамка в мире — одна на все камеры, считается при первой нужде.
+            let mut world: Option<(bevy::math::Affine3A, Sphere)> = None;
+            let mut visible = false;
+            for (view, queue) in views.iter().zip(queues.iter_mut()) {
+                if !view.mask.intersects(entity_mask) {
+                    continue;
+                }
+                if let Some(range) = range {
+                    let ok = view.at.is_some_and(|at| in_range(range, aabb, transform, at));
+                    if let Some(table) = table
+                        && ok != table.entity_is_in_range_of_view(entity, view.entity)
+                    {
+                        wrong.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !ok {
+                        continue;
+                    }
+                }
+                // Рамка или шар — отсечение по пирамиде камеры, как у Bevy: сначала дешёвый шар,
+                // потом коробка.
+                if !no_frustum_culling && !view.no_cpu_culling {
+                    if let Some(model_aabb) = aabb {
+                        let (world_from_local, model_sphere) = world.get_or_insert_with(|| {
+                            let world_from_local = transform.affine();
+                            let model_sphere = Sphere { center: world_from_local.transform_point3a(model_aabb.center), radius: transform.radius_vec3a(model_aabb.half_extents) };
+                            (world_from_local, model_sphere)
+                        });
+                        if !view.frustum.intersects_sphere(model_sphere, false) || !view.frustum.intersects_obb(model_aabb, world_from_local, true, false) {
+                            continue;
+                        }
+                    } else if let Some(model_sphere) = sphere
+                        && !view.frustum.intersects_sphere(model_sphere, false)
+                    {
+                        continue;
+                    }
+                }
+                visible = true;
+                // Класс может отсутствовать (рамки-гизмо без отрисовки) — тогда только видимость.
+                if let Some(class) = class {
+                    for id in class.iter() {
+                        queue.entry(*id).or_default().push(entity);
+                    }
+                }
+            }
+            if visible {
+                view_visibility.set_visible();
+            }
+        },
+    );
+    for (index, view) in active.iter().enumerate() {
+        let Ok((_, mut visible_entities, ..)) = view_query.get_mut(view.entity) else { continue };
+        visible_entities.clear_all();
+        for queues in thread_queues.iter_mut() {
+            let Some(classes) = queues.get_mut(index) else { continue };
+            for (class, entities) in classes.iter_mut() {
+                visible_entities.get_mut(*class).append(entities);
+            }
+        }
+        // Списки должны быть отсортированы: по ним рендер находит появившиеся и пропавшие.
+        for list in visible_entities.entities.values_mut() {
+            list.sort_unstable();
+        }
+    }
+    report("камеры", wrong.into_inner());
+}
+
+/// Тени точечных и прожекторных светов: как `check_point_light_mesh_visibility` у Bevy, только
+/// дальность LOD — на месте, от той же точки (`get_shadow_lod_origin`).
+#[allow(clippy::type_complexity)]
+fn check_point_lights(
+    visible_point_lights: Query<&VisibleEntities>,
+    mut point_lights: Query<(&PointLight, &GlobalTransform, &CubemapFrusta, &mut CubemapVisibleEntities, Option<&RenderLayers>)>,
+    mut spot_lights: Query<(&SpotLight, &GlobalTransform, &Frustum, &mut VisibleMeshEntities, Option<&RenderLayers>)>,
+    mut casters: Query<
+        (Entity, &InheritedVisibility, &mut ViewVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>),
+        (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
+    >,
+    mut camera_query: Query<(Entity, &RenderTarget), With<Camera>>,
+    mut origin_query: Query<Entity, With<ShadowLodOrigin>>,
+    mut light_query: Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>,
+    positions: Query<&GlobalTransform>,
+    check: Option<Res<RangeCheck>>,
+    table: Option<Res<VisibleEntityRanges>>,
+    mut cube_queue: Local<Parallel<[Vec<Entity>; 6]>>,
+    mut spot_queue: Local<Parallel<Vec<Entity>>>,
+    mut checked: Local<HashSet<Entity>>,
+) {
+    checked.clear();
+    let origin = bevy::light::get_shadow_lod_origin(camera_query.transmute_lens_filtered(), origin_query.transmute_lens_filtered(), light_query.transmute_lens_filtered());
+    // У Bevy меш со ступенями виден свету, только если точка отсчёта LOD есть и он в её дальности.
+    let at = origin.and_then(|o| positions.get(o).ok()).map(GlobalTransform::translation_vec3a);
+    let table = table.as_deref().filter(|_| check.is_some());
+    let wrong = AtomicUsize::new(0);
+    let ranged_ok = |entity: Entity, range: &VisibilityRange, aabb: Option<&Aabb>, transform: Option<&GlobalTransform>| -> bool {
+        let ok = match (at, transform) {
+            (Some(at), Some(transform)) => in_range(range, aabb, transform, at),
+            _ => false,
+        };
+        if let (Some(table), Some(o)) = (table, origin)
+            && ok != table.entity_is_in_range_of_view(entity, o)
+        {
+            wrong.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    };
+    for visible_lights in &visible_point_lights {
+        for &light_entity in visible_lights.get(TypeId::of::<ClusterVisibilityClass>()) {
+            if !checked.insert(light_entity) {
+                continue;
+            }
+            if let Ok((light, transform, cubemap_frusta, mut cubemap_visible, light_mask)) = point_lights.get_mut(light_entity) {
+                // Без теней — и списков нет.
+                if !light.shadow_maps_enabled {
+                    continue;
+                }
+                let view_mask = light_mask.unwrap_or_default();
+                let light_sphere = Sphere { center: Vec3A::from(transform.translation()), radius: light.range };
+                casters.par_iter_mut().for_each_init(
+                    || cube_queue.borrow_local_mut(),
+                    |queues, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling)| {
+                        if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
+                            return;
+                        }
+                        if let Some(range) = range
+                            && !ranged_ok(entity, range, aabb, transform)
+                        {
+                            return;
+                        }
+                        if let (Some(aabb), Some(transform)) = (aabb, transform) {
+                            let model_to_world = transform.affine();
+                            // Шар света — дешёвая проверка до шести граней куба.
+                            if !no_frustum_culling && !light_sphere.intersects_obb(aabb, &model_to_world) {
+                                return;
+                            }
+                            for (frustum, list) in cubemap_frusta.iter().zip(queues.iter_mut()) {
+                                if no_frustum_culling || frustum.intersects_obb(aabb, &model_to_world, true, true) {
+                                    view_visibility.set_visible();
+                                    list.push(entity);
+                                }
+                            }
+                        } else {
+                            view_visibility.set_visible();
+                            for list in queues.iter_mut() {
+                                list.push(entity);
+                            }
+                        }
+                    },
+                );
+                for (face, dest) in cubemap_visible.iter_mut().enumerate() {
+                    dest.entities.clear();
+                    for queues in cube_queue.iter_mut() {
+                        dest.entities.append(&mut queues[face]);
+                    }
+                    dest.shrink();
+                    dest.entities.sort_unstable();
+                }
+            }
+            if let Ok((light, transform, frustum, mut visible, light_mask)) = spot_lights.get_mut(light_entity) {
+                if !light.shadow_maps_enabled {
+                    continue;
+                }
+                let view_mask = light_mask.unwrap_or_default();
+                let light_sphere = Sphere { center: Vec3A::from(transform.translation()), radius: light.range };
+                casters.par_iter_mut().for_each_init(
+                    || spot_queue.borrow_local_mut(),
+                    |queue, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling)| {
+                        if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
+                            return;
+                        }
+                        if let Some(range) = range
+                            && !ranged_ok(entity, range, aabb, transform)
+                        {
+                            return;
+                        }
+                        if let (Some(aabb), Some(transform)) = (aabb, transform) {
+                            let model_to_world = transform.affine();
+                            if !no_frustum_culling && !light_sphere.intersects_obb(aabb, &model_to_world) {
+                                return;
+                            }
+                            if no_frustum_culling || frustum.intersects_obb(aabb, &model_to_world, true, true) {
+                                view_visibility.set_visible();
+                                queue.push(entity);
+                            }
+                        } else {
+                            view_visibility.set_visible();
+                            queue.push(entity);
+                        }
+                    },
+                );
+                visible.entities.clear();
+                for queue in spot_queue.iter_mut() {
+                    visible.entities.append(queue);
+                }
+                visible.shrink();
+                visible.entities.sort_unstable();
+            }
+        }
+    }
+    report("точечные светы", wrong.into_inner());
+}
