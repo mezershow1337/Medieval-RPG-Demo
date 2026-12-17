@@ -429,10 +429,27 @@ fn decide() -> Choice {
     Choice { api, safe: safe || !background, auto_switch: false, known_good: false }
 }
 
+static THREADS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Пишет в журнал, сколько потоков получили пулы Bevy (см. [`task_pool_plugin`]).
+pub fn log_threads() {
+    if let Some(s) = THREADS.get() {
+        info!("{s}");
+    }
+}
+
 /// Потоки Bevy. Шейдеры видеокарта собирает в пуле «async compute», а там по умолчанию четверть
 /// ядер — на 2–4-ядерном ПК один поток: маленькие шейдеры меню ждали за огромными шейдерами
-/// 3D-сцены и неба. Даём этому пулу не меньше 4 потоков сверх обычных (остальные пулы — как
-/// раньше): лишние потоки после запуска просто спят.
+/// 3D-сцены и неба. Даём этому пулу не меньше 4 потоков сверх обычных: лишние потоки после
+/// запуска просто спят.
+///
+/// Основной пул (системы кадра и их параллельные проходы — проверка видимости, тени, подготовка
+/// отрисовки) Bevy по умолчанию делает из того, что осталось после двух других: на 8 потоках
+/// процессора это 4. Его делят мир игры и рендер (они идут одновременно), и профиль на ПК
+/// (4 ядра, 8 потоков) показал: занято в среднем 4–4,6 потока из 8, а проверка видимости ждёт
+/// свободных. Поэтому основному пулу — все потоки процессора, кроме двух (их занимают сами
+/// главный поток и поток рендера, которые тоже выполняют задачи пула, пока ждут).
+/// `MRPG_THREADS=N` — задать число потоков основного пула (для замеров).
 pub fn task_pool_plugin() -> bevy::app::TaskPoolPlugin {
     use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy as Policy};
     let n = bevy::tasks::available_parallelism().max(1);
@@ -440,14 +457,13 @@ pub fn task_pool_plugin() -> bevy::app::TaskPoolPlugin {
     let io = quarter(n);
     let usual = quarter(n).min(n.saturating_sub(io)).max(1);
     let pipelines = usual.max(4);
+    // Как было: то, что оставалось основному пулу после двух других.
+    let before = (n + (pipelines - usual)).saturating_sub(io + pipelines).max(1);
+    let compute = std::env::var("MRPG_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|k| *k > 0).unwrap_or_else(|| n.saturating_sub(2).max(before));
+    // Журнала ещё нет (плагины только собираются) — строка уйдёт в него при запуске, см. `log_threads`.
+    let _ = THREADS.set(format!("Потоки Bevy: процессор {n}, основной пул {compute} (раньше {before}), ввод-вывод {io}, фоновые {pipelines}"));
     let fixed = |k: usize| Policy { min_threads: k, max_threads: k, percent: 0.0, on_thread_spawn: None, on_thread_destroy: None };
-    let options = TaskPoolOptions {
-        // Сверх ядер — ровно на столько, сколько добавили пулу шейдеров: основной пул не меняется.
-        min_total_threads: n + (pipelines - usual),
-        io: fixed(io),
-        async_compute: fixed(pipelines),
-        ..default()
-    };
+    let options = TaskPoolOptions { min_total_threads: io + pipelines + compute, io: fixed(io), async_compute: fixed(pipelines), compute: fixed(compute), ..default() };
     bevy::app::TaskPoolPlugin { task_pool_options: options }
 }
 
