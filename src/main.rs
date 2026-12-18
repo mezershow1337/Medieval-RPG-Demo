@@ -28,6 +28,8 @@ mod detail_lod;
 mod gpu;
 mod loading;
 mod far_terrain;
+mod fast_cascades;
+mod fast_views;
 mod highland_flora;
 mod mountain_map;
 mod cloud_noise;

@@ -203,6 +203,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
         .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
+        .add_plugins((crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin))
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
         .add_plugins(crate::gates::GatesClientPlugin)
@@ -249,7 +250,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(ClearColor(Color::srgb(0.55, 0.5, 0.48)))
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.7, 0.72, 0.85), brightness: 250.0, ..default() })
         .add_observer(on_netcode_error)
-        .add_systems(Startup, (level::spawn_level, level::spawn_level_props, setup_character_assets, spawn_waiting_camera))
+        .add_systems(Startup, (level::spawn_level, level::spawn_level_props, setup_character_assets, spawn_waiting_camera, crate::gpu::log_threads))
         .add_systems(Update, level::matte_level_props)
         .add_systems(Update, level::release_meshes_after_start)
         .add_systems(
