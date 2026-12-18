@@ -253,8 +253,14 @@ impl Write for LogWriter {
 /// Журнал Bevy: как обычно в консоль и ещё в `log.txt`.
 pub fn log_plugin() -> bevy::log::LogPlugin {
     bevy::log::LogPlugin {
-        // Предупреждения wgpu/naga — как раз то, что нужно при чёрном экране.
-        filter: format!("{},wgpu_hal=warn", bevy::log::DEFAULT_FILTER),
+        // Предупреждения wgpu/naga — как раз то, что нужно при чёрном экране. В сборке с
+        // профилировщиком — и участки wgpu уровня info (отправка кадра, проверка ресурсов): без
+        // них «queue_submit» в prof.txt — один кусок без подробностей.
+        filter: if cfg!(feature = "prof") {
+            format!("{},wgpu_core=info,wgpu_hal=info", bevy::log::DEFAULT_FILTER)
+        } else {
+            format!("{},wgpu_hal=warn", bevy::log::DEFAULT_FILTER)
+        },
         custom_layer: |_| {
             let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_target(true).with_writer(|| LogWriter);
             #[cfg(feature = "prof")]
@@ -482,6 +488,11 @@ pub fn render_plugin() -> RenderPlugin {
             wgpu_settings.instance_flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
             wgpu_settings.instance_flags = wgpu_settings.instance_flags.with_env();
         }
+    }
+    // Для замеров: `MRPG_PERF_GPU=ts` — в проходах только метки времени, без статистики конвейера
+    // (отчёт её не читает, а запросы статистики могут заставлять видеокарту ждать между проходами).
+    if std::env::var("MRPG_PERF_GPU").is_ok_and(|v| v.trim() == "ts") {
+        wgpu_settings.disabled_features = Some(wgpu::Features::PIPELINE_STATISTICS_QUERY);
     }
     RenderPlugin { render_creation: RenderCreation::Automatic(Box::new(wgpu_settings)), ..default() }
 }

@@ -587,6 +587,12 @@ impl SurfaceKey {
         if *ALL_PROJ.get_or_init(|| std::env::var("MRPG_SURF_ALL").is_ok_and(|v| v.trim() == "1")) {
             defs.push("SURF_ALL_PROJ".into());
         }
+        // Для замеров: `MRPG_SURF_PROBE=1` — поверхности без узора (ровный серый, свет тот же):
+        // сколько основного прохода стоит сам узор.
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PROBE.get_or_init(|| std::env::var("MRPG_SURF_PROBE").is_ok_and(|v| v.trim() == "1")) {
+            defs.push("SURF_PROBE".into());
+        }
         defs
     }
 }

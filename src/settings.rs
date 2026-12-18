@@ -374,6 +374,12 @@ fn bump(settings: &Res<Settings>, generation: &mut Local<u32>) -> u32 {
     **generation
 }
 
+/// Для замеров: `MRPG_FRAME_LATENCY=N` — на сколько кадров процессор может уйти вперёд
+/// видеокарты (у wgpu по умолчанию 2).
+pub fn frame_latency() -> Option<std::num::NonZero<u32>> {
+    std::env::var("MRPG_FRAME_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()).and_then(std::num::NonZero::new)
+}
+
 fn apply_window(settings: Res<Settings>, mut window: Single<&mut Window, With<PrimaryWindow>>) {
     if !settings.is_changed() {
         return;

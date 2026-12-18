@@ -113,7 +113,21 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ProfLayer {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
         let mut f = Fields::default();
         attrs.record(&mut f);
-        let i = intern(format!("{}{}", attrs.metadata().name(), f.0));
+        let name = attrs.metadata().name();
+        let mut key = format!("{name}{}", f.0);
+        // Мелкие частые участки wgpu (запись в буфер, промежуточный буфер) — по тому, кто их
+        // вызвал: так видно, какая система шлёт видеокарте сотни мелких записей за кадр.
+        if matches!(
+            name,
+            "Queue::write_buffer" | "Queue::write_texture" | "Queue::write_staging_buffer" | "Device::create_bind_group" | "Device::create_buffer"
+        )
+            && let Some(parent) = ctx.span(id).and_then(|s| s.parent())
+            && let Some(k) = parent.extensions().get::<Key>().map(|k| k.0)
+        {
+            let parent = global().keys.lock().unwrap().1[k].clone();
+            key = format!("{key} ← {parent}");
+        }
+        let i = intern(key);
         if let Some(span) = ctx.span(id) {
             span.extensions_mut().insert(Key(i));
         }
@@ -267,6 +281,14 @@ fn dump(ms: u64) {
         }
         out += &format!("  -- поток «{wanted}», своё время:\n");
         for (i, s) in sorted(&mine, |s| s.own_ns).iter().take(TOP_THREAD) {
+            out += &row(&keys, *i, s, n);
+        }
+    }
+    // Кто шлёт видеокарте мелкие записи и создаёт группы привязок — все вызывающие, по числу за кадр.
+    let callers: Vec<(usize, Stat)> = sorted(&sum, |s| s.count).into_iter().filter(|(i, _)| keys[*i].contains(" ← ")).collect();
+    if !callers.is_empty() {
+        out += "  -- записи в видеокарту и группы привязок по вызывающим:\n";
+        for (i, s) in callers.iter().take(TOP) {
             out += &row(&keys, *i, s, n);
         }
     }
