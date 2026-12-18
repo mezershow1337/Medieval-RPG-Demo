@@ -188,7 +188,7 @@ pub fn run(start: crate::menu::Start) {
         // `rig::attach_rigs`, там это исправлено), — запас на похожие гонки в других местах.
         .set_error_handler(bevy::ecs::error::warn)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), ..default() }),
+            primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), desired_maximum_frame_latency: crate::settings::frame_latency(), ..default() }),
             ..default()
         }).set(crate::gpu::render_plugin()).set(crate::gpu::log_plugin()).set(crate::gpu::task_pool_plugin()))
         .add_plugins(crate::gpu::GpuWatchPlugin)

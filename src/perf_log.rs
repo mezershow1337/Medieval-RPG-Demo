@@ -13,6 +13,10 @@
 //!
 //! Так по файлу от игрока видно, что тормозит именно у него: процессор или видеокарта,
 //! и какой проход.
+//!
+//! `MRPG_PERF_GPU=0` — без меток видеокарты: метки и счётчики конвейера в каждом проходе
+//! сами стоят видеокарте времени, так видно FPS ровно как в игре без замера.
+//! `MRPG_PERF_GPU=ts` — метки времени без счётчиков конвейера.
 
 use bevy::app::MainScheduleOrder;
 use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
@@ -58,6 +62,12 @@ const SUBMIT_NAMES: [&str; SUBMIT_MARKS - 1] = ["проходы", "отправ�
 /// Последняя перепись вызовов рисования (мир отрисовки пишет, отчёт читает).
 static DRAWS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Метки видеокарты в проходах (`MRPG_PERF_GPU=0` — без них).
+fn gpu_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MRPG_PERF_GPU").is_ok_and(|v| v.trim() == "0"))
+}
+
 fn now_us() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
@@ -82,7 +92,10 @@ impl Plugin for PerfLogPlugin {
         if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
             app.add_plugins(FrameTimeDiagnosticsPlugin::default());
         }
-        app.add_plugins((bevy::render::diagnostic::RenderDiagnosticsPlugin, EntityCountDiagnosticsPlugin::default()));
+        if gpu_marks() {
+            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        }
+        app.add_plugins(EntityCountDiagnosticsPlugin::default());
         app.init_schedule(AfterPreUpdate);
         app.init_schedule(AfterUpdate);
         app.init_schedule(AfterPostUpdate);
@@ -354,6 +367,9 @@ fn write_report(
         .collect();
     gpu.sort_by(|a, b| b.1.total_cmp(&a.1));
     let total: f64 = gpu.iter().filter(|(n, _)| !n.contains('/')).map(|(_, v)| *v).sum();
+    if !gpu_marks() {
+        out += "  Видеокарта: метки выключены (MRPG_PERF_GPU=0)";
+    }
     out += &format!("  Видеокарта всего ≈ {total:.1} мс:");
     for (name, v) in gpu.iter().take(12) {
         out += &format!("  {name} {v:.2}");

@@ -2230,7 +2230,13 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
 // Точка поверхности строки `sidx` целиком: основа, узор, свет.
 fn shade(in: VertexOutput, is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
-    let res = surface_body(in, pbr_input);
+    var res: SurfaceOut;
+@if(SURF_PROBE) {
+    // Замер (`MRPG_SURF_PROBE=1`): без узора поверхности, только свет.
+    res = SurfaceOut(vec3<f32>(0.5), 0.8, 0.0, normalize(in.world_normal), vec3<f32>(0.0), false, false, 0.0, 0.0);
+} @else {
+    res = surface_body(in, pbr_input);
+}
     let wp = in.world_position.xyz;
     let water = res.water;
     let rock_fill = res.rock_fill;

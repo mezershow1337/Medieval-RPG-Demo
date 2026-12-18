@@ -522,6 +522,12 @@ fn budget_torch_lights(
     // Днём тени от факелов под солнцем не видны, а каждая — шесть проходов по сцене:
     // оставляем одну (ближний огонь — в доме или под аркой она ещё заметна).
     let shadowed = if mood.as_ref().is_some_and(|m| m.0.night < 0.2) { shadowed.min(1) } else { shadowed };
+    // Для замеров: `MRPG_TORCH_SHADOWS=N` — не больше N факелов с тенью (0 — ни одного).
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let shadowed = match *CAP.get_or_init(|| std::env::var("MRPG_TORCH_SHADOWS").ok().and_then(|v| v.trim().parse().ok())) {
+        Some(cap) => shadowed.min(cap),
+        None => shadowed,
+    };
     let mut order: Vec<f32> = Vec::new();
     for (t, light, mut vis, l, _) in &mut lights {
         if l.fill {
