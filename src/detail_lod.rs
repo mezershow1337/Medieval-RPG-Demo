@@ -80,12 +80,14 @@ impl Plugin for DetailLodPlugin {
     }
 }
 
-/// Ступени клеток по активным 3D-камерам: расстояние — до ближней камеры, угол пикселя — у самой
-/// «зоркой» (узкий обзор, высокий кадр). Меш подменяется, только когда ступень сменилась.
-fn apply_detail_lod(cameras: Query<(&Camera, &Projection, &GlobalTransform), With<Camera3d>>, mut lods: Query<(&DetailLod, &GlobalTransform, &mut Mesh3d, &mut Visibility)>) {
+pub type Cameras<'w, 's> = Query<'w, 's, (&'static Camera, &'static Projection, &'static GlobalTransform), With<Camera3d>>;
+
+/// Глаза активных 3D-камер и угол пикселя (рад) у самой «зоркой» из них (узкий обзор, высокий
+/// кадр); `None` — смотреть некому.
+pub fn viewers(cameras: &Cameras) -> Option<(Vec<Vec3A>, f32)> {
     let mut eyes: Vec<Vec3A> = Vec::with_capacity(2);
     let mut px = f32::INFINITY;
-    for (camera, projection, transform) in &cameras {
+    for (camera, projection, transform) in cameras {
         let Projection::Perspective(p) = projection else { continue };
         if !camera.is_active {
             continue;
@@ -94,9 +96,12 @@ fn apply_detail_lod(cameras: Query<(&Camera, &Projection, &GlobalTransform), Wit
         px = px.min(2.0 * (p.fov * 0.5).tan() / size.y.max(1) as f32);
         eyes.push(transform.translation_vec3a());
     }
-    if eyes.is_empty() {
-        return;
-    }
+    (!eyes.is_empty()).then_some((eyes, px))
+}
+
+/// Ступени клеток: расстояние — до ближней камеры. Меш подменяется, только когда ступень сменилась.
+fn apply_detail_lod(cameras: Cameras, mut lods: Query<(&DetailLod, &GlobalTransform, &mut Mesh3d, &mut Visibility)>) {
+    let Some((eyes, px)) = viewers(&cameras) else { return };
     lods.par_iter_mut().for_each(|(lod, transform, mut mesh, mut visibility)| {
         let at = transform.translation_vec3a();
         let d = eyes.iter().map(|e| lod.nearest(*e - at)).fold(f32::INFINITY, f32::min);

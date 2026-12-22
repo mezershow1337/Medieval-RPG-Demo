@@ -51,7 +51,10 @@ use crate::{
     GpuResourceAppExt, Render, RenderApp, RenderDebugFlags, RenderSystems,
 };
 
-use super::{BatchSetMeta, GetBatchData, GetFullBatchData};
+use super::{
+    shared_unpacking::{self, GpuBatchSet, SharedUnpackingBuffers},
+    BatchSetMeta, GetBatchData, GetFullBatchData,
+};
 
 #[derive(Default)]
 pub struct BatchingPlugin {
@@ -1356,6 +1359,9 @@ pub struct SceneUnpackingBuffers {
     pub slot_used: Vec<bool>,
     /// Medieval RPG patch: free slots.
     pub free_slots: Vec<u32>,
+    /// Medieval RPG patch: the batch sets in shared buffers, used instead of
+    /// everything above unless `MRPG_BATCH_LISTS=bevy`.
+    pub shared: SharedUnpackingBuffers,
 }
 
 /// Medieval RPG patch: whether batch sets keep their metadata slots between
@@ -1416,6 +1422,7 @@ impl Default for SceneUnpackingBuffers {
             slot_owners: Vec::new(),
             slot_used: Vec::new(),
             free_slots: Vec::new(),
+            shared: SharedUnpackingBuffers::default(),
         }
     }
 }
@@ -3024,6 +3031,32 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                 continue;
             };
 
+            // Medieval RPG patch: all batch sets go to shared buffers.
+            if shared_unpacking::enabled() {
+                bin_unpacking_buffers.shared.add(
+                    SceneUnpackingBuffersKey {
+                        phase: phase_type_id,
+                        view: extracted_view.retained_view_entity,
+                    },
+                    batch_set_key.indexed(),
+                    GpuBatchSet {
+                        batch_set_index: scene_unpacking_metadata.batch_set_index,
+                        first_indirect_parameters_index: scene_unpacking_metadata
+                            .first_indirect_parameters_index,
+                        first_output_mesh_uniform_index: scene_unpacking_metadata
+                            .first_output_mesh_uniform_index,
+                        first_work_item_index: scene_unpacking_metadata.base_output_work_item_index,
+                        base_indirect_parameters_index: scene_unpacking_metadata
+                            .base_indirect_parameters_index,
+                        ..Default::default()
+                    },
+                    &mut batch_set.gpu_buffers,
+                    &render_device,
+                    &render_queue,
+                );
+                continue;
+            }
+
             // Write the various buffers to the GPU.
             //
             // Medieval RPG patch: only the buffers whose contents changed since
@@ -3181,6 +3214,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 
 /// Clears out the [`SceneUnpackingBuffers`] in preparation for a new frame.
 pub fn clear_scene_unpacking_buffers(mut scene_unpacking_buffers: ResMut<SceneUnpackingBuffers>) {
+    if shared_unpacking::enabled() {
+        scene_unpacking_buffers.shared.begin_frame();
+        return;
+    }
     // Medieval RPG patch: metadata stays in its slots; the slots nobody used
     // last frame are freed.
     if stable_metadata_slots() {

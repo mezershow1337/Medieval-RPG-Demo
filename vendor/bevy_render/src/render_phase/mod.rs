@@ -255,6 +255,11 @@ pub struct RenderMultidrawableBatchSetGpuBuffers {
     pub token: u64,
     /// See [`Self::token`].
     pub metadata_slot: Option<u32>,
+
+    /// Medieval RPG patch: whether the three buffers above changed since they
+    /// were last written to the shared buffers (see
+    /// `batching::shared_unpacking`).
+    pub changed: bool,
 }
 
 /// Medieval RPG patch: the next [`RenderMultidrawableBatchSetGpuBuffers::token`].
@@ -282,6 +287,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
             uploaded: Default::default(),
             token: NEXT_BATCH_SET_TOKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             metadata_slot: None,
+            changed: true,
         }
     }
 
@@ -294,6 +300,8 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         input_uniform_index: InputUniformIndex,
         bin_index: RenderBinIndex,
     ) -> RenderBinnedMeshInstanceIndex {
+        self.changed = true;
+
         // Create a `GpuRenderBinnedMeshInstance`.
         let gpu_render_bin_entry = GpuRenderBinnedMeshInstance {
             input_uniform_index: input_uniform_index.0,
@@ -356,6 +364,8 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         bin_index: RenderBinIndex,
         entity_to_remove: MainEntity,
     ) -> RenderMultidrawableBatchSetGpuInstanceRemovalResult {
+        self.changed = true;
+
         // Remove the entity from the `entity_to_binned_mesh_instance_index`
         // map.
         let removed_instance_index = bin

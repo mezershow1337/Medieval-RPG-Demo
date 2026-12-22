@@ -11,6 +11,10 @@
 //!    каждой камеры и каждого света. Здесь дальность считается на месте той же формулой
 //!    ([`in_range`]), так что таблица и её проход не нужны (тени солнца тоже считают её на месте).
 //!
+//! 3. Факел с тенью рисует их шестью видами, по одному на грань куба. Когда он гаснет или уходит из
+//!    виду, Bevy убирает из рендера сам свет, а виды оставляет: каждый кадр они проходят всю цепочку
+//!    отсева впустую и копятся, пока игрок ходит. Здесь они удаляются ([`drop_stale_lamps`]).
+//!
 //! `MRPG_VIEWS=bevy` — системы Bevy как есть (для замеров «до/после»).
 //! `MRPG_VIEWS_CHECK=1` — таблица Bevy остаётся, и каждая проверка дальности здесь и в тенях
 //! солнца сверяется с ней; расхождения (их быть не должно) — в журнал.
@@ -26,8 +30,10 @@ use bevy::ecs::schedule::ScheduleCleanupPolicy;
 use bevy::light::cluster::ClusterVisibilityClass;
 use bevy::light::{NotShadowCaster, SimulationLightSystems};
 use bevy::math::Vec3A;
+use bevy::pbr::{ExtractedPointLight, PointAndSpotLightViewEntities};
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
+use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::transform::TransformSystems;
 use bevy::utils::{Parallel, TypeIdHashMap};
 use std::any::TypeId;
@@ -92,12 +98,25 @@ impl Plugin for FastViewsPlugin {
             let n = app.remove_systems_in_set(PostUpdate, bevy::camera::visibility::check_visibility_ranges, ScheduleCleanupPolicy::RemoveSystemsOnly);
             replaced("check_visibility_ranges", n);
         }
+        if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            render.add_systems(Render, drop_stale_lamps.after(RenderSystems::ExtractCommands).before(RenderSystems::CreateViews));
+        }
         info!(
             "Видимость: камеры {}, точечные светы {}, таблица дальности Bevy {}",
             if views { "за один проход" } else { "как у Bevy" },
             if lights { "с дальностью на месте" } else { "как у Bevy" },
             if check { "сверяется" } else if table { "оставлена" } else { "не нужна" }
         );
+    }
+}
+
+/// Виды граней у светов, которых в рендере больше нет. С удалением компонента Bevy удаляет и сами
+/// виды, а когда свет снова виден, заводит новые.
+fn drop_stale_lamps(stale: Query<(Entity, &PointAndSpotLightViewEntities), Without<ExtractedPointLight>>, mut commands: Commands) {
+    for (light, views) in &stale {
+        if !views.is_empty() {
+            commands.entity(light).remove::<PointAndSpotLightViewEntities>();
+        }
     }
 }
 

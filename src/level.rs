@@ -1896,19 +1896,22 @@ fn level_cell(mat: Mat, shell: bool, mb: MeshBuilder, lod: bool) -> DecorMesh {
     let (a, b) = mb.bounds().unwrap_or_default();
     let origin = cell_origin(a, b);
     let half = (b - origin).max(origin - a);
-    let mut steps: Vec<(f32, MeshBuilder)> = Vec::new();
+    let mut steps: Vec<(f32, Vec<u32>)> = Vec::new();
     if lod && mb.tri_count() >= LOD_MIN_TRIS {
+        // Кустик зелени — десятки листьев вокруг одного стебля: издали это пятно, и ширина его
+        // листьев порознь не сверяется.
+        let islands = (!matches!(mat, Mat::HerbGreen | Mat::HerbSilver)).then(|| mb.islands());
         for e in LOD_ERRORS {
-            let (done, src) = steps.last().map_or((0.0, &mb), |(d, s)| (*d, s));
+            let (done, src) = steps.last().map_or((0.0, mb.indices()), |(d, s)| (*d, s.as_slice()));
             // Землю шейдер красит по крутизне (трава, голая земля, скала) — ей допуск нормали строже.
             let normal_dev = if matches!(mat, Mat::Earth | Mat::Terrain) { GROUND_NORMAL_DEV } else { geom::LOD_NORMAL_DEV };
-            let s = src.simplified_with(e - done, normal_dev, true, shell);
-            if s.tri_count() as f32 <= src.tri_count() as f32 * LOD_KEEP {
+            let s = mb.simplified(islands.as_ref(), src, e, e - done, normal_dev, shell);
+            if s.len() as f32 <= src.len() as f32 * LOD_KEEP {
                 steps.push((e, s));
             }
         }
     }
-    let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, s, origin)))).collect();
+    let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, mb.picked(&s).0, origin)))).collect();
     DecorMesh { mat, origin, mesh: finish_mesh(mat, mb, origin), cell: true, lods, half }
 }
 

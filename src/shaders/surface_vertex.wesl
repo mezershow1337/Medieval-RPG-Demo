@@ -5,14 +5,13 @@
 
 import bevy_pbr::render::{
     mesh_bindings::mesh,
-    mesh_view_bindings::view,
     mesh_functions,
     skinning,
     morph::{morph_position, morph_normal, morph_tangent},
     forward_io::{Vertex, UncompressedVertex, VertexOutput, decompress_vertex},
     view_transformations::position_world_to_clip,
 };
-
+import medieval_rpg::shaders::far_land::{far_node, far_clip};
 
 // Общее у всех поверхностей одного материала вида (surface_table.rs: `SurfaceDraw`): карта
 // дорог и дальняя земля. Поля те же, что в surface.wesl (тест `surface_table::tests`).
@@ -25,29 +24,6 @@ struct SurfaceShared {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(107)
 var<uniform> surface: SurfaceShared;
-
-// Дальняя земля внутри старой карты ближе купола: её закрывает своя земля карты.
-fn far_hidden(w: vec3<f32>, d: f32, margin: f32) -> bool {
-    let r = surface.far_rect;
-    return w.x > r.x + margin && w.x < r.y - margin && w.z > r.z + margin && w.z < r.w - margin && d < surface.far.y - margin;
-}
-
-// Глубина дальней земли: от far.z до бесконечности ложится в слой перед куполом неба
-// (порядок по дальности сохраняется, логарифмически — ближним склонам точнее).
-fn far_clip(w: vec3<f32>) -> vec4<f32> {
-    let cam = view.world_position.xyz;
-    let v = w - cam;
-    let d = length(v);
-    let s0 = surface.far.z;
-    if d <= s0 {
-        return position_world_to_clip(w);
-    }
-    let band = surface.far.y * 0.995 - s0;
-    let x = (d - s0) / s0;
-    let xm = max((52800.0 - s0) / s0, 1.0);
-    let d2 = s0 + band * log(1.0 + x) / log(1.0 + xm);
-    return position_world_to_clip(cam + v * (d2 / d));
-}
 
 @if(MORPH_TARGETS)
 /// The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
@@ -111,29 +87,22 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var sunk = false;
 @if(VERTEX_POSITIONS) {
     if surface.far.x > 0.5 {
-        var w = out.world_position.xyz;
-        let d = length(w - view.world_position.xyz);
-        // Шаг сетки участка — во втором UV; вершины глубоко внутри карты уходят под землю,
-        // остаток у края купола режет фрагментный шейдер.
+        // Шаг сетки участка — во втором числе UV, морф — в цвете вершины (far_terrain.rs).
         var cell = 2.0;
+        var morph = vec2<f32>(0.0, 1.0);
 @if(VERTEX_UVS_A) {
-        cell = floor(vertex.uv.y);
+        cell = vertex.uv.y;
 }
 @if(VERTEX_COLORS) {
-        // Морф к сетке участка на уровень грубее (far_terrain.rs, CDLOD): к дальнему краю
-        // дальности своего уровня узел встаёт на его высоту — на стыке нет щели.
-        let rng = vertex.color.y * cell * 128.0;
-        w.y += vertex.color.x * smoothstep(0.6 * rng, 0.85 * rng, d);
+        morph = vertex.color.xy;
 }
-        if far_hidden(w, d, 3.0 * cell + 4.0) {
-            w.y -= 400.0;
-            sunk = true;
-        } else if far_hidden(w, d, -3.0) {
-            // У самого края карты дальняя земля чуть ниже ближней: щели нет, мерцания тоже.
-            w.y -= 0.3 + 0.15 * cell;
-        }
-        out.world_position = vec4<f32>(w, 1.0);
-        out.position = far_clip(w);
+        let node = far_node(out.world_position.xyz, cell, morph, surface.far, surface.far_rect);
+        sunk = node.sunk;
+        out.world_position = vec4<f32>(node.world, 1.0);
+        out.position = far_clip(node.world, surface.far);
+        // В предпроходе та же глубина (surface_prepass_vertex.wesl); здесь она на две миллионных
+        // ближе, чтобы видимое прошло проверку наверняка.
+        out.position.z *= 1.000002;
     } else {
         out.position = position_world_to_clip(out.world_position.xyz);
     }

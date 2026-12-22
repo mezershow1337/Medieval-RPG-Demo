@@ -10,17 +10,12 @@
 
 use crate::graphics::{SkyDome, SkyMaterial};
 use crate::sky::SkyUniform;
+use crate::sky_strips::{self, SkyMap, SkyStripPlugin, Strip};
 use bevy::asset::embedded_asset;
-use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
-use bevy::camera::{CameraOutputMode, ClearColorConfig, RenderTarget, Viewport};
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, ShaderType, TextureFormat};
-use bevy::shader::ShaderRef;
-use bevy::sprite_render::{Material2d, Material2dPlugin};
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
 
-/// Слой отрисовки, в котором живут только лист и камеры карты облаков.
-const LAYER: usize = 5;
 /// За сколько секунд карта перерисовывается целиком.
 const CYCLE_SECS: f32 = 1.0;
 /// Не больше этой доли карты за кадр (при низкой частоте кадров карта обновляется дольше,
@@ -48,8 +43,9 @@ pub struct CloudDome {
     pub drift: Vec4,
 }
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-pub struct CloudMapMaterial {
+/// Что читает шейдер карты.
+#[derive(AsBindGroup, Debug, Clone)]
+pub struct CloudPaint {
     #[uniform(0)]
     pub sky: SkyUniform,
     /// Шум формы облаков (`cloud_noise.rs`).
@@ -60,17 +56,14 @@ pub struct CloudMapMaterial {
     pub view: CloudView,
 }
 
-impl Material2d for CloudMapMaterial {
-    fn fragment_shader() -> ShaderRef {
-        "embedded://medieval_rpg/shaders/cloud_map.wesl".into()
-    }
+impl SkyMap for CloudPaint {
+    const SHADER: &'static str = "embedded://medieval_rpg/shaders/cloud_map.wesl";
+    const NAME: &'static str = "cloud_map";
 }
 
 #[derive(Resource)]
 pub struct CloudMap {
     images: [Handle<Image>; 2],
-    cams: [Entity; 2],
-    material: Handle<CloudMapMaterial>,
     size: u32,
     /// Какая из двух картинок сейчас дорисовывается.
     back: usize,
@@ -99,7 +92,7 @@ pub struct CloudMapPlugin;
 impl Plugin for CloudMapPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/cloud_map.wesl");
-        app.add_plugins(Material2dPlugin::<CloudMapMaterial>::default()).add_systems(Startup, setup).add_systems(Update, drive);
+        app.add_plugins(SkyStripPlugin::<CloudPaint>::default()).add_systems(Startup, setup).add_systems(Update, drive);
         if still() {
             if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
                 render.add_systems(bevy::render::Render, still_time.in_set(bevy::render::RenderSystems::PrepareAssets));
@@ -126,38 +119,19 @@ fn still_time(mut time: ResMut<Time>) {
     *time = t;
 }
 
-fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<CloudMapMaterial>>) {
+fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     // Сторона карты: на высоких эффектах точка карты — около 0,09° неба.
     // `MRPG_CLOUD_MAP=512` — меньше (для снимков на программном рендере).
     let size = std::env::var("MRPG_CLOUD_MAP").ok().and_then(|s| s.parse().ok()).unwrap_or(if crate::settings::startup().effects >= 2 { 2048u32 } else { 1024 }).clamp(256, 4096);
     let target = |images: &mut Assets<Image>| {
-        let mut img = Image::new_target_texture(size, size, TextureFormat::Rgba8UnormSrgb, None);
+        let mut img = Image::new_target_texture(size, size, sky_strips::FORMAT, None);
         img.sampler = ImageSampler::linear();
         images.add(img)
     };
     let pair = [target(&mut images), target(&mut images)];
-    let material = materials.add(CloudMapMaterial { sky: SkyUniform::default(), noise: images.add(crate::cloud_noise::cloud_noise_image()), view: CloudView::default() });
-    // Лист во весь вид камеры: шейдер сам знает по точке картинки, куда она смотрит в небе.
-    commands.spawn((Mesh2d(meshes.add(Rectangle::new(20000.0, 20000.0))), MeshMaterial2d(material.clone()), RenderLayers::layer(LAYER), NoFrustumCulling));
-    let cams = [0, 1].map(|i| {
-        commands
-            .spawn((
-                Camera2d,
-                Camera {
-                    is_active: false,
-                    order: -20 + i as isize,
-                    clear_color: ClearColorConfig::Custom(Color::NONE),
-                    // Полоска пишется в картинку как есть; остальные строки не трогаем.
-                    output_mode: CameraOutputMode::Write { blend_state: None, clear_color: ClearColorConfig::None },
-                    ..default()
-                },
-                RenderTarget::Image(pair[i].clone().into()),
-                Msaa::Off,
-                RenderLayers::layer(LAYER),
-            ))
-            .id()
-    });
-    commands.insert_resource(CloudMap { images: pair, cams, material, size, back: 0, row: 0, cycle: 0, ready: false, shots: [(Vec3::ZERO, Vec2::ZERO); 2], wind: Vec2::ZERO });
+    let paint = CloudPaint { sky: SkyUniform::default(), noise: images.add(crate::cloud_noise::cloud_noise_image()), view: CloudView::default() };
+    commands.insert_resource(Strip::new(paint, pair[0].clone()));
+    commands.insert_resource(CloudMap { images: pair, size, back: 0, row: 0, cycle: 0, ready: false, shots: [(Vec3::ZERO, Vec2::ZERO); 2], wind: Vec2::ZERO });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -165,14 +139,13 @@ fn drive(
     time: Res<Time>,
     settings: Res<crate::settings::Settings>,
     map: Option<ResMut<CloudMap>>,
-    mut materials: ResMut<Assets<CloudMapMaterial>>,
+    strip: Option<ResMut<Strip<CloudPaint>>>,
     mut skies: ResMut<Assets<SkyMaterial>>,
     mut waters: ResMut<Assets<crate::sky::WaterMaterial>>,
     dome: Query<&MeshMaterial3d<SkyMaterial>, With<SkyDome>>,
     views: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
-    mut cams: Query<&mut Camera, Without<Camera3d>>,
 ) {
-    let Some(mut map) = map else { return };
+    let (Some(mut map), Some(mut strip)) = (map, strip) else { return };
     let q = quality(settings.effects);
     let on = q.x > 0.0 && crate::level::active() == crate::level::LevelKind::Chersonesus;
     let sky = crate::graphics::mood().sky_uniform();
@@ -181,11 +154,7 @@ fn drive(
         map.wind += (Vec2::new(8.0, 2.8) + Vec2::new(sky.extra.z, sky.extra.w) * 3.0) * time.delta_secs();
     }
     if !on {
-        for e in map.cams {
-            if let Ok(mut c) = cams.get_mut(e) {
-                c.is_active = false;
-            }
-        }
+        strip.area = URect::default();
         if map.ready || map.row > 0 {
             map.ready = false;
             map.row = 0;
@@ -208,25 +177,22 @@ fn drive(
         map.row = 0;
         map.cycle += 1;
     }
+    // Шейдер карты ещё собирается: первая полоска ждёт его.
+    if !strip.drawn() {
+        map.row = 0;
+    }
     let (size, back) = (map.size, map.back);
     if map.row == 0 {
         // Весь круг карта рисуется с одной точки и при одном положении облаков — иначе полоски
         // не сошлись бы друг с другом.
         map.shots[back] = (eye, map.wind);
-        if let Some(mut m) = materials.get_mut(&map.material) {
-            m.sky = sky;
-            m.view = CloudView { origin: eye.extend(0.0), wind: Vec4::new(map.wind.x, map.wind.y, map.cycle as f32, size as f32), quality: q.extend(0.0).extend(0.0) };
-        }
+        strip.map.sky = sky;
+        strip.map.view = CloudView { origin: eye.extend(0.0), wind: Vec4::new(map.wind.x, map.wind.y, map.cycle as f32, size as f32), quality: q.extend(0.0).extend(0.0) };
     }
     // Первую карту рисуем быстро (небо ждёт), дальше — понемногу.
     let rows = if map.ready { ((size as f32 * time.delta_secs() / CYCLE_SECS).ceil() as u32).clamp(1, size.div_ceil(MAX_PART)) } else { size.div_ceil(16) }.min(size - map.row);
-    for (i, e) in map.cams.into_iter().enumerate() {
-        let Ok(mut c) = cams.get_mut(e) else { continue };
-        c.is_active = i == back;
-        if i == back {
-            c.viewport = Some(Viewport { physical_position: UVec2::new(0, map.row), physical_size: UVec2::new(size, rows), ..default() });
-        }
-    }
+    strip.image = map.images[back].clone();
+    strip.area = URect::new(0, map.row, size, map.row + rows);
     map.row += rows;
     let front = 1 - back;
     let (origin, wind) = map.shots[front];

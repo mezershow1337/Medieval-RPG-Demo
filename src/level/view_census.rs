@@ -100,9 +100,11 @@ fn squeezed(d: f32, dome: f32) -> f32 {
 }
 
 struct Frame {
-    /// Глубина 1/z (больше — ближе) и чей пиксель.
+    /// Глубина 1/z (больше — ближе), чей пиксель и какого треугольника.
     depth: Vec<f32>,
     owner: Vec<u32>,
+    tri: Vec<u32>,
+    drawn: u32,
 }
 
 impl Frame {
@@ -128,6 +130,7 @@ impl Frame {
         }
         let s: Vec<Vec3> = poly.iter().map(|p| Vec3::new((0.5 + 0.5 * p.x / (p.z * eye.tx)) * W as f32, (0.5 - 0.5 * p.y / (p.z * eye.ty)) * H as f32, 1.0 / p.z)).collect();
         let limit = if far { 0.0 } else { 1.0 / eye.dome };
+        self.drawn += 1;
         for k in 1..s.len() - 1 {
             let (a, b, c) = (s[0], s[k], s[k + 1]);
             let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -155,10 +158,28 @@ impl Frame {
                     if z > self.depth[at] && z > limit {
                         self.depth[at] = z;
                         self.owner[at] = id;
+                        self.tri[at] = self.drawn;
                     }
                 }
             }
         }
+    }
+
+    /// Сколько точек красит видеокарта на одну видимую: она красит четвёрками 2 × 2, по четвёрке
+    /// на каждый треугольник, который в ней виден. `of` — чьи точки считать.
+    fn shading(&self, of: impl Fn(u32) -> bool) -> f32 {
+        let (mut quads, mut pixels) = (0usize, 0usize);
+        for y in (0..H).step_by(2) {
+            for x in (0..W).step_by(2) {
+                let at = [y * W + x, y * W + x + 1, (y + 1) * W + x, (y + 1) * W + x + 1];
+                let mut t: Vec<u32> = at.iter().filter(|a| self.owner[**a] != u32::MAX && of(self.owner[**a])).map(|a| self.tri[*a]).collect();
+                pixels += t.len();
+                t.sort_unstable();
+                t.dedup();
+                quads += t.len();
+            }
+        }
+        (quads * 4) as f32 / pixels.max(1) as f32
     }
 
     /// Пирамида глубины, как у Bevy: стороны нижнего мипа — степени двойки, в каждой клетке — самая
@@ -269,7 +290,9 @@ fn view_census() {
         "agora,-8,1.7,6,10,1.5,-6;port_market,0,1.7,-14,0,1.5,10;garrison,-8,1.7,8,8,1.5,-8;agora,90,70,90,0,0,0;phocas_village,-8,1.7,8,8,1.5,-8;goth_village,-10,1.7,10,10,1.5,-10".into()
     });
     let far: f32 = std::env::var("MRPG_PROBE_FAR").ok().and_then(|v| v.parse().ok()).unwrap_or(600.0);
+    let t0 = std::time::Instant::now();
     let parts = level_parts();
+    println!("меши уровня: {:.1} с", t0.elapsed().as_secs_f32());
     let px = 2.0 * 40f32.to_radians().tan() / H as f32;
     println!("всего мешей уровня {}", parts.len());
     for view in spec.split(';') {
@@ -294,7 +317,7 @@ fn view_census() {
         let chunks = crate::far_terrain::view_chunks(eye.at, eye.dome);
         let n_chunks = chunks.len();
         items.extend(par_map(chunks, |c| far_item(c).filter(|i| eye.sees(i))).into_iter().flatten());
-        let mut frame = Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H] };
+        let mut frame = Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H], tri: vec![0; W * H], drawn: 0 };
         for (id, i) in items.iter().enumerate() {
             for t in &i.tris {
                 if i.far && t.iter().all(|p| crate::far_terrain::sunk(*p, eye.at, eye.dome)) {
@@ -319,17 +342,103 @@ fn view_census() {
                 format!("{n} / {}", t / 1000)
             };
             println!(
-                "  {}: в поле зрения {}, видны {}, проходят отсев Bevy {}, свой {}  (мешей / тыс. треугольников), пикселей {}",
+                "  {}: в поле зрения {}, видны {}, проходят отсев Bevy {}, свой {}  (мешей / тыс. треугольников), точек {}, красится на каждую {:.2}",
                 if far { "дальняя земля" } else { "уровень" },
                 sum(&|_, _| true),
                 sum(&|k, _| pixels[k] > 0),
                 sum(&|_, i| far || eye.rect(i).is_none_or(|(a, b, z)| z >= farthest_bevy(&pyr, a, b))),
                 sum(&|_, i| !culled(&pyr, &eye, i)),
                 items.iter().zip(&pixels).filter(|(i, _)| i.far == far).map(|(_, p)| *p as usize).sum::<usize>(),
+                frame.shading(|o| items[o as usize].far == far),
             );
         }
+        let mut mats: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        for i in items.iter().filter(|i| !i.far && !culled(&pyr, &eye, i)) {
+            let m = mats.entry(&i.name).or_default();
+            *m = (m.0 + 1, m.1 + i.tris.len());
+        }
+        let mut mats: Vec<_> = mats.into_iter().collect();
+        mats.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+        println!("  рисуются: {}", mats.iter().take(14).map(|(m, (n, t))| format!("{m} {n} / {}", t / 1000)).collect::<Vec<_>>().join(", "));
         for (k, i) in items.iter().enumerate().filter(|(k, _)| pixels[*k] > 0) {
             assert!(!culled(&pyr, &eye, i), "{} отсеян, а виден {} пикселями", i.name, pixels[k]);
         }
     }
+}
+
+/// Насколько упрощённые копии клеток отходят от полной геометрии: доли допуска ступени в обе
+/// стороны — «пропало» (точки исходной поверхности до копии) и «лишнее» (точки копии до
+/// исходной), по материалам.
+#[test]
+#[ignore]
+fn lod_audit() {
+    let step: usize = std::env::var("MRPG_AUDIT_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
+    let cells: Vec<DecorMesh> = level_parts().into_iter().filter(|p| !p.lods.is_empty()).step_by(step).collect();
+    let tris = |mesh: &Mesh| item(String::new(), mesh, Vec3::ZERO, false).map_or(Vec::new(), |i| i.tris);
+    let rows = par_map(cells, |p| {
+        let full = tris(&p.mesh);
+        let steps: Vec<(f32, f32, f32, Vec3, Vec3)> = p
+            .lods
+            .iter()
+            .filter_map(|(e, m)| {
+                let copy = tris(m.as_ref()?);
+                let (lost, at) = farthest(&full, &copy, 160);
+                let (extra, at2) = farthest(&copy, &full, 160);
+                Some((*e, lost / e, extra / e, at + p.origin, at2 + p.origin))
+            })
+            .collect();
+        (p.mat, steps)
+    });
+    let mut by_mat: std::collections::BTreeMap<String, Vec<(f32, f32, f32, Vec3, Vec3)>> = Default::default();
+    for (mat, steps) in rows {
+        for s in steps {
+            by_mat.entry(format!("{mat:?} {:.2}", s.0)).or_default().push(s);
+        }
+    }
+    println!("материал и допуск, м: копий; пропало / лишнее — половина, 95 %, худшее (в долях допуска), место худшего");
+    for (k, mut v) in by_mat {
+        let q = |v: &[(f32, f32, f32, Vec3, Vec3)], f: fn(&(f32, f32, f32, Vec3, Vec3)) -> f32| {
+            let mut x: Vec<f32> = v.iter().map(f).collect();
+            x.sort_by(f32::total_cmp);
+            format!("{:.2} {:.2} {:.2}", x[x.len() / 2], x[(x.len() * 95 / 100).min(x.len() - 1)], x[x.len() - 1])
+        };
+        let (a, b) = (q(&v, |s| s.1), q(&v, |s| s.2));
+        v.sort_by(|a, b| a.1.max(a.2).total_cmp(&b.1.max(b.2)));
+        let w = v.last().unwrap();
+        println!("{k:22} {:4}  {a}  /  {b}   {:.0}", v.len(), if w.1 > w.2 { w.3 } else { w.4 });
+    }
+}
+
+/// Самая далёкая от `to` точка поверхности `from`: `n` точек, поровну по площади.
+fn farthest(from: &[[Vec3; 3]], to: &[[Vec3; 3]], n: usize) -> (f32, Vec3) {
+    let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5;
+    let total: f32 = from.iter().map(area).sum();
+    let (mut worst, mut sum, mut next) = ((0.0, Vec3::ZERO), 0.0, 0.5);
+    for t in from {
+        sum += area(t);
+        while next / n as f32 * total < sum && next < n as f32 {
+            let (mut u, mut v) = ((next * 0.754_877_7).fract(), (next * 0.569_840_3).fract());
+            if u + v > 1.0 {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            let p = t[0] + (t[1] - t[0]) * u + (t[2] - t[0]) * v;
+            let d = to.iter().map(|q| point_triangle(p, q)).fold(f32::MAX, f32::min);
+            if d > worst.0 {
+                worst = (d, p);
+            }
+            next += 1.0;
+        }
+    }
+    worst
+}
+
+/// От точки до треугольника.
+fn point_triangle(p: Vec3, &[a, b, c]: &[Vec3; 3]) -> f32 {
+    let n = (b - a).cross(c - a).normalize_or_zero();
+    let q = p - n * (p - a).dot(n);
+    if n != Vec3::ZERO && [(a, b), (b, c), (c, a)].iter().all(|&(u, v)| (v - u).cross(q - u).dot(n) >= 0.0) {
+        return p.distance(q);
+    }
+    let edge = |u: Vec3, v: Vec3| p.distance(u + (v - u) * ((p - u).dot(v - u) / (v - u).length_squared().max(1e-12)).clamp(0.0, 1.0));
+    edge(a, b).min(edge(b, c)).min(edge(c, a))
 }

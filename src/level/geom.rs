@@ -780,32 +780,48 @@ impl MeshBuilder {
         out
     }
 
-    /// Упрощённая копия для дали (meshoptimizer: схлопывание рёбер по квадрикам). Поверхность
-    /// отходит от исходной не дальше чем на `error` м; развёртка (UV) — тоже не больше чем на
-    /// `error` (узоры по UV не плывут), нормали и контактная тень — не больше чем на
-    /// [`LOD_NORMAL_DEV`] и [`LOD_OCC_DEV`]: свет на предметах тот же. Остающиеся вершины —
-    /// исходные, со своими нормалями, UV и вариантом текстуры. Через шов (в одной точке разные
-    /// нормали или UV) рёбра схлопываются, только если и это укладывается в допуски: у тел
+    /// Отдельные предметы меша, см. [`crate::islands`].
+    pub(crate) fn islands(&self) -> crate::islands::Islands {
+        crate::islands::Islands::new(&self.pos, &self.idx)
+    }
+
+    /// Вершины треугольников подряд.
+    pub(crate) fn indices(&self) -> &[u32] {
+        &self.idx
+    }
+
+    /// Упрощённая копия треугольников `idx` для дали (meshoptimizer: схлопывание рёбер по
+    /// квадрикам). Поверхность отходит от прежней не дальше чем на `tolerance` м; развёртка (UV) —
+    /// тоже (узоры по UV не плывут), нормали и контактная тень — не больше чем на `normal_dev`
+    /// (длина разности единичных векторов) и [`LOD_OCC_DEV`]: свет на предметах тот же. Остающиеся
+    /// вершины — исходные, со своими нормалями, UV и вариантом текстуры. Через шов (в одной точке
+    /// разные нормали или UV) рёбра схлопываются, только если и это укладывается в допуски: у тел
     /// вращения каждое кольцо — свои вершины, и без этого посуда почти не упрощалась бы. Границы
-    /// вариантов текстуры не трогаются вовсе. Части меньше `error` пропадают целиком: с того
-    /// расстояния, где включается копия, они меньше полпикселя.
+    /// вариантов текстуры не трогаются вовсе.
+    ///
+    /// `error` — допуск ступени от полной геометрии: по нему сверяется ширина каждого из `islands`
+    /// (без них не сверяется), см. [`crate::islands`].
     ///
     /// `keep_border` — не двигать края поверхностей (рёбра с одним треугольником): за краем
     /// продолжение может лежать в соседнем меше со своей ступенью (земля, полы, стены разных
     /// материалов), и между ними открылась бы щель.
-    pub fn simplified(&self, error: f32, keep_border: bool) -> MeshBuilder {
-        self.simplified_with(error, LOD_NORMAL_DEV, true, keep_border)
+    pub(crate) fn simplified(&self, islands: Option<&crate::islands::Islands>, idx: &[u32], error: f32, tolerance: f32, normal_dev: f32, keep_border: bool) -> Vec<u32> {
+        let once = |idx: &[u32], tolerance: f32| {
+            // Лишние вершины meshoptimizer принял бы за двойников соседних.
+            let (part, of) = self.picked(idx);
+            part.simplified_once(tolerance, normal_dev, keep_border).into_iter().map(|v| of[v as usize]).collect()
+        };
+        match islands {
+            Some(islands) => islands.simplify(&self.pos, idx, error, tolerance, once),
+            None => once(idx, tolerance),
+        }
     }
 
-    /// [`MeshBuilder::simplified`] с явными допусками: `normal_dev` — допустимая разница
-    /// нормалей (длина разности единичных векторов); `permissive` — схлопывать и через швы
-    /// нормалей и UV, если цена (ошибка атрибутов) позволяет; границы вариантов текстуры держатся
-    /// всегда.
-    pub(crate) fn simplified_with(&self, error: f32, normal_dev: f32, permissive: bool, keep_border: bool) -> MeshBuilder {
+    fn simplified_once(&self, error: f32, normal_dev: f32, keep_border: bool) -> Vec<u32> {
         use meshopt::{SimplifyOptions as O, SimplifyVertex as V};
         let n = self.pos.len();
         let Some((lo, hi)) = self.bounds().filter(|_| error > 0.0) else {
-            return self.clone();
+            return self.idx.clone();
         };
         // meshoptimizer меряет ошибку в долях размера меша, а атрибуты — как есть (умноженные
         // на вес). Вес = error / (допуск × размер): отклонение атрибута на допуск стоит столько
@@ -822,7 +838,7 @@ impl MeshBuilder {
         }
         // Границы вариантов текстуры (в одной точке вершины разных вариантов) не трогаем.
         let mut locks = vec![V::None; n];
-        if permissive {
+        if !self.marks.is_empty() {
             let key = |p: [f32; 3]| p.map(f32::to_bits);
             let mut first: std::collections::HashMap<[u32; 3], (u8, bool)> = std::collections::HashMap::with_capacity(n);
             for v in 0..n {
@@ -836,14 +852,11 @@ impl MeshBuilder {
                 }
             }
         }
-        let mut opts = O::ErrorAbsolute | O::Prune;
-        if permissive {
-            opts |= O::Permissive;
-        }
+        let mut opts = O::ErrorAbsolute | O::Prune | O::Permissive;
         if keep_border {
             opts |= O::LockBorder;
         }
-        let idx = meshopt::simplify_with_attributes_and_locks_decoder(
+        meshopt::simplify_with_attributes_and_locks_decoder(
             &self.idx,
             &self.pos,
             &attrs,
@@ -854,29 +867,34 @@ impl MeshBuilder {
             error,
             opts,
             None,
-        );
-        // Оставшиеся вершины — в прежнем порядке, так что варианты текстур остаются отрезками.
+        )
+    }
+
+    /// Меш из треугольников `idx` (номера вершин этого) и какая его вершина какой была. Вершины —
+    /// в прежнем порядке, так что варианты текстур остаются отрезками.
+    pub(crate) fn picked(&self, idx: &[u32]) -> (MeshBuilder, Vec<u32>) {
+        let n = self.pos.len();
         let mut keep = vec![false; n];
-        for &v in &idx {
+        for &v in idx {
             keep[v as usize] = true;
         }
         let mut out = MeshBuilder::default();
         let mut remap = vec![u32::MAX; n];
-        for v in (0..n).filter(|&v| keep[v]) {
+        let of: Vec<u32> = (0..n as u32).filter(|&v| keep[v as usize]).collect();
+        for (id, v) in of.iter().map(|&v| v as usize).enumerate() {
             out.mark(self.variant_at(v as u32));
-            let id = out.pos.len() as u32;
             out.pos.push(self.pos[v]);
             out.nrm.push(self.nrm[v]);
             out.uv.push(self.uv[v]);
             let o = self.occ_at(v);
             if o > 0.0 {
-                out.occ.resize(id as usize, 0.0);
+                out.occ.resize(id, 0.0);
                 out.occ.push(o);
             }
-            remap[v] = id;
+            remap[v] = id as u32;
         }
         out.idx = idx.iter().map(|&v| remap[v as usize]).collect();
-        out
+        (out, of)
     }
 
     /// Число треугольников.
@@ -1119,7 +1137,8 @@ mod tests {
     /// Упрощённая копия: гладкий кувшин (48 сторон, 24 кольца) теряет большую часть
     /// треугольников, но каждая его исходная вершина остаётся в пределах допуска от новой
     /// поверхности; оставшиеся вершины — исходные (с теми же нормалью, UV и вариантом); коробка
-    /// другого варианта цела; кубик мельче допуска пропадает.
+    /// другого варианта цела; кубик мельче допуска пропадает; верёвка вдвое тоньше допуска
+    /// остаётся и шириной почти та же, а нитка в двадцать раз тоньше — нет.
     #[test]
     fn simplified_stays_within_error() {
         let mut m = MeshBuilder::default();
@@ -1136,7 +1155,10 @@ mod tests {
         m.mark(0);
         m.cuboid(Vec3::new(2.0, 0.0, 0.0), Vec3::splat(0.005) + Vec3::new(2.0, 0.0, 0.0));
         let error = 0.02;
-        let s = m.simplified(error, false);
+        for (x, r) in [(3.0, 0.005), (4.0, 0.0005)] {
+            m.beam_path(&(0..=40).map(|i| Vec3::new(x, 0.0, i as f32 * 0.1)).collect::<Vec<_>>(), r, r, Vec3::Y);
+        }
+        let (s, _) = m.picked(&m.simplified(Some(&m.islands()), m.indices(), error, error, LOD_NORMAL_DEV, false));
         let s_jug: Vec<[Vec3; 3]> = s.triangles().filter(|t| t.iter().all(|p| p.x < 0.5)).collect();
         assert!(s_jug.len() * 4 < jug, "кувшин: {} → {}", jug, s_jug.len());
         // Каждая исходная вершина кувшина — не дальше допуска (с запасом на оценку квадрик).
@@ -1162,7 +1184,11 @@ mod tests {
         assert!((0..s.pos.len()).all(|i| orig.contains(&format!("{:?}", (s.pos[i], s.nrm[i], s.uv[i], s.variant_at(i as u32))))));
         // Коробка варианта 3 — все 12 треугольников, кубика 5 мм нет.
         assert_eq!(s.triangles_with_variant().filter(|(_, v)| *v == 3).count(), 12);
-        assert!(s.triangles().all(|t| t.iter().all(|p| p.x < 1.9)));
+        let area = |m: &MeshBuilder, x: f32| m.triangles().filter(|t| (t[0].x - x).abs() < 0.3).map(|t| (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5).sum::<f32>();
+        assert_eq!(area(&s, 2.0), 0.0);
+        let (rope, was) = (area(&s, 3.0), area(&m, 3.0));
+        assert!((rope / was - 1.0).abs() < 0.15 && was > 0.1, "верёвка: {was} → {rope} м²");
+        assert!(area(&m, 4.0) > 0.01 && area(&s, 4.0) == 0.0);
     }
 
     /// Вариант текстуры едет во втором наборе UV: у каждой вершины тот, что был помечен перед

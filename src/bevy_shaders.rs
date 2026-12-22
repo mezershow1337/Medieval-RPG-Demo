@@ -29,12 +29,15 @@
 //!   рисовались целиком и за домами. Теперь рамка есть (`far_terrain::drawn_box`), а сравниваются
 //!   расстояния — с тем же поджатием, что у вершин.
 //!
+//! Место вершины на экране помечено `@invariant`: предпроход и основной проход получают его до
+//! бита одинаковым, и листва красится только там, где глубина ровно та же (`vegetation.rs`).
+//!
 //! Правится текст, вшитый самим Bevy: места правок ищутся по точному куску кода. Если Bevy
 //! обновится и куска не станет, шейдер остаётся как у Bevy (в журнале — предупреждение), а тест
 //! `bevy_sources_still_match` это покажет сразу.
 //!
-//! `MRPG_BEVY_LIGHT=1` — свет как у Bevy, `MRPG_BEVY_CULL=1` — отсев как у Bevy (для замеров
-//! «до/после»).
+//! `MRPG_BEVY_LIGHT=1` — свет как у Bevy, `MRPG_BEVY_CULL=1` — отсев, `MRPG_BEVY_LEAF=1` — глубина
+//! листвы (для замеров «до/после»).
 
 use std::path::Path;
 
@@ -49,6 +52,21 @@ const SKY: &str = "bevy_pbr/light_probe/environment_map.wesl";
 /// Отсев мешей на видеокарте.
 const CULLING: &str = "bevy_pbr/render/mesh_preprocess.wesl";
 
+/// Место вершины на экране в основном проходе и в предпроходе (`VertexOutput`).
+const MAIN_IO: &str = "bevy_pbr/render/forward_io.wesl";
+const PREPASS_IO: &str = "bevy_pbr/prepass/io.wesl";
+
+/// Выключатель правки глубины листвы.
+pub const LEAF_SWITCH: &str = "MRPG_BEVY_LEAF";
+
+/// Правка выключена (`<имя>=1`): как у Bevy.
+pub fn as_in_bevy(switch: &str) -> bool {
+    std::env::var(switch).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Исправленные шейдеры Bevy и выключатель каждого.
+const PATCHES: [(&str, &str); 5] = [(LIGHTING, "MRPG_BEVY_LIGHT"), (SKY, "MRPG_BEVY_LIGHT"), (CULLING, "MRPG_BEVY_CULL"), (MAIN_IO, LEAF_SWITCH), (PREPASS_IO, LEAF_SWITCH)];
+
 pub struct BevyShadersPlugin;
 
 impl Plugin for BevyShadersPlugin {
@@ -56,8 +74,7 @@ impl Plugin for BevyShadersPlugin {
 
     // В `finish`: шейдеры Bevy к этому времени уже вшиты, а конвейеры ещё не собирались.
     fn finish(&self, app: &mut App) {
-        let as_in_bevy = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "1");
-        for (path, switch) in [(LIGHTING, "MRPG_BEVY_LIGHT"), (SKY, "MRPG_BEVY_LIGHT"), (CULLING, "MRPG_BEVY_CULL")] {
+        for (path, switch) in PATCHES {
             if as_in_bevy(switch) {
                 info!("{path}: как у Bevy ({switch}=1)");
                 continue;
@@ -98,6 +115,7 @@ fn patch(path: &str, src: &str) -> Option<String> {
             let text = replace_between(&src, CULL_FROM, CULL_TO, CULL_TEST)?;
             replace_once(&text, CULL_FNS_BEFORE, &format!("{}{CULL_FNS_BEFORE}", cull_functions()))
         }
+        MAIN_IO | PREPASS_IO => replace_once(&src, POSITION_OUT, POSITION_OUT_INVARIANT),
         _ => None,
     }
 }
@@ -112,6 +130,9 @@ fn replace_between(text: &str, from: &str, to: &str, with: &str) -> Option<Strin
     let end = start + text[start..].find(to)?;
     Some(format!("{}{with}{}", &text[..start], &text[end..]))
 }
+
+const POSITION_OUT: &str = "    /// and `frag coord` when used as a fragment stage input\n    @builtin(position) position: vec4<f32>,\n";
+const POSITION_OUT_INVARIANT: &str = "    /// and `frag coord` when used as a fragment stage input\n    // MRPG: до бита одинаково в обоих проходах.\n    @invariant @builtin(position) position: vec4<f32>,\n";
 
 const LIGHTING_EDITS: &[(&str, &str)] = &[
     // Лампы: недостающие — мимо, свет — раньше тени.
@@ -392,7 +413,7 @@ mod tests {
 
     #[test]
     fn bevy_sources_still_match() {
-        for path in [LIGHTING, SKY, CULLING] {
+        for (path, _) in PATCHES {
             let Some(src) = bevy_source(path) else {
                 eprintln!("исходников Bevy рядом нет, {path} не проверен");
                 continue;

@@ -225,24 +225,32 @@ fn count_triangles(mut events: MessageReader<AssetEvent<Mesh>>, meshes: Res<Asse
 struct PartCensus<'w, 's> {
     triangles: Res<'w, MeshTriangles>,
     assets: Res<'w, AssetServer>,
+    surfaces: Option<Res<'w, Assets<crate::graphics::SurfaceMaterial>>>,
     cams: Query<'w, 's, (&'static bevy::camera::visibility::VisibleEntities, &'static Camera), With<Camera3d>>,
-    meshes: Query<'w, 's, (&'static Mesh3d, Option<&'static Name>, PartMarks)>,
+    meshes: Query<'w, 's, CensusMesh>,
 }
+
+type CensusMesh = (&'static Mesh3d, Option<&'static Name>, Option<&'static MeshMaterial3d<crate::graphics::SurfaceMaterial>>, &'static GlobalTransform, PartMarks);
 
 impl PartCensus<'_, '_> {
     fn line(&self) -> String {
         let mut parts: std::collections::HashMap<&str, (usize, u64)> = default();
         let mut kinds: std::collections::HashMap<String, (usize, u64)> = default();
+        let mut heaviest: Vec<(u64, String, Vec3)> = Vec::new();
         for (visible, _) in self.cams.iter().filter(|(_, c)| c.is_active) {
-            for (mesh, name, marks) in self.meshes.iter_many(visible.entities.values().flatten()).flatten() {
+            for (mesh, name, surface, at, marks) in self.meshes.iter_many(visible.entities.values().flatten()).flatten() {
                 let triangles = u64::from(self.triangles.0.get(&mesh.0.id()).copied().unwrap_or(0));
-                // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть сцены.
+                // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть
+                // сцены и узор поверхности (`params.x` материала).
                 let part = part_of(marks);
-                let kind = match (self.assets.get_path(mesh.0.id()), name) {
-                    (Some(path), _) => path.to_string(),
-                    (None, Some(name)) => name.to_string(),
+                let pattern = surface.and_then(|m| self.surfaces.as_ref()?.get(&m.0)).map(|m| m.extension.params.x);
+                let kind = match (self.assets.get_path(mesh.0.id()), name, pattern) {
+                    (Some(path), _, _) => path.to_string(),
+                    (None, Some(name), _) => name.to_string(),
+                    (None, None, Some(pattern)) => format!("{part}:{pattern}"),
                     _ => part.to_string(),
                 };
+                heaviest.push((triangles, kind.clone(), at.translation()));
                 for sum in [parts.entry(part).or_default(), kinds.entry(kind).or_default()] {
                     sum.0 += 1;
                     sum.1 += triangles;
@@ -254,7 +262,9 @@ impl PartCensus<'_, '_> {
             sums.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
             sums.iter().take(top).map(|(name, (n, t))| format!("  {name} {n} / {:.0}", *t as f32 / 1000.0)).collect()
         }
-        format!("  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n", list(parts, 9), list(kinds, 16))
+        heaviest.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
+        let single: String = heaviest.iter().take(12).map(|(t, kind, at)| format!("  {kind} {:.0} [{:.0} {:.0} {:.0}]", *t as f32 / 1000.0, at.x, at.y, at.z)).collect();
+        format!("  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n  Самые тяжёлые меши (тыс. треугольников, место):{single}\n", list(parts, 9), list(kinds, 24))
     }
 }
 

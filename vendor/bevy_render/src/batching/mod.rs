@@ -20,6 +20,7 @@ use crate::{
 
 pub mod gpu_preprocessing;
 pub mod no_gpu_preprocessing;
+pub mod shared_unpacking;
 
 /// Add this component to mesh entities to disable automatic batching
 #[derive(Component, Default, Clone, Copy)]

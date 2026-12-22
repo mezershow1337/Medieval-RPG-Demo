@@ -19,9 +19,9 @@ use bevy::gltf::{Gltf, GltfMesh};
 use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
 use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
-use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MeshPipelineKey};
 use bevy::prelude::*;
-use bevy::render::render_resource::AsBindGroup;
+use bevy::render::render_resource::{AsBindGroup, CompareFunction, RenderPipelineDescriptor, SpecializedMeshPipelineError};
 use bevy::shader::ShaderRef;
 use std::collections::HashMap;
 
@@ -88,6 +88,30 @@ impl MaterialExtension for FoliageExt {
     }
     fn fragment_shader() -> ShaderRef {
         "embedded://medieval_rpg/shaders/foliage.wesl".into()
+    }
+    /// Листва с вырезанием: глубину каждой её точки уже нашёл предпроход (с тем же вырезанием), и
+    /// в основном проходе красится только точка ровно этой глубины. Прозрачные части карточек, за
+    /// которыми видно что-то другое, видеокарта отбрасывает до шейдера: раньше она считала в них
+    /// весь свет и выкидывала готовое. `MRPG_BEVY_LEAF=1` — как у Bevy.
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        let main_pass = descriptor
+            .fragment
+            .as_ref()
+            .is_some_and(|f| !f.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE")));
+        if main_pass
+            && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::MAY_DISCARD)
+            && !crate::bevy_shaders::as_in_bevy(crate::bevy_shaders::LEAF_SWITCH)
+            && let Some(depth) = descriptor.depth_stencil.as_mut()
+        {
+            depth.depth_compare = Some(CompareFunction::Equal);
+            depth.depth_write_enabled = Some(false);
+        }
+        Ok(())
     }
 }
 
