@@ -155,43 +155,52 @@ fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>, cum_k: f32)
     // Искривление пространства — рваные, «живые» края.
     let w = vec2<f32>(fbm3(p * 0.6 + 3.1), fbm3(p * 0.6 + 7.7));
     let q = p + (w - 0.5) * 0.55;
-    let dn = cloud_density(q);
     let thr = mix(0.66, 0.44, min(cover_k, 1.0)) - 0.22 * smoothstep(0.7, 1.0, cover_k) - 0.3 * oc;
-    // Толща облака: четыре слоя по высоте (луч проходит сквозь пласт — у слоёв параллакс),
-    // днище плоское, макушка круглая; свет гаснет в толще по закону Бера — освещённые бока и
-    // серые днища получаются сами, как у настоящих кучевых.
-    var trans = 1.0;
-    var lit_acc = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let h = (f32(i) + 0.5) / 4.0;
-        let qh = q * (1.0 + h * 0.07);
-        let thr_h = thr + h * h * 0.17;
-        let dh = cloud_density(qh);
-        let a = smoothstep(thr_h, thr_h + 0.05, dh) * 0.7;
-        // Сколько облака между этой точкой и солнцем (выше и в его сторону).
-        let ds = cloud_density(qh + s2 * 0.11) - (thr + (h + 0.3) * (h + 0.3) * 0.17);
-        let shade = exp(-max(ds, 0.0) * 9.0) * mix(0.55, 1.0, h);
-        lit_acc += trans * a * shade;
-        trans *= 1.0 - a;
+    // Плоские кучевые считаем только там, где их видно: днём вместо них объёмный слой купола
+    // (cum_k = 0), и расчёт пластов ниже был бы пустой работой на каждую точку неба.
+    var cover = 0.0;
+    var lit = 0.0;
+    var thin = 0.0;
+    if cum_k > 0.0 {
+        // Днём — пласт с толщей; на закате и ночью (d = 0) от него ничего не остаётся.
+        if d > 0.0 {
+            // Толща облака: четыре слоя по высоте (луч проходит сквозь пласт — у слоёв параллакс),
+            // днище плоское, макушка круглая; свет гаснет в толще по закону Бера — освещённые бока и
+            // серые днища получаются сами, как у настоящих кучевых.
+            var trans = 1.0;
+            var lit_acc = 0.0;
+            for (var i = 0; i < 4; i++) {
+                let h = (f32(i) + 0.5) / 4.0;
+                let qh = q * (1.0 + h * 0.07);
+                let thr_h = thr + h * h * 0.17;
+                let dh = cloud_density(qh);
+                let a = smoothstep(thr_h, thr_h + 0.05, dh) * 0.7;
+                // Сколько облака между этой точкой и солнцем (выше и в его сторону).
+                let ds = cloud_density(qh + s2 * 0.11) - (thr + (h + 0.3) * (h + 0.3) * 0.17);
+                let shade = exp(-max(ds, 0.0) * 9.0) * mix(0.55, 1.0, h);
+                lit_acc += trans * a * shade;
+                trans *= 1.0 - a;
+            }
+            let body = 1.0 - trans;
+            // В ненастье тучи сливаются в сплошную пелену без просветов.
+            cover = max(body, oc * 0.93) * smoothstep(0.0, 0.07, e);
+            lit = clamp(lit_acc / max(body, 1e-3), 0.0, 1.0);
+            thin = 1.0 - smoothstep(0.25, 0.85, body);
+        }
+        // На закате и ночью облака прежние (мягкие, с золотой кромкой) — закаты не трогаем;
+        // объёмные кучевые проявляются с высотой солнца.
+        if d < 0.999 {
+            let q0 = p + (w - 0.5) * 1.1;
+            let dn0 = fbm(q0 * 1.3);
+            let cover0 = max(smoothstep(thr, thr + 0.16, dn0), oc * 0.93) * smoothstep(0.0, 0.07, e);
+            let lit0 = clamp((dn0 - fbm((q0 + s2 * 0.16) * 1.3)) * 5.0 + 0.45, 0.0, 1.0);
+            let thin0 = 1.0 - smoothstep(thr + 0.05, thr + 0.3, dn0);
+            cover = mix(cover0, cover, d);
+            lit = mix(lit0, lit, d);
+            thin = mix(thin0, thin, d);
+        }
+        cover *= cum_k;
     }
-    let body = 1.0 - trans;
-    // В ненастье тучи сливаются в сплошную пелену без просветов.
-    var cover = max(body, oc * 0.93) * smoothstep(0.0, 0.07, e);
-    var lit = clamp(lit_acc / max(body, 1e-3), 0.0, 1.0);
-    var thin = 1.0 - smoothstep(0.25, 0.85, body);
-    // На закате и ночью облака прежние (мягкие, с золотой кромкой) — закаты не трогаем;
-    // объёмные кучевые проявляются с высотой солнца.
-    if d < 0.999 {
-        let q0 = p + (w - 0.5) * 1.1;
-        let dn0 = fbm(q0 * 1.3);
-        let cover0 = max(smoothstep(thr, thr + 0.16, dn0), oc * 0.93) * smoothstep(0.0, 0.07, e);
-        let lit0 = clamp((dn0 - fbm((q0 + s2 * 0.16) * 1.3)) * 5.0 + 0.45, 0.0, 1.0);
-        let thin0 = 1.0 - smoothstep(thr + 0.05, thr + 0.3, dn0);
-        cover = mix(cover0, cover, d);
-        lit = mix(lit0, lit, d);
-        thin = mix(thin0, thin, d);
-    }
-    cover *= cum_k;
     // Солнце над горизонтом (для золотой кромки у солнца).
     let up = smoothstep(-0.03, 0.04, sun.y);
     // Тени облаков в сумерки освещены сиреневым небом.

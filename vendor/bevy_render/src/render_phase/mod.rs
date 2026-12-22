@@ -257,9 +257,8 @@ pub struct RenderMultidrawableBatchSetGpuBuffers {
     pub metadata_slot: Option<u32>,
 }
 
-/// Medieval RPG patch: the next [`RenderMultidrawableBatchSetGpuBuffers::token`]
-/// (also the number of batch sets made so far, plus one).
-pub static NEXT_BATCH_SET_TOKEN: core::sync::atomic::AtomicU64 =
+/// Medieval RPG patch: the next [`RenderMultidrawableBatchSetGpuBuffers::token`].
+static NEXT_BATCH_SET_TOKEN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
 
 impl RenderMultidrawableBatchSetGpuBuffers {

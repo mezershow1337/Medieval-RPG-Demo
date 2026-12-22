@@ -5,6 +5,7 @@ mod render_context;
 mod render_device;
 mod wgpu_wrapper;
 
+pub use bind_group_cache::{take_bind_group_stats, BindGroupStats};
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
@@ -92,8 +93,8 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
-    // Medieval RPG patch: bind groups not requested since the last frame leave
-    // the cache.
+    // Medieval RPG patch: bind groups that aren't requested anymore leave the
+    // cache.
     bind_group_cache::flip();
 
     world.run_schedule(RenderGraph);

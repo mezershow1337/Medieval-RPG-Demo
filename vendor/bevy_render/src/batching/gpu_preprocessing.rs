@@ -1366,11 +1366,6 @@ fn stable_metadata_slots() -> bool {
     *ON.get_or_init(|| !std::env::var("MRPG_BG_CACHE").is_ok_and(|value| value.trim() == "0"))
 }
 
-/// Medieval RPG patch: how many times a batch set had to take a new metadata
-/// slot (for the log).
-pub static NEW_METADATA_SLOTS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
 /// Medieval RPG patch: the metadata slot of a batch set for this frame — the
 /// one it had last frame if it still owns it, otherwise a free or a new one.
 ///
@@ -1392,7 +1387,6 @@ fn metadata_slot(
         slot_used[slot as usize] = true;
         return slot as usize;
     }
-    NEW_METADATA_SLOTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let slot = match free_slots.pop() {
         Some(slot) => slot as usize,
         None => {

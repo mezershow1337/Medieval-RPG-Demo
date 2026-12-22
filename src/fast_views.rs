@@ -15,7 +15,8 @@
 //! `MRPG_VIEWS_CHECK=1` — таблица Bevy остаётся, и каждая проверка дальности здесь и в тенях
 //! солнца сверяется с ней; расхождения (их быть не должно) — в журнал.
 
-use bevy::camera::primitives::{Aabb, CubemapFrusta, Frustum, Sphere};
+use crate::shadow_reach::{self, lamp_views};
+use bevy::camera::primitives::{Aabb, CUBE_MAP_FACES, CubemapFrusta, Frustum, Sphere};
 use bevy::camera::visibility::{
     CubemapVisibleEntities, NoCpuCulling, NoFrustumCulling, RenderLayers, SetViewVisibility, VisibilityClass, VisibilityRange, VisibilitySystems, VisibleEntities,
     VisibleEntityRanges, VisibleMeshEntities,
@@ -245,7 +246,8 @@ fn check_views(
 }
 
 /// Тени точечных и прожекторных светов: как `check_point_light_mesh_visibility` у Bevy, только
-/// дальность LOD — на месте, от той же точки (`get_shadow_lod_origin`).
+/// дальность LOD — на месте, от той же точки (`get_shadow_lod_origin`), а в грани куба идут только
+/// меши, чья тень доходит до кадра (`shadow_reach`): за спиной у камеры огонь тени не рисует.
 #[allow(clippy::type_complexity)]
 fn check_point_lights(
     visible_point_lights: Query<&VisibleEntities>,
@@ -259,6 +261,7 @@ fn check_point_lights(
     mut origin_query: Query<Entity, With<ShadowLodOrigin>>,
     mut light_query: Query<Entity, Or<(With<PointLight>, With<SpotLight>)>>,
     positions: Query<&GlobalTransform>,
+    views: Query<(&Camera, &Frustum, &GlobalTransform, Option<&RenderLayers>), With<Camera3d>>,
     check: Option<Res<RangeCheck>>,
     table: Option<Res<VisibleEntityRanges>>,
     mut cube_queue: Local<Parallel<[Vec<Entity>; 6]>>,
@@ -295,6 +298,10 @@ fn check_point_lights(
                 }
                 let view_mask = light_mask.unwrap_or_default();
                 let light_sphere = Sphere { center: Vec3A::from(transform.translation()), radius: light.range };
+                let reach = shadow_reach::enabled().then(|| lamp_views(views.iter(), view_mask, light_sphere.center, light.range));
+                // Грани, под которыми в кадре ничего не видно, пустые.
+                let faces: [bool; 6] =
+                    std::array::from_fn(|i| reach.as_ref().is_none_or(|views| views.iter().any(|v| !v.face_misses(Vec3A::from(CUBE_MAP_FACES[i].target)))));
                 casters.par_iter_mut().for_each_init(
                     || cube_queue.borrow_local_mut(),
                     |queues, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling)| {
@@ -312,8 +319,14 @@ fn check_point_lights(
                             if !no_frustum_culling && !light_sphere.intersects_obb(aabb, &model_to_world) {
                                 return;
                             }
-                            for (frustum, list) in cubemap_frusta.iter().zip(queues.iter_mut()) {
-                                if no_frustum_culling || frustum.intersects_obb(aabb, &model_to_world, true, true) {
+                            if let Some(views) = &reach
+                                && !no_frustum_culling
+                                && views.iter().all(|v| v.misses(aabb, &model_to_world))
+                            {
+                                return;
+                            }
+                            for ((frustum, list), &seen) in cubemap_frusta.iter().zip(queues.iter_mut()).zip(&faces) {
+                                if no_frustum_culling || (seen && frustum.intersects_obb(aabb, &model_to_world, true, true)) {
                                     view_visibility.set_visible();
                                     list.push(entity);
                                 }

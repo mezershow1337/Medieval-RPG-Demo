@@ -1,8 +1,8 @@
 //! Ступени упрощения мелочи уровня для дали (см. `level::build_decor_meshes`). У клетки мелочи
 //! есть полная геометрия и одна-две упрощённые копии с допуском `error` (на столько метров
 //! поверхность, нормали и развёртка могут отойти от исходных). Какая ступень видна, решает
-//! расстояние от камеры до середины клетки: ступень включается там, где её допуск у ближней
-//! точки клетки меньше полпикселя при текущих угле обзора и высоте кадра. Так подмена не видна,
+//! расстояние от камеры до ближней точки рамки клетки: ступень включается там, где её допуск
+//! меньше полпикселя при текущих угле обзора и высоте кадра. Так подмена не видна,
 //! а вдали видеокарта не тратит время на треугольники мельче пикселя (у каждого такого
 //! треугольника она красит четыре пикселя ради одного).
 //!
@@ -29,34 +29,35 @@ pub struct DetailLod {
     meshes: Vec<Option<Handle<Mesh>>>,
     /// Допуски ступеней 1.., м, по возрастанию.
     errors: Vec<f32>,
-    /// Половина диагонали рамки клетки, м: ближняя точка клетки ближе середины на столько.
-    radius: f32,
+    /// Докуда клетка тянется по осям от начала координат меша (оно около середины клетки), м.
+    half: Vec3A,
 }
 
 impl DetailLod {
     /// `full` — полная геометрия, `steps` — (допуск, меш) упрощённых копий по возрастанию допуска.
-    pub fn new(full: Handle<Mesh>, steps: Vec<(f32, Option<Handle<Mesh>>)>, radius: f32) -> Self {
+    pub fn new(full: Handle<Mesh>, steps: Vec<(f32, Option<Handle<Mesh>>)>, half: Vec3) -> Self {
         let mut meshes = vec![Some(full)];
         let mut errors = Vec::with_capacity(steps.len());
         for (e, m) in steps {
             errors.push(e);
             meshes.push(m);
         }
-        DetailLod { meshes, errors, radius }
+        DetailLod { meshes, errors, half: half.into() }
     }
 
-    /// Ступень на расстоянии `d` (м) от середины клетки, если пиксель кадра виден под углом
-    /// `px` (рад): последняя, чей допуск у ближней точки клетки не больше [`MAX_PX`] пикселя.
+    /// Расстояние от глаза до ближней точки рамки клетки; `to_eye` — от начала координат меша к
+    /// глазу.
+    fn nearest(&self, to_eye: Vec3A) -> f32 {
+        (to_eye.abs() - self.half).max(Vec3A::ZERO).length()
+    }
+
+    /// Ступень, если ближняя точка клетки в `d` м от глаза, а пиксель кадра виден под углом `px`
+    /// (рад): последняя, чей допуск там не больше [`MAX_PX`] пикселя.
     pub fn level_at(&self, d: f32, px: f32) -> usize {
         if let Some(f) = forced() {
             return (f as usize).min(self.errors.len());
         }
-        self.errors.iter().take_while(|&&e| d >= self.start(e, px)).count()
-    }
-
-    /// Расстояние до середины клетки, с которого видна ступень с допуском `e`.
-    fn start(&self, e: f32, px: f32) -> f32 {
-        e / (MAX_PX * px) + self.radius
+        self.errors.iter().take_while(|&&e| d * MAX_PX * px >= e).count()
     }
 }
 
@@ -98,7 +99,7 @@ fn apply_detail_lod(cameras: Query<(&Camera, &Projection, &GlobalTransform), Wit
     }
     lods.par_iter_mut().for_each(|(lod, transform, mut mesh, mut visibility)| {
         let at = transform.translation_vec3a();
-        let d = eyes.iter().map(|e| e.distance(at)).fold(f32::INFINITY, f32::min);
+        let d = eyes.iter().map(|e| lod.nearest(*e - at)).fold(f32::INFINITY, f32::min);
         match &lod.meshes[lod.level_at(d, px)] {
             Some(h) => {
                 if mesh.0 != *h {
@@ -127,7 +128,7 @@ mod tests {
     #[test]
     fn error_below_half_pixel_and_steps_in_order() {
         let px = px_1080();
-        let lod = DetailLod::new(Handle::default(), vec![(0.02, Some(Handle::default())), (0.08, None)], 11.0);
+        let lod = DetailLod::new(Handle::default(), vec![(0.02, Some(Handle::default())), (0.08, None)], Vec3::splat(8.0));
         let mut last = 0;
         for d in (0..4000).map(|i| i as f32 * 0.25) {
             let level = lod.level_at(d, px);
@@ -135,15 +136,27 @@ mod tests {
             last = level;
             if level > 0 {
                 let e = lod.errors[level - 1];
-                let nearest = d - lod.radius;
-                assert!(e / nearest <= MAX_PX * px * 1.0001, "ступень {level} на {d} м: {:.2} пикс.", e / nearest / px);
+                assert!(e / d <= MAX_PX * px * 1.0001, "ступень {level} на {d} м: {:.2} пикс.", e / d / px);
             }
         }
         assert_eq!(last, 2);
-        // 1080 строк, обзор 80°: ступень 2 см — с ~37 м, 8 см — с ~114 м.
+        // 1080 строк, обзор 80°: ступень 2 см — с ~26 м до ближней точки клетки, 8 см — с ~103 м.
         let first = |level: usize| (0..40000).map(|i| i as f32 * 0.025).find(|&d| lod.level_at(d, px) >= level).unwrap();
-        assert!((first(1) - 36.8).abs() < 0.5, "ступень 1 с {} м", first(1));
-        assert!((first(2) - 114.0).abs() < 1.0, "ступень 2 с {} м", first(2));
+        assert!((first(1) - 25.7).abs() < 0.5, "ступень 1 с {} м", first(1));
+        assert!((first(2) - 103.0).abs() < 1.0, "ступень 2 с {} м", first(2));
+    }
+
+    /// Расстояние — до ближней точки рамки: внутри неё 0, сбоку — по одной оси, от угла — по всем.
+    #[test]
+    fn distance_is_to_the_nearest_point_of_the_box() {
+        let lod = DetailLod::new(Handle::default(), Vec::new(), Vec3::new(16.0, 4.0, 2.0));
+        for (eye, d) in [
+            (Vec3A::new(10.0, -3.0, 1.0), 0.0),
+            (Vec3A::new(-26.0, 3.0, 0.0), 10.0),
+            (Vec3A::new(19.0, 8.0, 14.0), 13.0),
+        ] {
+            assert!((lod.nearest(eye) - d).abs() < 1e-4, "{eye}: {}", lod.nearest(eye));
+        }
     }
 
     /// Пропущенная ступень (копия вышла не легче предыдущей) не ломает порядок: с одной копией
@@ -151,9 +164,9 @@ mod tests {
     #[test]
     fn single_step_switches_at_its_own_error() {
         let px = px_1080();
-        let lod = DetailLod::new(Handle::default(), vec![(0.08, Some(Handle::default()))], 11.0);
-        assert_eq!(lod.level_at(113.0, px), 0);
-        assert_eq!(lod.level_at(115.0, px), 1);
+        let lod = DetailLod::new(Handle::default(), vec![(0.08, Some(Handle::default()))], Vec3::splat(8.0));
+        assert_eq!(lod.level_at(102.0, px), 0);
+        assert_eq!(lod.level_at(104.0, px), 1);
         assert_eq!(lod.level_at(5000.0, px), 1);
     }
 }

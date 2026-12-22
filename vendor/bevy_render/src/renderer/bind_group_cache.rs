@@ -10,8 +10,10 @@
 //! The key holds clones of the bound resources, so they stay alive while the
 //! entry exists and their identities can't be taken by new resources. The
 //! layout is keyed by its [`BindGroupLayoutId`], which is never reused either.
-//! Entries that aren't requested for a frame are dropped: [`flip`] runs once
-//! per frame.
+//! Entries that aren't requested for [`KEEP_FRAMES`] frames are dropped:
+//! [`flip`] runs once per frame. One frame isn't enough, because the per-phase
+//! buffers of the GPU preprocessing come in two sets that take turns every
+//! frame (`collect_buffers_for_phase`).
 //!
 //! `MRPG_BG_CACHE=0` turns the cache off, for measurements.
 
@@ -40,42 +42,43 @@ pub(crate) struct Key {
     entries: Vec<(u32, Bound)>,
 }
 
+/// How many frames an entry lives without being requested.
+const KEEP_FRAMES: u64 = 4;
+
+struct Entry {
+    bind_group: BindGroup,
+    /// The frame it was last requested in.
+    last_used: u64,
+}
+
+/// How well the cache works, in total since the last [`take_bind_group_stats`].
+#[derive(Default)]
+pub struct BindGroupStats {
+    /// The number of frames in these totals.
+    pub frames: u64,
+    /// Bind groups that were reused.
+    pub reused: u64,
+    /// Bind groups that had to be created, by label.
+    pub created: HashMap<String, u64>,
+}
+
 #[derive(Default)]
 struct Cache {
-    /// Requested since the last [`flip`].
-    current: HashMap<Key, BindGroup>,
-    /// Requested in the frame before; dropped at the next [`flip`] unless
-    /// requested again.
-    previous: HashMap<Key, BindGroup>,
+    entries: HashMap<Key, Entry>,
+    /// The current frame, advanced by [`flip`].
+    frame: u64,
+    stats: BindGroupStats,
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
-/// For the log: hits, misses by label, bind groups the cache can't handle.
-#[derive(Default)]
-struct Stats {
-    hits: u64,
-    misses: HashMap<String, u64>,
-    skipped: u64,
-    /// Frames since the last log line.
-    frames: u64,
-}
-
-/// All frames so far: with `MRPG_PERF=1` the log line comes at frames 10 and
-/// 30, then every 600.
-static FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-static STATS: Mutex<Option<Stats>> = Mutex::new(None);
-
-/// Counts a request (for the log, once every 600 frames).
-pub(crate) fn count(label: Option<&str>, hit: Option<bool>) {
-    let mut guard = STATS.lock().unwrap();
-    let stats = guard.get_or_insert_with(Stats::default);
-    match hit {
-        Some(true) => stats.hits += 1,
-        Some(false) => *stats.misses.entry(label.unwrap_or("?").to_owned()).or_default() += 1,
-        None => stats.skipped += 1,
-    }
+/// Returns the totals collected so far and starts over.
+pub fn take_bind_group_stats() -> BindGroupStats {
+    let mut guard = CACHE.lock().unwrap();
+    guard
+        .as_mut()
+        .map(|cache| core::mem::take(&mut cache.stats))
+        .unwrap_or_default()
 }
 
 fn enabled() -> bool {
@@ -123,65 +126,47 @@ pub(crate) fn key(layout: BindGroupLayoutId, entries: &[BindGroupEntry]) -> Opti
 pub(crate) fn get(key: &Key) -> Option<BindGroup> {
     let mut guard = CACHE.lock().unwrap();
     let cache = guard.get_or_insert_with(Cache::default);
-    if let Some(bind_group) = cache.current.get(key) {
-        return Some(bind_group.clone());
-    }
-    let (key, bind_group) = cache.previous.remove_entry(key)?;
-    cache.current.insert(key, bind_group.clone());
-    Some(bind_group)
+    let entry = cache.entries.get_mut(key)?;
+    entry.last_used = cache.frame;
+    cache.stats.reused += 1;
+    Some(entry.bind_group.clone())
 }
 
-/// Remembers a newly made bind group.
-pub(crate) fn insert(key: Key, bind_group: &BindGroup) {
+/// Remembers a newly made bind group (`key` is `None` if the cache can't
+/// handle it: then it's only counted).
+pub(crate) fn insert(key: Option<Key>, bind_group: &BindGroup, label: Option<&str>) {
     let mut guard = CACHE.lock().unwrap();
-    guard
-        .get_or_insert_with(Cache::default)
-        .current
-        .insert(key, bind_group.clone());
+    let cache = guard.get_or_insert_with(Cache::default);
+    *cache
+        .stats
+        .created
+        .entry_ref(label.unwrap_or("?"))
+        .or_default() += 1;
+    if let Some(key) = key {
+        let entry = Entry {
+            bind_group: bind_group.clone(),
+            last_used: cache.frame,
+        };
+        cache.entries.insert(key, entry);
+    }
 }
 
-/// Called once per frame: drops the entries that weren't requested since the
-/// previous call.
+/// Called once per frame: drops the entries that weren't requested for
+/// [`KEEP_FRAMES`] frames.
 pub(crate) fn flip() {
-    {
-        let mut guard = STATS.lock().unwrap();
-        let stats = guard.get_or_insert_with(Stats::default);
-        stats.frames += 1;
-        let total = FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-        static LOG: OnceLock<bool> = OnceLock::new();
-        let log = *LOG.get_or_init(|| std::env::var_os("MRPG_PERF").is_some_and(|value| value != "0"));
-        if log && (matches!(total, 10 | 30) || total % 600 == 0) {
-            let frames = stats.frames as f64;
-            let mut misses: Vec<_> = stats.misses.iter().collect();
-            misses.sort_by_key(|(_, count)| core::cmp::Reverse(**count));
-            let total: u64 = misses.iter().map(|(_, count)| **count).sum();
-            let top: Vec<String> = misses
-                .iter()
-                .take(8)
-                .map(|(label, count)| format!("{label} {:.1}", **count as f64 / frames))
-                .collect();
-            use core::sync::atomic::Ordering::Relaxed;
-            let sets = crate::render_phase::NEXT_BATCH_SET_TOKEN.load(Relaxed);
-            let slots = crate::batching::gpu_preprocessing::NEW_METADATA_SLOTS.load(Relaxed);
-            bevy_log::info!(
-                "Кэш групп привязок за кадр: попаданий {:.1}, новых {:.1}, мимо кэша {:.1}; новые: {}; групп мешей создано всего {}, новых мест данных всего {}",
-                stats.hits as f64 / frames,
-                total as f64 / frames,
-                stats.skipped as f64 / frames,
-                top.join(", "),
-                sets - 1,
-                slots
-            );
-            *stats = Stats::default();
-        }
-    }
-    let stale = {
+    // Dropped after the lock is released.
+    let stale: Vec<_> = {
         let mut guard = CACHE.lock().unwrap();
         let Some(cache) = guard.as_mut() else {
             return;
         };
-        let current = core::mem::take(&mut cache.current);
-        core::mem::replace(&mut cache.previous, current)
+        cache.stats.frames += 1;
+        cache.frame += 1;
+        let frame = cache.frame;
+        cache
+            .entries
+            .extract_if(|_, entry| frame - entry.last_used > KEEP_FRAMES)
+            .collect()
     };
     drop(stale);
 }

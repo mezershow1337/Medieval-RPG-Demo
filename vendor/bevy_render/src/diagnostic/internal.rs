@@ -8,7 +8,7 @@ use std::thread::{self, ThreadId};
 use bevy_diagnostic::{Diagnostic, DiagnosticMeasurement, DiagnosticPath, DiagnosticsStore};
 use bevy_ecs::resource::Resource;
 use bevy_ecs::system::{Res, ResMut};
-use bevy_platform::time::Instant;
+use bevy_platform::{collections::HashMap, time::Instant};
 use std::sync::Mutex;
 use wgpu::{
     Buffer, BufferDescriptor, BufferSize, BufferSlice, BufferUsages, CommandEncoder, ComputePass,
@@ -91,7 +91,9 @@ impl DiagnosticsRecorder {
         while idx < internal.submitted_frames.len() {
             let timestamp = internal.timestamp_period_ns;
             if internal.submitted_frames[idx].run_mapped_callback(timestamp) {
-                let removed = internal.submitted_frames.swap_remove(idx);
+                // Medieval RPG patch: `remove`, not `swap_remove`, so that the
+                // frames are read in order (`GpuTimeline` compares neighbors).
+                let removed = internal.submitted_frames.remove(idx);
                 internal.finished_frames.push(removed);
             } else {
                 idx += 1;
@@ -569,6 +571,48 @@ impl FrameData {
         });
     }
 
+    /// Medieval RPG patch: adds this frame to the [`GpuTimeline`].
+    fn add_to_timeline(&self, timestamps: &[u64], timestamp_period_ns: f32) {
+        let mut spans: Vec<_> = self
+            .closed_spans
+            .iter()
+            .filter(|span| span.path_range.len() == 1)
+            .filter_map(|span| {
+                Some((
+                    timestamps[span.begin_timestamp_index? as usize],
+                    timestamps[span.end_timestamp_index? as usize],
+                    &*self.path_components[span.path_range.start],
+                ))
+            })
+            .collect();
+        spans.sort_by_key(|&(begin, ..)| begin);
+        let Some(&(first, _, mut last_name)) = spans.first() else {
+            return;
+        };
+
+        let ms = |ticks: u64| ticks as f64 * timestamp_period_ns as f64 / 1e6;
+        let mut guard = GPU_TIMELINE.lock().unwrap();
+        let (timeline, previous_end) = guard.get_or_insert_with(Default::default);
+        let mut last = first;
+        for (begin, end, name) in spans {
+            if begin > last {
+                *timeline
+                    .gaps
+                    .entry((last_name.to_owned(), name.to_owned()))
+                    .or_default() += ms(begin - last);
+            }
+            if end > last {
+                (last, last_name) = (end, name);
+            }
+        }
+        timeline.frames += 1;
+        timeline.frame_ms += ms(last - first);
+        if *previous_end != 0 {
+            timeline.between_ms += ms(first.saturating_sub(*previous_end));
+        }
+        *previous_end = last;
+    }
+
     // returns true if the frame is considered finished, false otherwise
     fn run_mapped_callback(&mut self, timestamp_period_ns: f32) -> bool {
         let Some(read_buffer) = &self.read_buffer else {
@@ -678,6 +722,9 @@ impl FrameData {
             }
         }
 
+        sum_repeated_spans(&mut diagnostics);
+        self.add_to_timeline(&timestamps, timestamp_period_ns);
+
         for (buffer, diagnostic_path, is_f32) in self.value_buffers.drain(..) {
             let buffer = buffer.get_mapped_range(..).unwrap();
             diagnostics.push(RenderDiagnostic {
@@ -701,6 +748,51 @@ impl FrameData {
 
         true
     }
+}
+
+/// Medieval RPG patch: where the GPU time goes besides the timed spans, in
+/// total since the last [`take_gpu_timeline`].
+#[derive(Default)]
+pub struct GpuTimeline {
+    /// The number of frames in these totals.
+    pub frames: u32,
+    /// From the first timestamp of a frame to its last one, in ms.
+    pub frame_ms: f64,
+    /// From the last timestamp of a frame to the first one of the next frame,
+    /// in ms: uploads, presentation and waiting for the CPU.
+    pub between_ms: f64,
+    /// The time outside of all spans, in ms, by the spans before and after it.
+    pub gaps: HashMap<(String, String), f64>,
+}
+
+/// The totals and the last timestamp of the previous frame.
+static GPU_TIMELINE: Mutex<Option<(GpuTimeline, u64)>> = Mutex::new(None);
+
+/// Returns the totals collected so far and starts over.
+pub fn take_gpu_timeline() -> GpuTimeline {
+    let mut guard = GPU_TIMELINE.lock().unwrap();
+    guard
+        .as_mut()
+        .map(|(timeline, _)| core::mem::take(timeline))
+        .unwrap_or_default()
+}
+
+/// Medieval RPG patch: a span can run several times per frame (the early and
+/// the late shadow pass, a pass of every camera). As separate measurements they
+/// would be averaged, which hides most of their cost, so they are added up.
+fn sum_repeated_spans(diagnostics: &mut Vec<RenderDiagnostic>) {
+    let mut first: HashMap<DiagnosticPath, usize> = HashMap::default();
+    let mut unique: Vec<RenderDiagnostic> = Vec::with_capacity(diagnostics.len());
+    for diagnostic in diagnostics.drain(..) {
+        match first.get(&diagnostic.path) {
+            Some(&index) => unique[index].value += diagnostic.value,
+            None => {
+                first.insert(diagnostic.path.clone(), unique.len());
+                unique.push(diagnostic);
+            }
+        }
+    }
+    *diagnostics = unique;
 }
 
 /// Resource which stores render diagnostics of the most recent frame.

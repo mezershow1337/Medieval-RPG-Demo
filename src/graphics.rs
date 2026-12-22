@@ -444,6 +444,12 @@ impl Plugin for GraphicsPlugin {
         let roads = crate::level::roads::road_images();
         let (atlas, index) = (images.add(roads.atlas), images.add(roads.index));
         let _ = ROAD_TEXTURES.set((atlas, index, roads.params));
+        // Шум поверхностей — готовой картинкой. Читается сэмплером фото (повтор и мипы), поэтому
+        // только вместе с ними; `MRPG_SURF_NOISE=0` — считать в шейдере, как раньше (для замеров).
+        let in_shader = std::env::var("MRPG_SURF_NOISE").is_ok_and(|v| v.trim() == "0");
+        if surface_textures().is_some() && !in_shader {
+            let _ = SURFACE_NOISE.set(images.add(crate::surface_noise::noise_image()));
+        }
     }
 }
 
@@ -965,11 +971,18 @@ pub fn variant_layers(base: u32) -> [u32; 2] {
 static SURFACE_TEXTURES: std::sync::OnceLock<Option<(Handle<Image>, Handle<Image>)>> = std::sync::OnceLock::new();
 /// Карта дорог для шейдера земли: атлас, карта плиток, параметры (см. `level::roads`).
 static ROAD_TEXTURES: std::sync::OnceLock<(Handle<Image>, Handle<Image>, [Vec4; 2])> = std::sync::OnceLock::new();
+/// Картинка шума для шейдера поверхностей (`surface_noise.rs`).
+static SURFACE_NOISE: std::sync::OnceLock<Handle<Image>> = std::sync::OnceLock::new();
 /// Каких слоёв не нашлось (или они битые): их место в массиве пустое.
 static MISSING_LAYERS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
 fn surface_textures() -> Option<&'static (Handle<Image>, Handle<Image>)> {
     SURFACE_TEXTURES.get().and_then(|t| t.as_ref())
+}
+
+/// Картинка шума поверхностей, если она есть.
+pub(crate) fn surface_noise() -> Option<Handle<Image>> {
+    SURFACE_NOISE.get().cloned()
 }
 
 fn photo_layer_ok(l: u32) -> bool {
@@ -1309,7 +1322,8 @@ pub struct SunLight;
 #[derive(Component)]
 pub struct HazeVolume;
 
-const SKY_RADIUS: f32 = 900.0;
+/// Радиус сферы неба, больше которого она не бывает (м).
+pub const SKY_RADIUS: f32 = 900.0;
 
 /// На каком расстоянии от камеры стоит сфера неба (м).
 pub fn sky_dome_radius(settings: &crate::settings::Settings) -> f32 {

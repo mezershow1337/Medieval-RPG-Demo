@@ -163,19 +163,15 @@ impl RenderDevice {
         if let Some(key) = &key
             && let Some(bind_group) = super::bind_group_cache::get(key)
         {
-            super::bind_group_cache::count(label, Some(true));
             return bind_group;
         }
-        super::bind_group_cache::count(label, key.as_ref().map(|_| false));
         let wgpu_bind_group = self.device.create_bind_group(&BindGroupDescriptor {
             label,
             layout,
             entries,
         });
         let bind_group = BindGroup::from(wgpu_bind_group);
-        if let Some(key) = key {
-            super::bind_group_cache::insert(key, &bind_group);
-        }
+        super::bind_group_cache::insert(key, &bind_group, label);
         bind_group
     }
 

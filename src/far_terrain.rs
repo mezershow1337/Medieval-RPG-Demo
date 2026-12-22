@@ -23,7 +23,8 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::{Aabb, Frustum};
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::light::NotShadowCaster;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::math::Vec3A;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future};
 use std::collections::{HashMap, HashSet};
@@ -159,6 +160,8 @@ struct Built {
     entity: Option<Entity>,
     /// Нижняя и верхняя высота участка (для отсечения за краем кадра).
     span: (f32, f32),
+    /// Рамка того, что рисуется (для отсева закрытого на видеокарте).
+    drawn: Aabb,
 }
 
 #[derive(Resource, Default)]
@@ -286,10 +289,10 @@ fn drive(
     let mut done = Vec::new();
     for (k, m) in ready {
         state.tasks.remove(&k);
-        let span = height_span(&m);
+        let (span, drawn) = (height_span(&m), drawn_box(&m, k.spacing()));
         let h = meshes.add(m);
         // Замена участку по прежнему куполу: старый меш долой, новый ставится ниже в этом же кадре.
-        if let Some(old) = state.built.insert(k, Built { mesh: h, entity: None, span }) {
+        if let Some(old) = state.built.insert(k, Built { mesh: h, entity: None, span, drawn }) {
             if let Some(e) = old.entity {
                 commands.entity(e).despawn();
             }
@@ -354,7 +357,16 @@ fn drive(
         }
         let c = k.center();
         let mat = if k.level < photo_levels { photo.clone() } else { plain.clone() };
-        let mut e = commands.spawn((Mesh3d(b.mesh.clone()), MeshMaterial3d(mat), Transform::from_xyz(c.x, 0.0, c.y), NoFrustumCulling, FarChunk(k, b.span), Name::new("Дальняя земля")));
+        let mut e = commands.spawn((
+            Mesh3d(b.mesh.clone()),
+            MeshMaterial3d(mat),
+            Transform::from_xyz(c.x, 0.0, c.y),
+            // Краем кадра не режется (`cull`), а закрытое — по рамке и расстоянию (bevy_shaders.rs).
+            NoFrustumCulling,
+            b.drawn,
+            FarChunk(k, b.span),
+            Name::new("Дальняя земля"),
+        ));
         if k.level >= shadow_levels {
             e.insert(NotShadowCaster);
         }
@@ -415,10 +427,68 @@ fn chunk_in_view(frustum: &Frustum, k: Key, (lo, hi): (f32, f32)) -> bool {
 }
 
 
+/// Участок для проверки видимости (`level::view_census`): имя, сдвиг меша и его постройка — меш,
+/// каким его рисует surface_vertex.wesl, и его рамка.
+#[cfg(test)]
+pub type ViewChunk = (String, Vec3, Box<dyn Fn() -> (Mesh, Aabb) + Send + Sync>);
+
+/// Участки, которые рисовались бы из `eye` (высокие настройки).
+#[cfg(test)]
+pub fn view_chunks(eye: Vec3, dome: f32) -> Vec<ViewChunk> {
+    let mut keys = Vec::new();
+    select(eye, dome, (FAR_RADIUS, SPLIT), &mut keys);
+    let chunk = |k: Key| -> ViewChunk {
+        let c = k.center();
+        let at = Vec3::new(c.x, 0.0, c.y);
+        let build = move || {
+            let mut m = chunk_mesh(k, SPLIT, dome);
+            let drawn = drawn_box(&m, k.spacing());
+            let Some(VertexAttributeValues::Float32x4(col)) = m.remove_attribute(Mesh::ATTRIBUTE_COLOR) else { panic!("нет сдвига узлов") };
+            let Some(VertexAttributeValues::Float32x3(pos)) = m.attribute_mut(Mesh::ATTRIBUTE_POSITION) else { panic!("нет узлов") };
+            let r = map_rect();
+            for (p, c) in pos.iter_mut().zip(&col) {
+                let w = Vec3::from(*p) + at;
+                let d = w.distance(eye);
+                let range = c[1] * k.spacing() * 128.0;
+                let t = ((d / range - 0.6) / 0.25).clamp(0.0, 1.0);
+                p[1] += c[0] * t * t * (3.0 - 2.0 * t);
+                if w.x > r.x - 3.0 && w.x < r.y + 3.0 && w.z > r.z - 3.0 && w.z < r.w + 3.0 && d < dome + 3.0 {
+                    p[1] -= 0.3 + 0.15 * k.spacing();
+                }
+            }
+            (m, drawn)
+        };
+        (format!("уровень {}", k.level), at, Box::new(build))
+    };
+    keys.into_iter().map(chunk).collect()
+}
+
+/// Спрятана ли точка дальней земли под старой картой (ближе купола неба), как `far_hidden` в
+/// surface_vertex.wesl.
+#[cfg(test)]
+pub fn sunk(w: Vec3, eye: Vec3, dome: f32) -> bool {
+    let r = map_rect();
+    w.x > r.x && w.x < r.y && w.z > r.z && w.z < r.w && w.distance(eye) < dome
+}
+
 /// Нижняя и верхняя высота вершин меша (юбки участка — тоже).
 fn height_span(m: &Mesh) -> (f32, f32) {
-    let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { return (-1.0e4, 1.0e4) };
+    let Some(VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { return (-1.0e4, 1.0e4) };
     p.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v[1]), hi.max(v[1])))
+}
+
+/// Рамка участка в осях меша: высоты узлов вместе с их сдвигом к грубой сетке (x цвета вершины) и
+/// опусканием у края старой карты (surface_vertex.wesl). Ушедшее глубоко под старую карту не в
+/// счёт: его закрывает её земля.
+fn drawn_box(m: &Mesh, cell: f32) -> Aabb {
+    let (Some(VertexAttributeValues::Float32x3(pos)), Some(VertexAttributeValues::Float32x4(col))) = (m.attribute(Mesh::ATTRIBUTE_POSITION), m.attribute(Mesh::ATTRIBUTE_COLOR)) else {
+        return Aabb { center: Vec3A::ZERO, half_extents: Vec3A::INFINITY };
+    };
+    let (lo, hi) = pos.iter().zip(col).fold((Vec3::MAX, Vec3::MIN), |(lo, hi), (p, c)| {
+        let p = Vec3::from(*p);
+        (lo.min(p + Vec3::Y * c[0].min(0.0)), hi.max(p + Vec3::Y * c[0].max(0.0)))
+    });
+    Aabb::from_min_max(lo - Vec3::Y * (0.3 + 0.15 * cell), hi)
 }
 
 /// `MRPG_FAR=0` выключает дальнюю землю (сравнить с прежней панорамой).

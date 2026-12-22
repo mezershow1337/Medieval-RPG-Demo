@@ -25,6 +25,8 @@ pub use terrain::{CITY_RING, WORLD_HALF};
 mod terrain;
 pub mod roads;
 #[cfg(test)]
+mod view_census;
+#[cfg(test)]
 mod zfight;
 
 pub use places::*;
@@ -1784,14 +1786,19 @@ pub fn npc_spawn_hints() -> Vec<Vec3> {
 }
 
 /// Предметы меньше этого (по большей стороне рамки), м, — «мелочь»: делится по клеткам
-/// [`DetailSplit::cell`]. Стены, крыши, полы, земля — крупнее и остаются целыми участками.
+/// [`DetailSplit::cell`]. Стены, крыши и полы — крупнее, они — по клеткам [`SHELL_CELL`].
 const SHELL_MIN: f32 = 4.0;
+/// Сторона клетки для крупного, м: каждый предмет целиком в клетке своей середины.
+const SHELL_CELL: f32 = 32.0;
 
-/// Как делить мелочь уровня на меши (переменные окружения — для замеров на ПК).
+/// Как делить уровень на меши (переменные окружения — для замеров на ПК).
 #[derive(Clone, Copy, Debug)]
 struct DetailSplit {
     /// Сторона клетки, м (`MRPG_DETAIL_CELL`, по умолчанию 16; 0 — не делить, как раньше).
     cell: Option<f32>,
+    /// Крупное — тоже по клеткам, [`SHELL_CELL`] (`MRPG_SHELL_CELL=0` — целыми участками и без
+    /// копий для дали, как раньше).
+    shell: bool,
     /// `MRPG_NOCPUCULL=1`: клетки мелочи отсекает только видеокарта (без проверок на процессоре).
     no_cpu_culling: bool,
     /// Упрощённые копии клеток для дали (`MRPG_LOD=0` — без них, как раньше), см. `detail_lod`.
@@ -1806,9 +1813,9 @@ impl DetailSplit {
             None => Some(16.0),
         };
         let no_cpu_culling = std::env::var("MRPG_NOCPUCULL").is_ok_and(|v| v.trim() == "1");
-        let lod = cell.is_some() && !std::env::var("MRPG_LOD").is_ok_and(|v| v.trim() == "0");
-        let s = DetailSplit { cell, no_cpu_culling, lod };
-        info!("Мелочь уровня: клетки {:?} м, отсечение только видеокартой: {}, упрощение вдали: {}", s.cell, s.no_cpu_culling, s.lod);
+        let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
+        let s = DetailSplit { cell, shell: !off("MRPG_SHELL_CELL"), no_cpu_culling, lod: cell.is_some() && !off("MRPG_LOD") };
+        info!("Уровень по клеткам: {s:?}");
         s
     }
 }
@@ -1816,45 +1823,47 @@ impl DetailSplit {
 /// Готовый к отправке в видеокарту меш декора.
 struct DecorMesh {
     mat: Mat,
-    /// Начало координат меша в мире (у клеток мелочи — середина клетки, у остального — ноль).
+    /// Начало координат меша в мире (у клеток — около середины рамки, у целых участков — ноль).
     origin: Vec3,
     mesh: Mesh,
-    /// Клетка мелочи (а не целый участок).
-    detail: bool,
+    /// Клетка (а не целый участок).
+    cell: bool,
     /// Упрощённые копии клетки для дали по возрастанию допуска: (допуск, м; меш — `None`, если
-    /// вся мелочь клетки мельче допуска и дальше клетка не видна).
+    /// всё в клетке мельче допуска и дальше клетка не видна).
     lods: Vec<(f32, Option<Mesh>)>,
-    /// Половина диагонали рамки клетки, м (для выбора ступени, см. `detail_lod`).
-    radius: f32,
+    /// Докуда от начала координат тянется клетка по осям, м (для выбора ступени, см. `detail_lod`).
+    half: Vec3,
 }
 
-/// Допуски ступеней упрощения мелочи для дали, м: ступень 1 — из полной геометрии, ступень 2 —
-/// из ступени 1 с остатком допуска. Ступень с допуском `e` видна только там, где `e` меньше
-/// полпикселя (`detail_lod`): при 1080 строках и обзоре 80° — с ~37 и ~114 м.
-const LOD_ERRORS: [f32; 2] = [0.02, 0.08];
+/// Допуски ступеней упрощения клеток для дали, м: первая — из полной геометрии, каждая следующая —
+/// из предыдущей с остатком допуска. Ступень с допуском `e` видна только там, где `e` меньше
+/// полпикселя (`detail_lod`): при 1080 строках и обзоре 80° — с ~26, ~103, ~257 и ~643 м.
+const LOD_ERRORS: [f32; 4] = [0.02, 0.08, 0.2, 0.5];
+/// Допуск нормали у упрощённой земли (длина разности единичных векторов), 0,01 ≈ 0,6°.
+const GROUND_NORMAL_DEV: f32 = 0.01;
 /// Клетки мельче (в треугольниках) не упрощаем: выигрыша почти нет, а мешей и памяти больше.
-const LOD_MIN_TRIS: usize = 500;
+const LOD_MIN_TRIS: usize = 60;
 /// Ступень берётся, только если в ней не больше 3/4 треугольников предыдущей.
 const LOD_KEEP: f32 = 0.75;
 
-/// Меши декора по кускам «материал × участок 64 м». С `cell` каждый кусок делится: крупное
-/// (стены, крыши, полы — предметы от [`SHELL_MIN`]) остаётся одним мешем участка, а мелочь
+/// Меши декора по кускам «материал × участок 64 м». С `cell` каждый кусок делится: мелочь
 /// (утварь, мебель, товары, снопы — 19 из 20 млн треугольников города) раскладывается по клеткам
-/// `cell` × `cell` м (мелочь одного материала из соседних участков, попавшая в одну клетку, —
-/// в один меш). Тогда тень факела, каскад солнца и камера рисуют только клетки, которые
-/// задевают, а не весь участок 64 × 64 м. Каждый предмет целиком в одной клетке, его вершины,
-/// нормали, UV и варианты текстур те же — картинка не меняется. Работа идёт на всех ядрах.
-fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, cell: Option<f32>, lod: bool) -> Vec<DecorMesh> {
+/// `cell` × `cell` м, крупное (стены, крыши, полы — предметы от [`SHELL_MIN`]) — по клеткам
+/// [`SHELL_CELL`] (предметы одного материала из соседних участков, попавшие в одну клетку, — в
+/// один меш). Тогда тень факела, каскад солнца и камера рисуют только клетки, которые задевают,
+/// а не весь участок 64 × 64 м. Каждый предмет целиком в одной клетке, его вершины, нормали, UV
+/// и варианты текстур те же — картинка не меняется. Работа идёт на всех ядрах.
+fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, how: DetailSplit) -> Vec<DecorMesh> {
     let t0 = std::time::Instant::now();
     let pieces = decor.len();
-    // Оболочка — готовые меши; мелочь — по клеткам, ещё не собранная.
-    let split = par_map(decor, |((mat, chunk), mb)| split_piece(mat, chunk, mb, cell));
+    // Неделимые куски — готовые меши; остальное — по клеткам, ещё не собранное.
+    let split = par_map(decor, |((mat, chunk), mb)| split_piece(mat, chunk, mb, how));
     let mut out = Vec::new();
-    let mut cells: std::collections::BTreeMap<(Mat, i32, i32), MeshBuilder> = std::collections::BTreeMap::new();
-    for (shell, details) in split {
-        out.extend(shell);
-        for ((mat, cx, cz), mb) in details {
-            match cells.entry((mat, cx, cz)) {
+    let mut cells: std::collections::BTreeMap<CellKey, MeshBuilder> = std::collections::BTreeMap::new();
+    for (whole, parts) in split {
+        out.extend(whole);
+        for (key, mb) in parts {
+            match cells.entry(key) {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(mb);
                 }
@@ -1866,35 +1875,48 @@ fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, cell: Option<f32>
             }
         }
     }
-    let detail = cells.len();
-    let shells = out.len();
-    out.extend(par_map(cells.into_iter().collect(), |((mat, _, _), mb)| detail_cell(mat, mb, lod)));
-    let steps: usize = out[shells..].iter().map(|m| m.lods.iter().filter(|(_, l)| l.is_some()).count()).sum();
-    info!("Меши декора: {} кусков → {} мешей (из них клеток мелочи {}, упрощённых копий {}), {:.2} с", pieces, out.len(), detail, steps, t0.elapsed().as_secs_f32());
+    let shells = cells.keys().filter(|k| k.1).count();
+    let details = cells.len() - shells;
+    out.extend(par_map(cells.into_iter().collect(), |((mat, shell, _, _), mb)| level_cell(mat, shell, mb, how.lod)));
+    let steps: usize = out.iter().map(|m| m.lods.iter().filter(|(_, l)| l.is_some()).count()).sum();
+    info!(
+        "Меши декора: {pieces} кусков → {} мешей (клеток крупного {shells}, мелочи {details}, упрощённых копий {steps}), {:.2} с",
+        out.len(),
+        t0.elapsed().as_secs_f32()
+    );
     out
 }
 
-/// Клетка мелочи: полная геометрия и, если клетка не мала, упрощённые копии для дали
+/// Клетка уровня: полная геометрия и, если клетка не мала, упрощённые копии для дали
 /// ([`LOD_ERRORS`]). Все ступени — вокруг середины клетки: по ней меряется расстояние, так что
 /// ступени сменяют друг друга на одном и том же расстоянии, без щелей и наложений. Пустая
 /// ступень (вся мелочь клетки мельче допуска) не рисуется: клетка дальше просто не видна.
-fn detail_cell(mat: Mat, mb: MeshBuilder, lod: bool) -> DecorMesh {
+/// У крупного (`shell`) края поверхностей на месте: их продолжение — в соседних клетках.
+fn level_cell(mat: Mat, shell: bool, mb: MeshBuilder, lod: bool) -> DecorMesh {
     let (a, b) = mb.bounds().unwrap_or_default();
-    let origin = (a + b) * 0.5;
-    let radius = (b - a).length() * 0.5;
-    let mb = mb.shifted(-origin);
+    let origin = cell_origin(a, b);
+    let half = (b - origin).max(origin - a);
     let mut steps: Vec<(f32, MeshBuilder)> = Vec::new();
     if lod && mb.tri_count() >= LOD_MIN_TRIS {
         for e in LOD_ERRORS {
             let (done, src) = steps.last().map_or((0.0, &mb), |(d, s)| (*d, s));
-            let s = src.simplified(e - done);
+            // Землю шейдер красит по крутизне (трава, голая земля, скала) — ей допуск нормали строже.
+            let normal_dev = if matches!(mat, Mat::Earth | Mat::Terrain) { GROUND_NORMAL_DEV } else { geom::LOD_NORMAL_DEV };
+            let s = src.simplified_with(e - done, normal_dev, true, shell);
             if s.tri_count() as f32 <= src.tri_count() as f32 * LOD_KEEP {
                 steps.push((e, s));
             }
         }
     }
-    let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, s)))).collect();
-    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb), detail: true, lods, radius }
+    let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, s, origin)))).collect();
+    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb, origin), cell: true, lods, half }
+}
+
+/// Начало координат меша клетки с рамкой [a, b] — в целых метрах около середины. Тогда сдвиг
+/// вершин в клетку и обратно (на видеокарте) их не округляет: вершины, общие у двух клеток,
+/// попадают в одну точку, и между клетками нет щелей.
+fn cell_origin(a: Vec3, b: Vec3) -> Vec3 {
+    ((a + b) * 0.5).round()
 }
 
 /// `f` над каждым элементом на всех ядрах; порядок результатов — как у `items`.
@@ -1921,54 +1943,51 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
     done.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Меш декора, готовый к отправке в видеокарту.
-fn finish_decor(mat: Mat, mb: MeshBuilder, origin: Vec3, detail: bool) -> DecorMesh {
-    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb), detail, lods: Vec::new(), radius: 0.0 }
+/// Неделимый кусок (весь участок), готовый к отправке в видеокарту.
+fn whole_piece(mat: Mat, mb: MeshBuilder) -> DecorMesh {
+    DecorMesh { mat, origin: Vec3::ZERO, mesh: finish_mesh(mat, mb, Vec3::ZERO), cell: false, lods: Vec::new(), half: Vec3::ZERO }
 }
 
-/// Меш декора из геометрии: сдвиг против мерцания и только для видеокарты.
-fn finish_mesh(mat: Mat, mb: MeshBuilder) -> Mesh {
+/// Меш декора из геометрии (в мировых координатах): сдвиг против мерцания, начало координат — в
+/// `origin`, и только для видеокарты.
+fn finish_mesh(mat: Mat, mb: MeshBuilder, origin: Vec3) -> Mesh {
     let mut mesh = mb.build();
     // Против мерцания: грани разных материалов, лежащие в одной плоскости, чуть
     // разводим по нормали (ковёр над полом, штукатурка над камнем). Сдвиг в геометрии,
     // а не `depth_bias` материала: тот плодит варианты конвейеров и тормозит прогрев шейдеров.
     crate::graphics::push_along_normals(&mut mesh, crate::graphics::depth_rank(mat));
+    if origin != Vec3::ZERO {
+        mesh.translate_by(-origin);
+    }
     // Геометрия уровня неизменна: после загрузки в видеокарту копию в памяти отпускаем.
     mesh.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
     mesh
 }
 
-/// Мелочь куска по клеткам: (материал, клетка x, клетка z) → геометрия.
-type DetailCells = Vec<((Mat, i32, i32), MeshBuilder)>;
+/// Клетка уровня: материал, крупное ли в ней ([`SHELL_MIN`]), номер клетки по x и по z.
+type CellKey = (Mat, bool, i32, i32);
 
-/// Один кусок «материал × участок»: готовая оболочка (или весь кусок, если не делим) и мелочь по
-/// клеткам (см. [`build_decor_meshes`]).
-fn split_piece(mat: Mat, chunk: Chunk, mb: MeshBuilder, cell: Option<f32>) -> (Option<DecorMesh>, DetailCells) {
+/// Один кусок «материал × участок»: весь кусок, если его не делим, или его предметы по клеткам
+/// (см. [`build_decor_meshes`]).
+fn split_piece(mat: Mat, chunk: Chunk, mb: MeshBuilder, how: DetailSplit) -> (Option<DecorMesh>, Vec<(CellKey, MeshBuilder)>) {
     if mb.is_empty() {
         return (None, Vec::new());
     }
     // Огромные плиты (пол на весь мир) и земля за городом — целиком, как раньше.
-    let Some(cell) = cell.filter(|_| chunk != (i16::MAX, i16::MAX) && mat != Mat::Terrain) else {
-        return (Some(finish_decor(mat, mb, Vec3::ZERO, false)), Vec::new());
+    let Some(cell) = how.cell.filter(|_| chunk != (i16::MAX, i16::MAX) && mat != Mat::Terrain) else {
+        return (Some(whole_piece(mat, mb)), Vec::new());
     };
-    let parts = mb.split_parts(|a, b| {
-        if (b - a).max_element() >= SHELL_MIN {
-            None
-        } else {
-            let c = (a + b) * 0.5;
-            Some(((c.x / cell).floor() as i32, (c.z / cell).floor() as i32))
+    let mut parts = mb.split_parts(|a, b| {
+        let shell = (b - a).max_element() >= SHELL_MIN;
+        if shell && !how.shell {
+            return None;
         }
+        let side = if shell { SHELL_CELL } else { cell };
+        let c = (a + b) * 0.5 / side;
+        Some((mat, shell, c.x.floor() as i32, c.z.floor() as i32))
     });
-    drop(mb);
-    let mut shell = None;
-    let mut details = Vec::new();
-    for (key, part) in parts {
-        match key {
-            None => shell = Some(finish_decor(mat, part, Vec3::ZERO, false)),
-            Some((cx, cz)) => details.push(((mat, cx, cz), part)),
-        }
-    }
-    (shell, details)
+    let whole = parts.iter().position(|(k, _)| k.is_none()).map(|i| whole_piece(mat, parts.swap_remove(i).1));
+    (whole, parts.into_iter().filter_map(|(k, part)| Some((k?, part))).collect())
 }
 
 /// Клиент: создаёт меши, материалы и свет для уровня.
@@ -2053,7 +2072,7 @@ pub fn spawn_level(
     decor.sort_by_key(|(k, _)| *k);
     let mut materials: HashMap<Mat, Handle<crate::graphics::SurfaceMaterial>> = HashMap::new();
     let split = DetailSplit::from_env();
-    for part in build_decor_meshes(decor, split.cell, split.lod) {
+    for part in build_decor_meshes(decor, split) {
         let mat = part.mat;
         let handle = materials.entry(mat).or_insert_with(|| surfaces.add(crate::graphics::surface_material(mat))).clone();
         // Рамку для отсечения считаем заранее: после загрузки в видеокарту копии меша в памяти не будет.
@@ -2066,7 +2085,7 @@ pub fn spawn_level(
         if matches!(mat, Mat::Coals | Mat::Water) {
             e.insert(NotShadowCaster);
         }
-        if part.detail {
+        if part.cell {
             // Клетка с одной-двумя мелочами сама мала, и `settings::detail_ranges` прятала бы её
             // вдали — а склеенная мелочь города всегда была видна на всю дальность. Так и оставляем.
             e.insert(crate::settings::NoDetailRange);
@@ -2074,7 +2093,7 @@ pub fn spawn_level(
             // всегда полной геометрии (вершины копий — её подмножество), Bevy её не пересчитывает.
             if !part.lods.is_empty() {
                 let steps = part.lods.into_iter().map(|(err, m)| (err, m.map(|m| meshes.add(m)))).collect();
-                e.insert((crate::detail_lod::DetailLod::new(full, steps, part.radius), bevy::camera::visibility::NoAutoAabb));
+                e.insert((crate::detail_lod::DetailLod::new(full, steps, part.half), bevy::camera::visibility::NoAutoAabb));
             }
             if split.no_cpu_culling {
                 e.insert(bevy::camera::visibility::NoCpuCulling);
@@ -2501,6 +2520,37 @@ mod look_tests {
             }
         }
         assert!(bad.is_empty(), "висит над землёй: {:?}", &bad[..bad.len().min(20)]);
+    }
+
+    /// Клетки уровня: каждый треугольник — в одной клетке и на прежнем месте до бита (вдали от
+    /// начала мира, где у чисел меньше всего знаков), так что стыки соседних клеток без щелей.
+    #[test]
+    fn level_cells_keep_every_vertex_in_place() {
+        let mut mb = MeshBuilder::default();
+        for i in 0..40 {
+            let at = Vec3::new(311.37 + i as f32 * 5.013, -17.219, -402.71 + i as f32 * 3.307);
+            mb.cuboid(at, at + Vec3::new(5.013, 3.1, 0.43));
+            mb.cuboid(at + Vec3::Y * 4.0, at + Vec3::new(0.21, 4.3, 0.37));
+        }
+        let key = |t: [Vec3; 3]| t.map(|p| p.to_array().map(f32::to_bits));
+        let mut before: Vec<_> = mb.triangles().map(key).collect();
+        let how = DetailSplit { cell: Some(16.0), shell: true, no_cpu_culling: false, lod: true };
+        let parts = build_decor_meshes(vec![((Mat::Earth, (4, -7)), mb)], how);
+        assert!(parts.len() > 10 && parts.iter().all(|p| p.cell), "клеток {}", parts.len());
+        let mut after = Vec::new();
+        for p in &parts {
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) = p.mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!("нет вершин") };
+            let world: Vec<Vec3> = pos.iter().map(|v| Vec3::from(*v) + p.origin).collect();
+            for v in pos {
+                assert!((Vec3::from(*v).abs() - p.half).max_element() < 1e-3, "вершина {v:?} вне рамки {}", p.half);
+            }
+            let idx: Vec<usize> = p.mesh.indices().unwrap().iter().collect();
+            after.extend(idx.chunks_exact(3).map(|t| key([world[t[0]], world[t[1]], world[t[2]]])));
+        }
+        before.sort();
+        after.sort();
+        assert_eq!(crate::graphics::depth_rank(Mat::Earth), 0.0, "для проверки нужен материал без сдвига");
+        assert_eq!(before, after);
     }
 
     /// Координаты мест для обхода со снимками: `cargo test print_spots -- --ignored --nocapture`.

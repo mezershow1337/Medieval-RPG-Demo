@@ -1,0 +1,335 @@
+//! Что видно из точек замера, без видеокарты: сколько мешей и треугольников уровня и дальней
+//! земли в поле зрения, сколько из них на деле видны хоть одним пикселем и сколько проходит
+//! отсев закрытого — такой, как у Bevy, и свой (`bevy_shaders`), и не пропадает ли в нём видимое.
+//!
+//! `cargo test --release view_census -- --ignored --nocapture`; точки — `MRPG_PROBE_VIEWS`
+//! (`место,dx,dy,dz,tx,ty,tz;…`, как в `MRPG_TOUR`), дальность — `MRPG_PROBE_FAR`.
+
+use super::*;
+
+const W: usize = 1280;
+const H: usize = 720;
+
+/// Меш для проверки: треугольники и рамка в мировых координатах.
+struct Item {
+    name: String,
+    tris: Vec<[Vec3; 3]>,
+    lo: Vec3,
+    hi: Vec3,
+    /// Дальняя земля (рисуется и за дальностью прорисовки).
+    far: bool,
+}
+
+fn item(name: String, mesh: &Mesh, origin: Vec3, far: bool) -> Option<Item> {
+    let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+    let pos: Vec<Vec3> = pos.iter().map(|p| Vec3::from(*p) + origin).collect();
+    let idx: Vec<usize> = mesh.indices()?.iter().collect();
+    let (lo, hi) = pos.iter().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
+    Some(Item { name, tris: idx.chunks_exact(3).map(|t| [pos[t[0]], pos[t[1]], pos[t[2]]]).collect(), lo, hi, far })
+}
+
+/// Участок дальней земли — с той рамкой, что получает видеокарта.
+fn far_item((name, origin, build): crate::far_terrain::ViewChunk) -> Option<Item> {
+    let (mesh, drawn) = build();
+    let i = item(name, &mesh, origin, true)?;
+    let (lo, hi) = (Vec3::from(drawn.min()) + origin, Vec3::from(drawn.max()) + origin);
+    assert!(i.lo.cmpge(lo - 0.01).all() && i.hi.cmple(hi + 0.01).all(), "{}: рисуется за рамкой: {} … {} вместо {lo} … {hi}", i.name, i.lo, i.hi);
+    Some(Item { lo, hi, ..i })
+}
+
+/// Камера замера: обзор 80° по вертикали, 16:9.
+struct Eye {
+    at: Vec3,
+    view: bevy::math::Affine3A,
+    ty: f32,
+    tx: f32,
+    /// Дальность прорисовки и купол неба, м.
+    far: f32,
+    dome: f32,
+}
+
+const NEAR: f32 = 0.1;
+
+impl Eye {
+    /// Точка в осях камеры: x — вправо, y — вверх, z — вперёд.
+    fn to_view(&self, p: Vec3) -> Vec3 {
+        let v = self.view.transform_point3(p);
+        Vec3::new(v.x, v.y, -v.z)
+    }
+
+    fn sees(&self, i: &Item) -> bool {
+        let c = self.to_view((i.lo + i.hi) * 0.5);
+        let m = self.view.matrix3;
+        let h = (i.hi - i.lo) * 0.5;
+        let ext = |n: Vec3| {
+            let w = Vec3::new(m.x_axis.dot(n.into()), m.y_axis.dot(n.into()), m.z_axis.dot(n.into())).abs();
+            w.dot(h)
+        };
+        // Боковые плоскости в осях камеры (вперёд — −z матрицы вида).
+        let v = Vec3::new(c.x, c.y, -c.z);
+        let planes = [Vec3::new(1.0, 0.0, -self.tx), Vec3::new(-1.0, 0.0, -self.tx), Vec3::new(0.0, 1.0, -self.ty), Vec3::new(0.0, -1.0, -self.ty), Vec3::NEG_Z];
+        planes.iter().all(|n| v.dot(*n) + ext(*n) > 0.0) && (i.far || c.z - ext(Vec3::Z) < self.far)
+    }
+
+    /// Экранная рамка (доли кадра) и ближняя глубина (1/z) рамки меша; `None` — задевает камеру.
+    fn rect(&self, i: &Item) -> Option<(Vec2, Vec2, f32)> {
+        let (mut a, mut b, mut z) = (Vec2::MAX, Vec2::MIN, f32::MAX);
+        for k in 0..8 {
+            let p = Vec3::new(if k & 1 == 0 { i.lo.x } else { i.hi.x }, if k & 2 == 0 { i.lo.y } else { i.hi.y }, if k & 4 == 0 { i.lo.z } else { i.hi.z });
+            let v = self.to_view(p);
+            if v.z < NEAR {
+                return None;
+            }
+            let uv = Vec2::new(0.5 + 0.5 * v.x / (v.z * self.tx), 0.5 - 0.5 * v.y / (v.z * self.ty));
+            a = a.min(uv);
+            b = b.max(uv);
+            z = z.min(v.z);
+        }
+        Some((a, b, 1.0 / z))
+    }
+}
+
+/// Расстояние, на котором рисуется дальняя земля (`far_clip` в surface_vertex.wesl).
+fn squeezed(d: f32, dome: f32) -> f32 {
+    let s0 = dome * 0.975;
+    if d <= s0 {
+        return d;
+    }
+    let band = dome * 0.995 - s0;
+    s0 + band * (1.0 + (d - s0) / s0).ln() / (1.0 + ((52800.0 - s0) / s0).max(1.0)).ln()
+}
+
+struct Frame {
+    /// Глубина 1/z (больше — ближе) и чей пиксель.
+    depth: Vec<f32>,
+    owner: Vec<u32>,
+}
+
+impl Frame {
+    fn triangle(&mut self, eye: &Eye, t: &[Vec3; 3], id: u32, far: bool) {
+        // Глубина дальней земли поджата к куполу неба, как в surface_vertex.wesl (`far_clip`).
+        let v = t.map(|p| {
+            let v = eye.to_view(p);
+            if far { v * (squeezed(v.length(), eye.dome) / v.length()) } else { v }
+        });
+        // Отрезаем то, что ближе ближней плоскости.
+        let mut poly: Vec<Vec3> = Vec::with_capacity(4);
+        for k in 0..3 {
+            let (p, q) = (v[k], v[(k + 1) % 3]);
+            if p.z >= NEAR {
+                poly.push(p);
+            }
+            if (p.z >= NEAR) != (q.z >= NEAR) {
+                poly.push(p + (q - p) * ((NEAR - p.z) / (q.z - p.z)));
+            }
+        }
+        if poly.len() < 3 {
+            return;
+        }
+        let s: Vec<Vec3> = poly.iter().map(|p| Vec3::new((0.5 + 0.5 * p.x / (p.z * eye.tx)) * W as f32, (0.5 - 0.5 * p.y / (p.z * eye.ty)) * H as f32, 1.0 / p.z)).collect();
+        let limit = if far { 0.0 } else { 1.0 / eye.dome };
+        for k in 1..s.len() - 1 {
+            let (a, b, c) = (s[0], s[k], s[k + 1]);
+            let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+            // Лицевые — против часовой стрелки (на экране с осью вниз площадь отрицательная).
+            if area >= 0.0 {
+                continue;
+            }
+            let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
+            let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+            let (x0, x1) = ((x0 - 0.5).ceil().max(0.0) as usize, (x1 - 0.5).floor().min(W as f32 - 1.0));
+            let (y0, y1) = ((y0 - 0.5).ceil().max(0.0) as usize, (y1 - 0.5).floor().min(H as f32 - 1.0));
+            if x1 < x0 as f32 || y1 < y0 as f32 {
+                continue;
+            }
+            for y in y0..=y1 as usize {
+                for x in x0..=x1 as usize {
+                    let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let e = |u: Vec3, w: Vec3| ((w.x - u.x) * (p.y - u.y) - (p.x - u.x) * (w.y - u.y)) / area;
+                    let (wc, wa, wb) = (e(a, b), e(b, c), e(c, a));
+                    if wa < 0.0 || wb < 0.0 || wc < 0.0 {
+                        continue;
+                    }
+                    let z = wa * a.z + wb * b.z + wc * c.z;
+                    let at = y * W + x;
+                    if z > self.depth[at] && z > limit {
+                        self.depth[at] = z;
+                        self.owner[at] = id;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Пирамида глубины, как у Bevy: стороны нижнего мипа — степени двойки, в каждой клетке — самая
+    /// дальняя глубина.
+    fn pyramid(&self) -> Vec<(usize, usize, Vec<f32>)> {
+        let (w, h) = (1024usize, 512usize);
+        let mut m = vec![f32::MAX; w * h];
+        for y in 0..H {
+            for x in 0..W {
+                let d = self.depth[y * W + x];
+                for my in y * h / H..=((y + 1) * h).div_ceil(H).min(h) - 1 {
+                    for mx in x * w / W..=((x + 1) * w).div_ceil(W).min(w) - 1 {
+                        m[my * w + mx] = m[my * w + mx].min(d);
+                    }
+                }
+            }
+        }
+        let mut out = vec![(w, h, m)];
+        while let Some((w, h, m)) = out.last().filter(|(w, h, _)| *w > 1 || *h > 1) {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let mut n = vec![f32::MAX; nw * nh];
+            for y in 0..*h {
+                for x in 0..*w {
+                    let k = (y * nh / h) * nw + x * nw / w;
+                    n[k] = n[k].min(m[y * w + x]);
+                }
+            }
+            out.push((nw, nh, n));
+        }
+        out
+    }
+}
+
+/// Самая дальняя глубина под рамкой так, как её берёт Bevy: четыре клетки одного мипа.
+fn farthest_bevy(pyr: &[(usize, usize, Vec<f32>)], a: Vec2, b: Vec2) -> f32 {
+    let size = (b - a) * Vec2::new(pyr[0].0 as f32, pyr[0].1 as f32);
+    let level = size.max_element().log2().ceil().max(0.0) as usize;
+    let Some((w, h, m)) = pyr.get(level) else { return 0.0 };
+    let at = |x: usize, y: usize| if x < *w && y < *h { m[y * w + x] } else { 0.0 };
+    let (x, y) = ((a.x * *w as f32).max(0.0) as usize, (a.y * *h as f32).max(0.0) as usize);
+    at(x, y).min(at(x + 1, y)).min(at(x, y + 1)).min(at(x + 1, y + 1))
+}
+
+/// Мип и клетки под рамкой (её частью в кадре): самый мелкий мип, где клеток не больше `n`.
+fn cells(pyr: &[(usize, usize, Vec<f32>)], a: Vec2, b: Vec2, n: usize) -> (usize, [usize; 2], [usize; 2]) {
+    let (a, b) = (a.clamp(Vec2::ZERO, Vec2::ONE), b.clamp(Vec2::ZERO, Vec2::ONE));
+    let cell = |v: f32, n: usize| ((v * n as f32) as usize).min(n - 1);
+    (0..pyr.len())
+        .map(|l| (l, [cell(a.x, pyr[l].0), cell(a.y, pyr[l].1)], [cell(b.x, pyr[l].0), cell(b.y, pyr[l].1)]))
+        .find(|(_, p, q)| (q[0] - p[0] + 1) * (q[1] - p[1] + 1) <= n)
+        .unwrap()
+}
+
+/// Закрыт ли меш уровня: вся рамка дальше нарисованного (`mrpg_hidden` в bevy_shaders.rs).
+fn hidden(pyr: &[(usize, usize, Vec<f32>)], (a, b, z): (Vec2, Vec2, f32), n: usize) -> bool {
+    let (l, p, q) = cells(pyr, a, b, n);
+    let (w, _, m) = &pyr[l];
+    (p[1]..=q[1]).all(|y| (p[0]..=q[0]).all(|x| z < m[y * w + x]))
+}
+
+/// Закрыт ли участок дальней земли: сравниваются расстояния (она ложится у купола неба) — тоже
+/// `mrpg_hidden`.
+fn far_hidden(pyr: &[(usize, usize, Vec<f32>)], eye: &Eye, i: &Item, (a, b, _): (Vec2, Vec2, f32), n: usize) -> bool {
+    let near = ((eye.at - (i.lo + i.hi) * 0.5).abs() - (i.hi - i.lo) * 0.5).max(Vec3::ZERO).length();
+    let d = squeezed(near, eye.dome) * 0.998 - 0.05;
+    let (l, p, q) = cells(pyr, a, b, n);
+    let (w, h, m) = &pyr[l];
+    (p[1]..=q[1]).all(|y| {
+        (p[0]..=q[0]).all(|x| {
+            // Самый косой луч клетки.
+            let edge = |c: usize, n: usize| (c as f32 / n as f32 * 2.0 - 1.0).abs().max(((c + 1) as f32 / n as f32 * 2.0 - 1.0).abs());
+            let k = (1.0 + (edge(x, *w) * eye.tx).powi(2) + (edge(y, *h) * eye.ty).powi(2)).sqrt();
+            k < d * m[y * w + x]
+        })
+    })
+}
+
+fn culled(pyr: &[(usize, usize, Vec<f32>)], eye: &Eye, i: &Item) -> bool {
+    let n = crate::bevy_shaders::CULL_CELLS;
+    eye.rect(i).is_some_and(|r| if i.far { far_hidden(pyr, eye, i, r, n) } else { hidden(pyr, r, n) })
+}
+
+/// Все меши уровня, как их строит `spawn_level`.
+fn level_parts() -> Vec<DecorMesh> {
+    keep_meshes();
+    let layout = shared_full();
+    let mut decor = layout.decor.clone();
+    for block in &layout.blocks {
+        let size = block.aabb.max - block.aabb.min;
+        let chunk = if size.x > CHUNK * 2.0 || size.z > CHUNK * 2.0 { (i16::MAX, i16::MAX) } else { chunk_of((block.aabb.min + block.aabb.max) / 2.0) };
+        let m = decor.entry((block.mat, chunk)).or_default();
+        m.mark(block.variant);
+        m.cuboid(block.aabb.min, block.aabb.max);
+    }
+    decor.values_mut().for_each(|m| m.mark(0));
+    if let Some(ground) = &layout.ground {
+        terrain::terrain_meshes(ground, &mut decor);
+    }
+    let mut decor: Vec<((Mat, Chunk), MeshBuilder)> = decor.into_iter().collect();
+    decor.sort_by_key(|(k, _)| *k);
+    build_decor_meshes(decor, DetailSplit { cell: Some(16.0), shell: true, no_cpu_culling: false, lod: true })
+}
+
+#[test]
+#[ignore]
+fn view_census() {
+    let spec = std::env::var("MRPG_PROBE_VIEWS").unwrap_or_else(|_| {
+        "agora,-8,1.7,6,10,1.5,-6;port_market,0,1.7,-14,0,1.5,10;garrison,-8,1.7,8,8,1.5,-8;agora,90,70,90,0,0,0;phocas_village,-8,1.7,8,8,1.5,-8;goth_village,-10,1.7,10,10,1.5,-10".into()
+    });
+    let far: f32 = std::env::var("MRPG_PROBE_FAR").ok().and_then(|v| v.parse().ok()).unwrap_or(600.0);
+    let parts = level_parts();
+    let px = 2.0 * 40f32.to_radians().tan() / H as f32;
+    println!("всего мешей уровня {}", parts.len());
+    for view in spec.split(';') {
+        let t: Vec<&str> = view.split(',').collect();
+        let v: Vec<f32> = t[1..].iter().map(|x| x.trim().parse().unwrap()).collect();
+        let at = place_pos(t[0]).unwrap();
+        let tf = Transform::from_translation(at + Vec3::new(v[0], v[1], v[2])).looking_at(at + Vec3::new(v[3], v[4], v[5]), Vec3::Y);
+        let ty = 40f32.to_radians().tan();
+        let eye = Eye { at: tf.translation, view: tf.compute_affine().inverse(), ty, tx: ty * W as f32 / H as f32, far, dome: far * 0.9 };
+        let mut items: Vec<Item> = par_map(parts.iter().collect(), |p| {
+            let d = ((eye.at - p.origin).abs() - p.half).max(Vec3::ZERO).length();
+            let mesh = match p.lods.iter().take_while(|(e, _)| d >= e / (0.5 * px)).last() {
+                Some((_, m)) => m.as_ref()?,
+                None => &p.mesh,
+            };
+            let i = item(format!("{:?}", p.mat), mesh, p.origin, false)?;
+            eye.sees(&i).then_some(i)
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        let chunks = crate::far_terrain::view_chunks(eye.at, eye.dome);
+        let n_chunks = chunks.len();
+        items.extend(par_map(chunks, |c| far_item(c).filter(|i| eye.sees(i))).into_iter().flatten());
+        let mut frame = Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H] };
+        for (id, i) in items.iter().enumerate() {
+            for t in &i.tris {
+                if i.far && t.iter().all(|p| crate::far_terrain::sunk(*p, eye.at, eye.dome)) {
+                    continue;
+                }
+                frame.triangle(&eye, t, id as u32, i.far);
+            }
+        }
+        let mut pixels = vec![0u32; items.len()];
+        frame.owner.iter().filter(|o| **o != u32::MAX).for_each(|o| pixels[*o as usize] += 1);
+        let pyr = frame.pyramid();
+        println!("== {view}: участков дальней земли {n_chunks}");
+        for far in [false, true] {
+            let sum = |f: &dyn Fn(usize, &Item) -> bool| {
+                let (mut n, mut t) = (0, 0);
+                for (k, i) in items.iter().enumerate().filter(|(_, i)| i.far == far) {
+                    if f(k, i) {
+                        n += 1;
+                        t += i.tris.len();
+                    }
+                }
+                format!("{n} / {}", t / 1000)
+            };
+            println!(
+                "  {}: в поле зрения {}, видны {}, проходят отсев Bevy {}, свой {}  (мешей / тыс. треугольников), пикселей {}",
+                if far { "дальняя земля" } else { "уровень" },
+                sum(&|_, _| true),
+                sum(&|k, _| pixels[k] > 0),
+                sum(&|_, i| far || eye.rect(i).is_none_or(|(a, b, z)| z >= farthest_bevy(&pyr, a, b))),
+                sum(&|_, i| !culled(&pyr, &eye, i)),
+                items.iter().zip(&pixels).filter(|(i, _)| i.far == far).map(|(_, p)| *p as usize).sum::<usize>(),
+            );
+        }
+        for (k, i) in items.iter().enumerate().filter(|(k, _)| pixels[*k] > 0) {
+            assert!(!culled(&pyr, &eye, i), "{} отсеян, а виден {} пикселями", i.name, pixels[k]);
+        }
+    }
+}

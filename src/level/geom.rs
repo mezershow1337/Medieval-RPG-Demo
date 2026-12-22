@@ -789,15 +789,19 @@ impl MeshBuilder {
     /// вращения каждое кольцо — свои вершины, и без этого посуда почти не упрощалась бы. Границы
     /// вариантов текстуры не трогаются вовсе. Части меньше `error` пропадают целиком: с того
     /// расстояния, где включается копия, они меньше полпикселя.
-    pub fn simplified(&self, error: f32) -> MeshBuilder {
-        self.simplified_with(error, LOD_NORMAL_DEV, true)
+    ///
+    /// `keep_border` — не двигать края поверхностей (рёбра с одним треугольником): за краем
+    /// продолжение может лежать в соседнем меше со своей ступенью (земля, полы, стены разных
+    /// материалов), и между ними открылась бы щель.
+    pub fn simplified(&self, error: f32, keep_border: bool) -> MeshBuilder {
+        self.simplified_with(error, LOD_NORMAL_DEV, true, keep_border)
     }
 
     /// [`MeshBuilder::simplified`] с явными допусками: `normal_dev` — допустимая разница
     /// нормалей (длина разности единичных векторов); `permissive` — схлопывать и через швы
     /// нормалей и UV, если цена (ошибка атрибутов) позволяет; границы вариантов текстуры держатся
     /// всегда.
-    pub(crate) fn simplified_with(&self, error: f32, normal_dev: f32, permissive: bool) -> MeshBuilder {
+    pub(crate) fn simplified_with(&self, error: f32, normal_dev: f32, permissive: bool, keep_border: bool) -> MeshBuilder {
         use meshopt::{SimplifyOptions as O, SimplifyVertex as V};
         let n = self.pos.len();
         let Some((lo, hi)) = self.bounds().filter(|_| error > 0.0) else {
@@ -835,6 +839,9 @@ impl MeshBuilder {
         let mut opts = O::ErrorAbsolute | O::Prune;
         if permissive {
             opts |= O::Permissive;
+        }
+        if keep_border {
+            opts |= O::LockBorder;
         }
         let idx = meshopt::simplify_with_attributes_and_locks_decoder(
             &self.idx,
@@ -1129,7 +1136,7 @@ mod tests {
         m.mark(0);
         m.cuboid(Vec3::new(2.0, 0.0, 0.0), Vec3::splat(0.005) + Vec3::new(2.0, 0.0, 0.0));
         let error = 0.02;
-        let s = m.simplified(error);
+        let s = m.simplified(error, false);
         let s_jug: Vec<[Vec3; 3]> = s.triangles().filter(|t| t.iter().all(|p| p.x < 0.5)).collect();
         assert!(s_jug.len() * 4 < jug, "кувшин: {} → {}", jug, s_jug.len());
         // Каждая исходная вершина кувшина — не дальше допуска (с запасом на оценку квадрик).
