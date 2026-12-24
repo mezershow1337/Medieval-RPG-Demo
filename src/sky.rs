@@ -107,6 +107,10 @@ pub struct WaterExt {
     #[texture(106)]
     #[sampler(107)]
     pub mountains: Option<Handle<Image>>,
+    /// Небо без объёмных облаков и гор (water_sky.rs).
+    #[texture(108)]
+    #[sampler(109)]
+    pub sky: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for WaterExt {
@@ -149,6 +153,7 @@ pub fn water_material(m: &Mood, map: Option<Handle<Image>>, full: bool) -> Water
             clouds: None,
             dome: default(),
             mountains: None,
+            sky: None,
         },
     }
 }

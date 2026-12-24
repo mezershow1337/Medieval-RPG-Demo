@@ -121,3 +121,19 @@ fn morph_normal(vertex_index: u32, weight_index: u32, descriptor_index: u32) -> 
 fn morph_tangent(vertex_index: u32, weight_index: u32, descriptor_index: u32) -> vec3<f32> {
     return get_morph_target(vertex_index, weight_index, descriptor_index).tangent;
 }
+
+// Medieval RPG patch: `morph_weights` holds only the targets a mesh instance uses, three numbers
+// each: the target's index and its weights in this frame and in the last one (see `uses` in
+// `morph.rs`).
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+struct MorphUse {
+    target_index: u32,
+    weight: f32,
+    prev_weight: f32,
+}
+
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+fn morph_use(descriptor: MorphDescriptor, i: u32) -> MorphUse {
+    let at = descriptor.current_weights_offset + 3u * i;
+    return MorphUse(u32(morph_weights[at]), morph_weights[at + 1u], morph_weights[at + 2u]);
+}

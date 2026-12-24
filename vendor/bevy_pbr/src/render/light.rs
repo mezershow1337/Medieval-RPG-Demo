@@ -3049,6 +3049,9 @@ fn view_shadow_pass<const IS_LATE: bool>(
 
     let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),
         color_attachments: &[],
@@ -3058,8 +3061,18 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
+    // Medieval RPG patch: GPU time and triangle counts of every shadow map on its own (only when
+    // diagnostics are recorded).
+    let pass_span = diagnostics
+        .is_some()
+        .then(|| diagnostics.pass_span(&mut render_pass, view_light.pass_name.clone()));
+
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
+    }
+
+    if let Some(pass_span) = pass_span {
+        pass_span.end(&mut render_pass);
     }
 }
 

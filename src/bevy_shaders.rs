@@ -29,6 +29,9 @@
 //!   рисовались целиком и за домами. Теперь рамка есть (`far_terrain::drawn_box`), а сравниваются
 //!   расстояния — с тем же поджатием, что у вершин.
 //!
+//! Затемнение углов кадра (виньетка) у Bevy — отдельный проход на весь экран прямо перед переводом
+//! цвета в экранный. Это одно умножение, и делается оно теперь в том же проходе, что и перевод.
+//!
 //! Место вершины на экране помечено `@invariant`: предпроход и основной проход получают его до
 //! бита одинаковым, и листва красится только там, где глубина ровно та же (`vegetation.rs`).
 //!
@@ -37,9 +40,10 @@
 //! `bevy_sources_still_match` это покажет сразу.
 //!
 //! `MRPG_BEVY_LIGHT=1` — свет как у Bevy, `MRPG_BEVY_CULL=1` — отсев, `MRPG_BEVY_LEAF=1` — глубина
-//! листвы (для замеров «до/после»).
+//! листвы, `MRPG_BEVY_VIGNETTE=1` — виньетка (для замеров «до/после»).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::asset::AssetServer;
 use bevy::asset::io::embedded::EmbeddedAssetRegistry;
@@ -56,6 +60,9 @@ const CULLING: &str = "bevy_pbr/render/mesh_preprocess.wesl";
 const MAIN_IO: &str = "bevy_pbr/render/forward_io.wesl";
 const PREPASS_IO: &str = "bevy_pbr/prepass/io.wesl";
 
+/// Перевод цвета в экранный.
+const TONEMAPPING: &str = "bevy_core_pipeline/tonemapping/tonemapping_frag.wesl";
+
 /// Выключатель правки глубины листвы.
 pub const LEAF_SWITCH: &str = "MRPG_BEVY_LEAF";
 
@@ -65,7 +72,22 @@ pub fn as_in_bevy(switch: &str) -> bool {
 }
 
 /// Исправленные шейдеры Bevy и выключатель каждого.
-const PATCHES: [(&str, &str); 5] = [(LIGHTING, "MRPG_BEVY_LIGHT"), (SKY, "MRPG_BEVY_LIGHT"), (CULLING, "MRPG_BEVY_CULL"), (MAIN_IO, LEAF_SWITCH), (PREPASS_IO, LEAF_SWITCH)];
+const PATCHES: [(&str, &str); 6] = [
+    (LIGHTING, "MRPG_BEVY_LIGHT"),
+    (SKY, "MRPG_BEVY_LIGHT"),
+    (CULLING, "MRPG_BEVY_CULL"),
+    (MAIN_IO, LEAF_SWITCH),
+    (PREPASS_IO, LEAF_SWITCH),
+    (TONEMAPPING, "MRPG_BEVY_VIGNETTE"),
+];
+
+/// Виньетку рисует перевод цвета, отдельный проход Bevy не нужен.
+static OWN_VIGNETTE: AtomicBool = AtomicBool::new(false);
+
+/// Углы кадра уже затемняет правка к [`TONEMAPPING`]: камере не нужна `Vignette` Bevy.
+pub fn draws_vignette() -> bool {
+    OWN_VIGNETTE.load(Ordering::Relaxed)
+}
 
 pub struct BevyShadersPlugin;
 
@@ -86,6 +108,9 @@ impl Plugin for BevyShadersPlugin {
             app.world().resource::<EmbeddedAssetRegistry>().insert_asset(path.into(), Path::new(path), patched.into_bytes());
             // Bevy начинает читать свои шейдеры при запуске — перечитываем.
             app.world().resource::<AssetServer>().reload(format!("embedded://{path}"));
+            if path == TONEMAPPING {
+                OWN_VIGNETTE.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -116,8 +141,28 @@ fn patch(path: &str, src: &str) -> Option<String> {
             replace_once(&text, CULL_FNS_BEFORE, &format!("{}{CULL_FNS_BEFORE}", cull_functions()))
         }
         MAIN_IO | PREPASS_IO => replace_once(&src, POSITION_OUT, POSITION_OUT_INVARIANT),
+        TONEMAPPING => replace_once(&src, HDR_COLOR, &format!("{}{}", HDR_COLOR.replacen("let", "var", 1), vignette())),
         _ => None,
     }
+}
+
+/// Цвет точки до перевода в экранный.
+const HDR_COLOR: &str = "    let hdr_color = textureSample(hdr_texture, hdr_sampler, in.uv);\n";
+
+/// Виньетка Bevy (`vignette.wesl`) с нашими значениями: она круглая, посередине и поджата к краям
+/// кадра, так что от сторон кадра не зависит — остаётся расстояние до середины в долях экрана.
+fn vignette() -> String {
+    let v = crate::graphics::VIGNETTE;
+    assert!(v.smoothness == 3.0);
+    format!(
+        "    // MRPG: углы кадра темнее (вместо отдельного прохода Bevy).
+    let from_center = in.uv - 0.5;
+    let inside = saturate(1.0 - dot(from_center, from_center) * {:?});
+    hdr_color = vec4(hdr_color.rgb * (1.0 - (1.0 - inside * inside * inside) * {:?}), 1.0);
+",
+        1.0 / (v.radius * v.radius),
+        v.intensity
+    )
 }
 
 fn replace_once(text: &str, from: &str, to: &str) -> Option<String> {
@@ -311,8 +356,13 @@ const CULL_TEST: &str = "
         mrpg_away = mrpg_squeezed(length(max(abs(view.world_position - center) - half, vec3(0.0))) * 0.95 - 1.0);
     }
 
+    @if(EARLY_PHASE)
+    let mrpg_view_from_local = previous_view_uniforms.view_from_world * previous_world_from_local;
+    @else   // EARLY_PHASE
+    let mrpg_view_from_local = view.view_from_world * world_from_local;
+
     // Are we culled out?
-    if (aabb_half_extents.x < 1.0e30 && mrpg_hidden(aabb, max_depth_ndc, mrpg_moved, mrpg_away))";
+    if (aabb_half_extents.x < 1.0e30 && mrpg_hidden(aabb, max_depth_ndc, mrpg_moved, mrpg_away, mrpg_view_from_local, aabb_center, aabb_half_extents))";
 
 /// Перед чем вставить функции отсева.
 const CULL_FNS_BEFORE: &str = "@if(FRUSTUM_CULLING)\n/// Returns true if the view frustum intersects an oriented bounding box (OBB).\n";
@@ -345,13 +395,14 @@ fn mrpg_squeezed(d: f32) -> f32 {
 @if(OCCLUSION_CULLING)
 /// MRPG: закрыт ли меш. `rect` — рамка на экране (доли кадра), `depth` — её ближняя глубина;
 /// у меша, который рисуется не там, где стоит (`moved`), вместо глубины — расстояние `away`.
-fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
+/// `view_from_local`, `center`, `half` — сама рамка меша в осях камеры.
+fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32, view_from_local: mat4x4<f32>, center: vec3<f32>, half: vec3<f32>) -> bool {
     @if(EARLY_PHASE)
     let clip_from_view = previous_view_uniforms.clip_from_view;
     @else   // EARLY_PHASE
     let clip_from_view = view.clip_from_view;
     // Рамка задевает камеру (на экране её нет) или камера без перспективы.
-    if (moved && (depth >= 0.999 || clip_from_view[3][3] == 1.0)) {
+    if (depth >= 0.999 || clip_from_view[3][3] == 1.0) {
         return false;
     }
     let rect = clamp(rect_uv, vec4(0.0), vec4(1.0));
@@ -377,6 +428,38 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
     // Лучи — для расстояния до закрывающего.
     let ray_scale = vec2(1.0 / clip_from_view[0][0], 1.0 / clip_from_view[1][1]);
     let near = clip_from_view[3][2];
+    // Глубина плоскости линейна по экрану, поэтому у каждой клетки — своя ближняя глубина рамки:
+    // `front` — самая ближняя в клетке у граней, повёрнутых к камере (рамка за всеми тремя
+    // сразу), `leave` — самая дальняя у граней, где луч из рамки выходит (вышел раньше, чем вошёл, —
+    // рамки в этой клетке нет). Число клетки по x и y, единица.
+    var front = array<vec3<f32>, 3>(vec3(0.0, 0.0, 1.0e30), vec3(0.0, 0.0, 1.0e30), vec3(0.0, 0.0, 1.0e30));
+    var leave = array<vec3<f32>, 3>(vec3(0.0, 0.0, -1.0e30), vec3(0.0, 0.0, -1.0e30), vec3(0.0, 0.0, -1.0e30));
+    if (!moved) {
+        let c = (view_from_local * vec4(center, 1.0)).xyz;
+        // Рамка с запасом: сантиметр и 0,2 мм на метр дальности (точность чисел).
+        let pad = 0.01 + 2.0e-4 * length(c);
+        let cell_size = 1.0 / vec2<f32>(size);
+        for (var k = 0u; k < 3u; k += 1u) {
+            let across = cross(view_from_local[(k + 1u) % 3u].xyz, view_from_local[(k + 2u) % 3u].xyz);
+            let n = across / max(length(across), 1.0e-20);
+            let middle = dot(n, c);
+            let reach = abs(dot(n, view_from_local[k].xyz)) * half[k] + pad;
+            if (abs(middle) <= reach) {
+                // Камера между гранями: обе не перед ней.
+                continue;
+            }
+            // Глубина по экрану: при x и y кадра (−1…1) и в его середине.
+            let line = near * vec3(n.xy * ray_scale, dot(n.xy * ray_scale, clip_from_view[2].xy) - n.z);
+            // То же по клеткам: при номере клетки по x и y и в середине нулевой.
+            let by_cell = vec3(line.x * 2.0 * cell_size.x, -line.y * 2.0 * cell_size.y, line.x * (cell_size.x - 1.0) + line.y * (1.0 - cell_size.y) + line.z);
+            // От середины клетки до края.
+            let edge = dot(abs(line.xy), cell_size);
+            let enter = 1.0 / (middle - sign(middle) * reach);
+            let far_side = 1.0 / (middle + sign(middle) * reach);
+            front[k] = by_cell * enter + vec3(0.0, 0.0, edge * abs(enter));
+            leave[k] = by_cell * far_side - vec3(0.0, 0.0, edge * abs(far_side));
+        }
+    }
     for (var y = first.y; y <= last.y; y += 1) {
         for (var x = first.x; x <= last.x; x += 1) {
             let occluder = textureLoad(depth_pyramid, vec2<i32>(x, y), level).x;
@@ -388,8 +471,13 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
                 if (!(near * sqrt(1.0 + dot(ray, ray)) < away * occluder)) {
                     return false;
                 }
-            } else if (!(depth < occluder)) {
-                return false;
+            } else {
+                let cell = vec3(f32(x), f32(y), 1.0);
+                let nearest = min(min(depth, dot(cell, front[0])), min(dot(cell, front[1]), dot(cell, front[2])));
+                let gone = max(max(dot(cell, leave[0]), dot(cell, leave[1])), dot(cell, leave[2]));
+                if (!(nearest < max(occluder, gone))) {
+                    return false;
+                }
             }
         }
     }
@@ -402,15 +490,16 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
 mod tests {
     use super::*;
 
-    /// Исходники bevy_pbr той версии, с которой собирается игра.
+    /// Исходник Bevy (`крейт/путь`) той версии, с которой собирается игра.
     fn bevy_source(path: &str) -> Option<String> {
+        let (krate, path) = path.split_once('/')?;
         let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).ok()?;
-        let version = lock.split("name = \"bevy_pbr\"\nversion = \"").nth(1)?.split('"').next()?;
+        let version = lock.split(&format!("name = \"{krate}\"\nversion = \"")).nth(1)?.split('"').next()?;
         let cargo = std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from).or_else(|| {
             Some(Path::new(&std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?).join(".cargo"))
         })?;
         std::fs::read_dir(cargo.join("registry/src")).ok()?.flatten().find_map(|index| {
-            let file = index.path().join(format!("bevy_pbr-{version}/src")).join(path.strip_prefix("bevy_pbr/")?);
+            let file = index.path().join(format!("{krate}-{version}/src")).join(path);
             std::fs::read_to_string(file).ok()
         })
     }

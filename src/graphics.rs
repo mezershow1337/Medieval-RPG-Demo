@@ -412,7 +412,7 @@ impl Plugin for GraphicsPlugin {
         // Узлы дальней земли — один код для предпрохода и основного прохода.
         bevy::shader::load_shader_library!(app, "shaders/far_land.wesl");
         bevy::shader::load_shader_library!(app, "shaders/far_air.wesl");
-        app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin));
+        app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin, crate::water_sky::WaterSkyPlugin));
         app.add_plugins((
             // Поверхности рисуются материалами видов с общей таблицей (`surface_table`).
             crate::surface_table::SurfaceTablePlugin,
@@ -945,7 +945,7 @@ pub fn variant_push(variant: u8) -> f32 {
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
 /// `None` — остаётся чисто процедурным (мозаика, листва, вода, угли, знамёна, лепестки).
-fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
+pub(crate) fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
     use crate::surface_layers::*;
     Some(match mat {
         Mat::DarkStone => (L_ASHLAR, L_ASHLAR, 0.85, 1.0),
@@ -1442,18 +1442,19 @@ fn log_fps(time: Res<Time<Real>>, clock: Option<Res<crate::world_clock::WorldClo
 
 // ---------- Камера и пост-обработка ----------
 
+/// Лёгкое затемнение углов кадра, как у объектива.
+pub const VIGNETTE: Vignette =
+    Vignette { intensity: 0.32, radius: 0.85, smoothness: 3.0, roundness: 1.0, center: Vec2::splat(0.5), edge_compensation: 1.0, color: Color::BLACK };
+
 fn setup_camera(event: On<Add<Camera3d>>, mut commands: Commands) {
     // Сглаживание, блум, SSAO, объёмный туман, дымка и дальность — по настройкам
     // (см. `settings::apply_cameras`).
     let m = mood();
-    commands.entity(event.entity).insert((
-        Hdr,
-        Tonemapping::TonyMcMapface,
-        color_grading(&m),
-        // Лёгкое затемнение углов кадра, как у объектива.
-        Vignette { intensity: 0.32, radius: 0.85, smoothness: 3.0, ..default() },
-        Msaa::Off,
-    ));
+    commands.entity(event.entity).insert((Hdr, Tonemapping::TonyMcMapface, color_grading(&m), Msaa::Off));
+    // Обычно углы темнеют в самом переводе цвета (см. `bevy_shaders`), без отдельного прохода.
+    if !crate::bevy_shaders::draws_vignette() {
+        commands.entity(event.entity).insert(VIGNETTE);
+    }
 }
 
 /// Дальняя дымка того же цвета, что горизонт неба (см. `Mood`). Не дальше дальности

@@ -2,12 +2,30 @@ import package::render::{
     mesh_bindings::mesh,
     mesh_functions,
     skinning,
-    morph::{morph_position, morph_normal, morph_tangent},
+    morph::{morph_position, morph_normal, morph_tangent, morph_use, morph_descriptors, morph_targets},
     forward_io::{Vertex, UncompressedVertex, VertexOutput, decompress_vertex},
     view_transformations::position_world_to_clip,
 };
 
-@if(MORPH_TARGETS)
+// Medieval RPG patch: only the targets in use, see `morph.wesl`.
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+fn morph_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> UncompressedVertex {
+    var vertex = vertex_in;
+    let vertex_index = vertex.index - mesh[instance_index].first_vertex_index;
+    let descriptor = morph_descriptors[mesh[instance_index].morph_descriptor_index];
+    for (var i: u32 = 0u; i < descriptor.weight_count; i ++) {
+        let target_use = morph_use(descriptor, i);
+        let at = descriptor.targets_offset + target_use.target_index * descriptor.vertex_count + vertex_index;
+        vertex.position += target_use.weight * morph_targets[at].position;
+        @if(VERTEX_NORMALS)
+        vertex.normal += target_use.weight * morph_targets[at].normal;
+        @if(VERTEX_TANGENTS)
+        vertex.tangent += vec4(target_use.weight * morph_targets[at].tangent, 0.0);
+    }
+    return vertex;
+}
+
+@if(MORPH_TARGETS && SKINS_USE_UNIFORM_BUFFERS)
 /// The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 /// See https://github.com/gfx-rs/naga/issues/2416
 fn morph_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> UncompressedVertex {

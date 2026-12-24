@@ -7,8 +7,8 @@
 
 use super::*;
 
-const W: usize = 1280;
-const H: usize = 720;
+const W: usize = 1920;
+const H: usize = 1080;
 
 /// Меш для проверки: треугольники и рамка в мировых координатах.
 struct Item {
@@ -20,6 +20,8 @@ struct Item {
     far: bool,
     /// Глубина дальней земли у каждой точки своя (far_depth.wesl), а не разложена от вершин.
     exact: bool,
+    /// Материал уровня и какие атрибуты есть у вершин (от них — вариант шейдера).
+    surface: Option<(Mat, String)>,
 }
 
 fn item(name: String, mesh: &Mesh, origin: Vec3, far: bool) -> Option<Item> {
@@ -27,7 +29,7 @@ fn item(name: String, mesh: &Mesh, origin: Vec3, far: bool) -> Option<Item> {
     let pos: Vec<Vec3> = pos.iter().map(|p| Vec3::from(*p) + origin).collect();
     let idx: Vec<usize> = mesh.indices()?.iter().collect();
     let (lo, hi) = pos.iter().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
-    Some(Item { name, tris: idx.chunks_exact(3).map(|t| [pos[t[0]], pos[t[1]], pos[t[2]]]).collect(), lo, hi, far, exact: false })
+    Some(Item { name, tris: idx.chunks_exact(3).map(|t| [pos[t[0]], pos[t[1]], pos[t[2]]]).collect(), lo, hi, far, exact: false, surface: None })
 }
 
 /// Участок дальней земли — с той рамкой, что получает видеокарта.
@@ -120,11 +122,13 @@ struct Frame {
     hides: Option<Box<dyn Fn(Vec3) -> bool>>,
     /// Сдвиг центров точек, как у TAA.
     jitter: Vec2,
+    /// Нормали нарисованных треугольников (по номеру в `tri`).
+    normals: Vec<Vec3>,
 }
 
 impl Frame {
     fn new() -> Self {
-        Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H], tri: vec![0; W * H], drawn: 0, hides: None, jitter: Vec2::ZERO }
+        Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H], tri: vec![0; W * H], drawn: 0, hides: None, jitter: Vec2::ZERO, normals: vec![Vec3::ZERO] }
     }
 
     /// `exact` — глубина дальней земли считается у каждой точки, а не раскладывается от вершин.
@@ -151,6 +155,7 @@ impl Frame {
         let s: Vec<Vec3> = poly.iter().map(|p| Vec3::new((0.5 + 0.5 * p.x / (p.z * eye.tx)) * W as f32, (0.5 - 0.5 * p.y / (p.z * eye.ty)) * H as f32, 1.0 / p.z)).collect();
         let limit = if far { 0.0 } else { 1.0 / eye.dome };
         self.drawn += 1;
+        self.normals.push((t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero());
         for k in 1..s.len() - 1 {
             let (a, b, c) = (s[0], s[k], s[k + 1]);
             let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
@@ -211,6 +216,58 @@ impl Frame {
         (quads * 4) as f32 / pixels.max(1) as f32
     }
 
+    /// Как точки города ложатся в волны видеокарты (64 точки — 16 четвёрок подряд, у каждого из
+    /// четырёх растеризаторов свои клетки 32 × 32): `of` — (вариант шейдера, место в очереди
+    /// отрисовки, строка таблицы, слои фото с повтором сверху) у меша. Волна считает точку целиком
+    /// столько раз, сколько в ней разных строк (`SURF_WAVE`), а фото — по разу на каждую проекцию,
+    /// что нужна хоть одной её точке. Возвращает (волн, кругов, проекций сейчас, проекций, если у
+    /// каждой точки свои подряд).
+    fn waves(&self, of: impl Fn(u32) -> Option<(u32, u32, u32, bool)>) -> [usize; 4] {
+        let mut quads: Vec<(u32, u32, u32, u32, u32, u8, u8)> = Vec::new();
+        for y in (0..H).step_by(2) {
+            for x in (0..W).step_by(2) {
+                let mut seen = [0u32; 4];
+                for (k, at) in [y * W + x, y * W + x + 1, (y + 1) * W + x, (y + 1) * W + x + 1].into_iter().enumerate() {
+                    let t = self.tri[at];
+                    if self.owner[at] == u32::MAX || seen[..k].contains(&t) {
+                        continue;
+                    }
+                    seen[k] = t;
+                    let Some((variant, order, row, two)) = of(self.owner[at]) else { continue };
+                    // Проекции с заметным весом, как в `photo_triplanar`: стены по x и по z, верх.
+                    let n = self.normals[t as usize].abs();
+                    let w = n * n * n * n;
+                    let w = w / (w.x + w.y + w.z);
+                    let mut mask = 0u8;
+                    for (bit, v) in [(1, w.x), (2, w.z), (if two { 12 } else { 4 }, w.y)] {
+                        if v > 1.0 / 256.0 {
+                            mask |= bit;
+                        }
+                    }
+                    let se = ((x / 32) + (y / 32) * 2) as u32 & 3;
+                    quads.push((variant * 4 + se, order, t, (y * W + x) as u32, row, mask, mask.count_ones() as u8));
+                }
+            }
+        }
+        quads.sort_unstable();
+        let mut out = [0; 4];
+        for group in quads.chunk_by(|a, b| a.0 == b.0) {
+            for wave in group.chunks(16) {
+                out[0] += 1;
+                let mut rows: Vec<u32> = wave.iter().map(|q| q.4).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                out[1] += rows.len();
+                for r in rows {
+                    let own = || wave.iter().filter(|q| q.4 == r);
+                    out[2] += own().fold(0, |m, q| m | q.5).count_ones() as usize;
+                    out[3] += own().map(|q| q.6).max().unwrap() as usize;
+                }
+            }
+        }
+        out
+    }
+
     /// Пирамида глубины, как у Bevy: стороны нижнего мипа — степени двойки, в каждой клетке — самая
     /// дальняя глубина.
     fn pyramid(&self) -> Vec<(usize, usize, Vec<f32>)> {
@@ -262,11 +319,39 @@ fn cells(pyr: &[(usize, usize, Vec<f32>)], a: Vec2, b: Vec2, n: usize) -> (usize
         .unwrap()
 }
 
-/// Закрыт ли меш уровня: вся рамка дальше нарисованного (`mrpg_hidden` в bevy_shaders.rs).
-fn hidden(pyr: &[(usize, usize, Vec<f32>)], (a, b, z): (Vec2, Vec2, f32), n: usize) -> bool {
+/// Глубина (1/z) граней рамки линейна по экрану: при X, при Y (от −1 до 1) и в середине кадра.
+/// Первые — грани, повёрнутые к камере, вторые — те, где луч из рамки выходит.
+fn faces(eye: &Eye, i: &Item) -> [Vec<Vec3>; 2] {
+    let rows = eye.view.matrix3.transpose();
+    // Строки вида: вправо, вверх, назад.
+    let (right, up, ahead) = (Vec3::from(rows.x_axis), Vec3::from(rows.y_axis), -Vec3::from(rows.z_axis));
+    let mid = (i.lo + i.hi) * 0.5 - eye.at;
+    let half = (i.hi - i.lo) * 0.5 + 0.01 + 2.0e-4 * mid.length();
+    let side = |s: f32| {
+        (0..3)
+            .filter(|&k| mid[k].abs() > half[k])
+            .map(|k| Vec3::new(right[k] * eye.tx, up[k] * eye.ty, ahead[k]) / (mid[k] + s * mid[k].signum() * half[k]))
+            .collect()
+    };
+    [side(-1.0), side(1.0)]
+}
+
+/// Закрыт ли меш уровня: в каждой клетке рамка дальше нарисованного или её там нет
+/// (`mrpg_hidden` в bevy_shaders.rs).
+fn hidden(pyr: &[(usize, usize, Vec<f32>)], eye: &Eye, i: &Item, (a, b, z): (Vec2, Vec2, f32), n: usize) -> bool {
+    let [front, leave] = faces(eye, i);
     let (l, p, q) = cells(pyr, a, b, n);
-    let (w, _, m) = &pyr[l];
-    (p[1]..=q[1]).all(|y| (p[0]..=q[0]).all(|x| z < m[y * w + x]))
+    let (w, h, m) = &pyr[l];
+    (p[1]..=q[1]).all(|y| {
+        (p[0]..=q[0]).all(|x| {
+            let at = Vec2::new((x as f32 + 0.5) / *w as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / *h as f32 * 2.0);
+            let mid = |v: &Vec3| v.x * at.x + v.y * at.y + v.z;
+            let edge = |v: &Vec3| v.x.abs() / *w as f32 + v.y.abs() / *h as f32;
+            let near = front.iter().map(|v| mid(v) + edge(v)).fold(z, f32::min);
+            let gone = leave.iter().map(|v| mid(v) - edge(v)).fold(m[y * w + x], f32::max);
+            near < gone
+        })
+    })
 }
 
 /// Закрыт ли участок дальней земли: сравниваются расстояния (она ложится у купола неба) — тоже
@@ -288,11 +373,16 @@ fn far_hidden(pyr: &[(usize, usize, Vec<f32>)], eye: &Eye, i: &Item, (a, b, _): 
 
 fn culled(pyr: &[(usize, usize, Vec<f32>)], eye: &Eye, i: &Item) -> bool {
     let n = crate::bevy_shaders::CULL_CELLS;
-    eye.rect(i).is_some_and(|r| if i.far { far_hidden(pyr, eye, i, r, n) } else { hidden(pyr, r, n) })
+    eye.rect(i).is_some_and(|r| if i.far { far_hidden(pyr, eye, i, r, n) } else { hidden(pyr, eye, i, r, n) })
 }
 
 /// Все меши уровня, как их строит `spawn_level`.
 fn level_parts() -> Vec<DecorMesh> {
+    build_decor_meshes(level_pieces(), DetailSplit::from_env())
+}
+
+/// Геометрия уровня по кускам «материал × участок».
+fn level_pieces() -> Vec<((Mat, Chunk), MeshBuilder)> {
     keep_meshes();
     let layout = shared_full();
     let mut decor = layout.decor.clone();
@@ -309,7 +399,7 @@ fn level_parts() -> Vec<DecorMesh> {
     }
     let mut decor: Vec<((Mat, Chunk), MeshBuilder)> = decor.into_iter().collect();
     decor.sort_by_key(|(k, _)| *k);
-    build_decor_meshes(decor, DetailSplit { cell: Some(16.0), shell: true, no_cpu_culling: false, lod: true })
+    decor
 }
 
 #[test]
@@ -334,7 +424,8 @@ fn view_census() {
                 Some((_, m)) => m.as_ref()?,
                 None => &p.mesh,
             };
-            let i = item(format!("{:?}", p.mat), mesh, p.origin, false)?;
+            let mut i = item(format!("{:?}", p.mat), mesh, p.origin, false)?;
+            i.surface = Some((p.mat, format!("{:?}", mesh.attributes().map(|(a, _)| a.name).collect::<Vec<_>>())));
             eye.sees(&i).then_some(i)
         })
         .into_iter()
@@ -378,6 +469,31 @@ fn view_census() {
                 frame.shading(|o| items[o as usize].far == far),
             );
         }
+        // Порядок отрисовки: как пришёл из уровня, вперемешку (после поворотов камеры Bevy ставит
+        // меши на свободные места) и по строкам таблицы.
+        let mut variants: Vec<String> = Vec::new();
+        let of: Vec<Option<(u32, u32, bool)>> = items
+            .iter()
+            .map(|i| {
+                let (mat, layout) = i.surface.as_ref()?;
+                let m = crate::graphics::surface_material(*mat);
+                let key = format!("{:?} {layout}", crate::graphics::SurfaceKey::from(&m.extension));
+                let v = variants.iter().position(|k| *k == key).unwrap_or_else(|| {
+                    variants.push(key);
+                    variants.len() - 1
+                });
+                let top = crate::graphics::photo_layers(*mat).map_or(0, |p| p.0);
+                Some((v as u32, *mat as u32, ![0, 1, 4, 5, 10, 11, 13, 14, 41, 42].contains(&top)))
+            })
+            .collect();
+        let mix = |k: u32| k.wrapping_mul(2654435761) >> 7;
+        for (name, order) in [("как в уровне", 0), ("вперемешку", 1), ("по материалам", 2)] {
+            let w = frame.waves(|o| {
+                let (v, row, two) = of[o as usize]?;
+                Some((v, match order { 0 => o, 1 => mix(o), _ => (row << 16) | (o & 0xffff) }, row, two))
+            });
+            println!("  волны, порядок {name}: {} волн, кругов на волну {:.2}, проекций на круг {:.2}, подряд {:.2}", w[0], w[1] as f32 / w[0] as f32, w[2] as f32 / w[1] as f32, w[3] as f32 / w[1] as f32);
+        }
         let mut mats: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
         for i in items.iter().filter(|i| !i.far && !culled(&pyr, &eye, i)) {
             let m = mats.entry(&i.name).or_default();
@@ -386,6 +502,25 @@ fn view_census() {
         let mut mats: Vec<_> = mats.into_iter().collect();
         mats.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
         println!("  рисуются: {}", mats.iter().take(14).map(|(m, (n, t))| format!("{m} {n} / {}", t / 1000)).collect::<Vec<_>>().join(", "));
+        // Кто красит лишнее: точки, видимые от материала, и сколько раз красится каждая (мелкие
+        // треугольники красятся четвёрками), и как материал упрощён на показанных ступенях.
+        let mut full: std::collections::BTreeMap<String, [usize; 3]> = Default::default();
+        for p in &parts {
+            let d = ((eye.at - p.origin).abs() - p.half).max(Vec3::ZERO).length();
+            let step = p.lods.iter().take_while(|(e, _)| d >= e / (0.5 * px)).count();
+            let shown = if step == 0 { Some(&p.mesh) } else { p.lods[step - 1].1.as_ref() };
+            let Some(i) = shown.and_then(|m| item(String::new(), m, p.origin, false)).filter(|i| eye.sees(i) && !culled(&pyr, &eye, i)) else { continue };
+            let f = full.entry(format!("{:?}", p.mat)).or_default();
+            f[0] += p.mesh.indices().map_or(0, |i| i.len() / 3);
+            f[1] += i.tris.len();
+            f[2] += if step == 0 && d > 26.0 { i.tris.len() } else { 0 };
+        }
+        for (m, (n, t)) in mats.iter().take(8) {
+            let mine = |o: u32| !items[o as usize].far && items[o as usize].name == *m;
+            let points = items.iter().zip(&pixels).filter(|(i, _)| !i.far && i.name == *m).map(|(_, p)| *p as usize).sum::<usize>();
+            let f = full.get(*m).copied().unwrap_or_default();
+            println!("    {m}: мешей {n}, тыс. треугольников {} (в полной геометрии {}, без ступеней дальше 26 м {}), точек {points}, красится на каждую {:.2}", t / 1000, f[0] / 1000, f[2] / 1000, frame.shading(mine));
+        }
         for (k, i) in items.iter().enumerate().filter(|(k, _)| pixels[*k] > 0) {
             assert!(!culled(&pyr, &eye, i), "{} отсеян, а виден {} пикселями", i.name, pixels[k]);
         }
@@ -484,25 +619,28 @@ fn lod_audit() {
     let parts: Vec<DecorMesh> = level_parts().into_iter().filter(|p| only.as_ref().is_none_or(|m| *m == format!("{:?}", p.mat))).collect();
     println!("меши уровня: {:.1} с", t0.elapsed().as_secs_f32());
     let count = |m: &Mesh| m.indices().map_or(0, |i| i.len() / 3);
-    let mut sums: std::collections::BTreeMap<String, [usize; 6]> = Default::default();
+    let mut sums: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
     for p in &parts {
         let full = count(&p.mesh);
-        let s = sums.entry(format!("{:?}", p.mat)).or_default();
+        let s = sums.entry(format!("{:?}", p.mat)).or_insert_with(|| vec![0; lod_errors().len() + 2]);
         s[0] += 1;
         // Ступени, которой у клетки нет, соответствует прежняя.
         let mut last = full;
         s[1] += full;
-        for (k, e) in LOD_ERRORS.iter().enumerate() {
+        for (k, e) in lod_errors().iter().enumerate() {
             if let Some((_, m)) = p.lods.iter().find(|l| l.0 == *e) {
                 last = m.as_ref().map_or(0, count);
             }
             s[2 + k] += last;
         }
     }
-    println!("материал: клеток; тыс. треугольников — полных и по ступеням {LOD_ERRORS:?} м");
-    for (k, [n, t @ ..]) in sums {
-        println!("{k:22} {n:5}  {}", t.map(|t| format!("{:.1}", t as f32 / 1000.0)).join(" "));
+    println!("материал: клеток; тыс. треугольников — полных и по ступеням {:?} м", lod_errors());
+    let mut total = vec![0; lod_errors().len() + 2];
+    for (k, s) in sums {
+        total.iter_mut().zip(&s).for_each(|(t, s)| *t += s);
+        println!("{k:22} {:5}  {}", s[0], s[1..].iter().map(|t| format!("{:.1}", *t as f32 / 1000.0)).collect::<Vec<_>>().join(" "));
     }
+    println!("всего {total:?}");
     let cells: Vec<DecorMesh> = parts.into_iter().filter(|p| !p.lods.is_empty()).step_by(step).collect();
     let tris = |mesh: &Mesh| item(String::new(), mesh, Vec3::ZERO, false).map_or(Vec::new(), |i| i.tris);
     let rows = par_map(cells, |p| {
@@ -539,6 +677,45 @@ fn lod_audit() {
     }
 }
 
+/// Что мешает упростить клетки: тысячи треугольников при допусках 8 и 20 см — как сейчас, без
+/// запрета двигать края, со свободными нормалями, без того и другого и ещё без сверки ширины
+/// предметов. `cargo test --release lod_limits -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn lod_limits() {
+    let how = DetailSplit { cluster: false, ..DetailSplit::from_env() };
+    let mut cells: std::collections::BTreeMap<CellKey, MeshBuilder> = Default::default();
+    for (_, parts) in par_map(level_pieces(), |((mat, chunk), mb)| split_piece(mat, chunk, mb, how)) {
+        for (key, mb) in parts {
+            let m = cells.entry(key).or_default();
+            m.mark(0);
+            m.append(mb);
+        }
+    }
+    let rows = par_map(cells.into_iter().collect(), |((mat, shell, _, _), mb): (CellKey, MeshBuilder)| {
+        let islands = (!matches!(mat, Mat::HerbGreen | Mat::HerbSilver | Mat::Terrain)).then(|| mb.islands());
+        let dev = if matches!(mat, Mat::Earth | Mat::Terrain) { GROUND_NORMAL_DEV } else { geom::LOD_NORMAL_DEV };
+        let mut out = vec![mb.tri_count()];
+        for e in [0.08, 0.2] {
+            for (dev, border, wide) in [(dev, shell, true), (dev, false, true), (1.0, shell, true), (1.0, false, true), (1.0, false, false)] {
+                out.push(mb.simplified(islands.as_ref().filter(|_| wide), mb.indices(), e, e, dev, border).len() / 3);
+            }
+        }
+        (format!("{mat:?}{}", if shell { " крупное" } else { "" }), out)
+    });
+    let mut sums: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for (k, v) in rows {
+        let s = sums.entry(k).or_insert_with(|| vec![0; v.len()]);
+        s.iter_mut().zip(v).for_each(|(s, v)| *s += v);
+    }
+    let mut sums: Vec<_> = sums.into_iter().collect();
+    sums.sort_by_key(|(_, v)| std::cmp::Reverse(v[6]));
+    println!("полных; 0,08 и 0,2 м: сейчас, края свободны, нормали свободны, всё свободно, без сверки ширины");
+    for (k, v) in sums.iter().take(24) {
+        println!("{k:22} {}", v.iter().map(|t| format!("{:.0}", *t as f32 / 1000.0)).collect::<Vec<_>>().join(" "));
+    }
+}
+
 /// Самая далёкая от `to` точка поверхности `from`: `n` точек, поровну по площади.
 fn farthest(from: &[[Vec3; 3]], to: &[[Vec3; 3]], n: usize) -> (f32, Vec3) {
     let area = |t: &[Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).length() * 0.5;
@@ -571,4 +748,98 @@ fn point_triangle(p: Vec3, &[a, b, c]: &[Vec3; 3]) -> f32 {
     }
     let edge = |u: Vec3, v: Vec3| p.distance(u + (v - u) * ((p - u).dot(v - u) / (v - u).length_squared().max(1e-12)).clamp(0.0, 1.0));
     edge(a, b).min(edge(b, c)).min(edge(c, a))
+}
+
+/// Сколько стоила бы тень города в дальних каскадах отдельной лёгкой сеткой.
+#[test]
+#[ignore]
+fn shadow_tiles_census() {
+    use crate::shadow_reach::SunReach;
+    use bevy::camera::{CameraProjection, PerspectiveProjection};
+    use bevy::camera::primitives::Aabb;
+    use bevy::math::{Affine3A, Vec3A};
+    let parts = level_parts();
+    println!("мешей {}", parts.len());
+    let positions = |m: &Mesh| -> (Vec<Vec3>, Vec<u32>) {
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { return Default::default() };
+        (p.iter().map(|p| Vec3::from(*p)).collect(), m.indices().map(|i| i.iter().map(|i| i as u32).collect()).unwrap_or_default())
+    };
+    let casts = |m: Mat| !matches!(m, Mat::Water | Mat::Terrain | Mat::Leaves | Mat::Conifer | Mat::HerbGreen | Mat::HerbSilver | Mat::Glass);
+    let cell: f32 = std::env::var("MRPG_TILE").ok().and_then(|v| v.parse().ok()).unwrap_or(32.0);
+    let mut tiles: std::collections::BTreeMap<(i32, i32), Vec<&DecorMesh>> = Default::default();
+    for p in parts.iter().filter(|p| casts(p.mat) && p.cell) {
+        tiles.entry(((p.origin.x / cell).floor() as i32, (p.origin.z / cell).floor() as i32)).or_default().push(p);
+    }
+    let steps: Vec<f32> = std::env::var("MRPG_TILE_STEPS").unwrap_or("0.04,0.12".into()).split(',').map(|e| e.parse().unwrap()).collect();
+    println!("плиток {}", tiles.len());
+    let mut made: Vec<Vec<(Vec3, Vec3, usize)>> = Vec::new();
+    for &e in &steps {
+        let t0 = std::time::Instant::now();
+        let list: Vec<Vec<&DecorMesh>> = tiles.values().cloned().collect();
+        let out: Vec<(Vec3, Vec3, usize, usize, usize, usize)> = par_map(list, |parts: Vec<&DecorMesh>| {
+            let (mut pos, mut idx): (Vec<[f32; 3]>, Vec<u32>) = Default::default();
+            let mut at: HashMap<[u32; 3], u32> = HashMap::new();
+            let mut full = 0;
+            for p in &parts {
+                full += p.mesh.indices().map_or(0, |i| i.len() / 3);
+                let src = match p.lods.iter().take_while(|(l, _)| *l <= 0.5 * e).last() { Some((_, m)) => m.as_ref(), None => Some(&p.mesh) };
+                let Some(src) = src else { continue };
+                let (sp, si) = positions(src);
+                let map: Vec<u32> = sp.iter().map(|q| { let q = (*q + p.origin).to_array(); *at.entry(q.map(|x| ((x * 1000.0).round() as i32) as u32)).or_insert_with(|| { pos.push(q); pos.len() as u32 - 1 }) }).collect();
+                idx.extend(si.chunks_exact(3).map(|t| [map[t[0] as usize], map[t[1] as usize], map[t[2] as usize]]).filter(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]).flatten());
+            }
+            let used = parts.iter().any(|p| p.lods.iter().any(|(l, _)| *l <= 0.5 * e));
+            let left = if used { e - 0.02 } else { e };
+            let options = meshopt::SimplifyOptions::ErrorAbsolute | meshopt::SimplifyOptions::Prune;
+            let out = meshopt::simplify_decoder(&idx, &pos, 0, left, options, None);
+            let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+            out.iter().for_each(|&v| { let q = Vec3::from(pos[v as usize]); lo = lo.min(q); hi = hi.max(q); });
+            (lo, hi, out.len() / 3, full, idx.len() / 3, pos.len())
+        });
+        println!("допуск {e} м: треугольников {} из {} (взято {}), {:.1} с на всех ядрах", out.iter().map(|o| o.2).sum::<usize>(), out.iter().map(|o| o.3).sum::<usize>(), out.iter().map(|o| o.4).sum::<usize>(), t0.elapsed().as_secs_f32());
+        made.push(out.into_iter().filter(|o| o.2 > 0).map(|o| (o.0, o.1, o.2)).collect());
+    }
+    let sun = crate::world_clock::sun_dir(14.0 * 3600.0);
+    println!("солнце {sun:.2}");
+    let to = Vec3A::from(-sun.normalize());
+    let bounds = [(6.0, 0.01), (17.9, 0.03), (53.5, 0.089), (160.0, 0.265)];
+    for view in ["agora,-16,12,16,0,0,0", "agora,-8,1.7,6,10,1.5,-6", "agora,90,70,90,0,0,0", "port_market,0,1.7,-14,0,1.5,10", "garrison,-8,1.7,8,8,1.5,-8"] {
+        let t: Vec<&str> = view.split(',').collect();
+        let v: Vec<f32> = t[1..].iter().map(|x| x.trim().parse().unwrap()).collect();
+        let p = super::place_pos(t[0]).unwrap();
+        let tf = Transform::from_translation(p + Vec3::new(v[0], v[1], v[2])).looking_at(p + Vec3::new(v[3], v[4], v[5]), Vec3::Y);
+        let camera = GlobalTransform::from(tf);
+        let projection = PerspectiveProjection { fov: 80f32.to_radians(), aspect_ratio: 16.0 / 9.0, near: 0.1, far: 600.0, ..default() };
+        let frustum = projection.compute_frustum(&camera);
+        let px = 2.0 * 40f32.to_radians().tan() / 1080.0;
+        let mut near = 0.0;
+        let mut line = format!("{view}:");
+        for (i, (far, texel)) in bounds.into_iter().enumerate() {
+            let reach = SunReach::new(&frustum, &camera, (near, far), to, 0.3 + 8.0 * texel);
+            near = far * 0.8;
+            let (mut n, mut tri, mut rest, mut rest_n) = (0, 0, 0, 0);
+            for p in &parts {
+                if matches!(p.mat, Mat::Water) { continue; }
+                let aabb = Aabb { center: Vec3A::ZERO, half_extents: p.half.into() };
+                if reach.misses(&aabb, &Affine3A::from_translation(p.origin)) { continue; }
+                let d = ((tf.translation - p.origin).abs() - p.half).max(Vec3::ZERO).length();
+                let m = match p.lods.iter().take_while(|(e, _)| d >= e / (0.5 * px)).last() { Some((_, m)) => m.as_ref(), None => Some(&p.mesh) };
+                let Some(m) = m else { continue };
+                let k = m.indices().map_or(0, |i| i.len() / 3);
+                if casts(p.mat) && p.cell { n += 1; tri += k; } else { rest_n += 1; rest += k; }
+            }
+            line += &format!("  к{i} сейчас {n}/{} (прочее {rest_n}/{})", tri / 1000, rest / 1000);
+            for (e, tiles) in steps.iter().zip(&made) {
+                if 2.0 * e > texel * 1.2 { continue; }
+                let (mut n, mut tri) = (0, 0);
+                for (lo, hi, k) in tiles {
+                    let aabb = Aabb::from_min_max(*lo, *hi);
+                    if reach.misses(&aabb, &Affine3A::IDENTITY) { continue; }
+                    n += 1; tri += k;
+                }
+                line += &format!(" → {e}: {n}/{}", tri / 1000);
+            }
+        }
+        println!("{line}");
+    }
 }

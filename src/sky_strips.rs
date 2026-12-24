@@ -32,9 +32,11 @@ pub trait SkyMap: AsBindGroup + Clone + Send + Sync + 'static {
     const SHADER: &'static str;
     /// Имя в замерах видеокарты.
     const NAME: &'static str;
+    /// Картинка карты.
+    const FORMAT: TextureFormat = FORMAT;
 }
 
-/// Картинка карты: в неё пишут эти проходы, её же читают небо и вода.
+/// Обычная картинка карты: в неё пишут эти проходы, её же читают небо и вода.
 pub const FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
 /// Что нарисовать в этом кадре.
@@ -91,7 +93,7 @@ fn init<M: SkyMap>(mut commands: Commands, device: Res<RenderDevice>, cache: Res
         vertex: screen.to_vertex_state(),
         fragment: Some(FragmentState {
             shader: assets.load(M::SHADER),
-            targets: vec![Some(ColorTargetState { format: FORMAT, blend: None, write_mask: ColorWrites::ALL })],
+            targets: vec![Some(ColorTargetState { format: M::FORMAT, blend: None, write_mask: ColorWrites::ALL })],
             ..default()
         }),
         ..default()

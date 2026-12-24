@@ -38,6 +38,7 @@
 //! солнца сверяется с ней; расхождения (их быть не должно) — в журнал.
 
 use crate::far_terrain::FarChunk;
+use crate::person_shadow::ShadowStep;
 use crate::shadow_reach::{self, lamp_views};
 use bevy::camera::primitives::{Aabb, CUBE_MAP_FACES, CubemapFrusta, Frustum, Sphere};
 use bevy::camera::visibility::{
@@ -241,7 +242,8 @@ fn check_views(
             Has<NoFrustumCulling>,
             Option<&VisibilityRange>,
         ),
-        Without<NoCpuCulling>,
+        // Фигуры, что отбрасывают тени людей (`person_shadow`), камере не видны.
+        (Without<NoCpuCulling>, Without<ShadowStep>),
     >,
     domes: Query<(&GlobalTransform, &InheritedVisibility, Option<&RenderLayers>), With<crate::graphics::SkyDome>>,
     check: Option<Res<RangeCheck>>,
@@ -358,7 +360,7 @@ fn check_point_lights(
     mut point_lights: Query<(&PointLight, &GlobalTransform, &CubemapFrusta, &mut CubemapVisibleEntities, Option<&RenderLayers>)>,
     mut spot_lights: Query<(&SpotLight, &GlobalTransform, &Frustum, &mut VisibleMeshEntities, Option<&RenderLayers>)>,
     mut casters: Query<
-        (Entity, &InheritedVisibility, &mut ViewVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>),
+        (Entity, &InheritedVisibility, &mut ViewVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>, Option<&ShadowStep>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
     mut camera_query: Query<(Entity, &RenderTarget), With<Camera>>,
@@ -408,10 +410,14 @@ fn check_point_lights(
                     std::array::from_fn(|i| reach.as_ref().is_none_or(|views| views.iter().any(|v| !v.face_misses(Vec3A::from(CUBE_MAP_FACES[i].target)))));
                 casters.par_iter_mut().for_each_init(
                     || cube_queue.borrow_local_mut(),
-                    |queues, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling, far)| {
+                    |queues, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling, far, step)| {
                         // Краем кадра дальняя земля не режется только для камеры (`FarChunk`).
                         let no_frustum_culling = no_frustum_culling && !far;
                         if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
+                            return;
+                        }
+                        // Огонь близко: из ступеней фигуры человека ему нужна самая точная.
+                        if step.is_some_and(|s| s.0 != 0) {
                             return;
                         }
                         if let Some(range) = range
@@ -462,9 +468,13 @@ fn check_point_lights(
                 let light_sphere = Sphere { center: Vec3A::from(transform.translation()), radius: light.range };
                 casters.par_iter_mut().for_each_init(
                     || spot_queue.borrow_local_mut(),
-                    |queue, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling, far)| {
+                    |queue, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling, far, step)| {
                         let no_frustum_culling = no_frustum_culling && !far;
                         if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
+                            return;
+                        }
+                        // Огонь близко: из ступеней фигуры человека ему нужна самая точная.
+                        if step.is_some_and(|s| s.0 != 0) {
                             return;
                         }
                         if let Some(range) = range

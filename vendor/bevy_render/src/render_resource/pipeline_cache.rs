@@ -232,6 +232,9 @@ pub struct PipelineCache {
     needs_shader_reload: bool,
 }
 
+/// MRPG-DEBUG (temporary)
+pub static MRPG_PIPE_HOLD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 impl PipelineCache {
     /// Returns an iterator over the pipelines in the pipeline cache.
     pub fn pipelines(&self) -> impl Iterator<Item = &CachedPipeline> {
@@ -876,7 +879,16 @@ impl PipelineCache {
             }
         }
 
+        // MRPG-DEBUG (temporary): render pipelines stay unfinished for this many frames.
+        let hold = MRPG_PIPE_HOLD.load(core::sync::atomic::Ordering::Relaxed);
+        if hold > 0 {
+            MRPG_PIPE_HOLD.store(hold - 1, core::sync::atomic::Ordering::Relaxed);
+        }
         for id in waiting_pipelines {
+            if hold > 0 && (hold > 1000 || matches!(pipelines[id].descriptor, PipelineDescriptor::RenderPipelineDescriptor(_))) {
+                self.waiting_pipelines.insert(id);
+                continue;
+            }
             self.process_pipeline(&mut pipelines[id], id);
         }
 

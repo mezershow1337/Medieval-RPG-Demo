@@ -134,9 +134,12 @@ pub fn still() -> bool {
     *S.get_or_init(|| std::env::var("MRPG_STILL").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Время шейдеров при `MRPG_STILL=1`, с.
+pub const STILL_AT: f32 = 100.0;
+
 /// Время шейдеров (`globals.time`) при `MRPG_STILL=1` — всегда одно; шаг кадра прежний.
 fn still_time(mut time: ResMut<Time>) {
-    const AT: std::time::Duration = std::time::Duration::from_secs(100);
+    const AT: std::time::Duration = std::time::Duration::from_secs(STILL_AT as u64);
     let d = time.delta().min(AT);
     let mut t = Time::default();
     t.advance_to(AT - d);

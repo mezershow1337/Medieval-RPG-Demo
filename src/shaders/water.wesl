@@ -5,7 +5,7 @@
 //   непрозрачного прохода — «пропускание» Bevy), свет в толще гаснет по Бугеру — Ламберту:
 //   красный уходит первым, вода у берега бирюзовая, в глубине тёмно-зелёная;
 // * отражение: город, стены и корабли — трассировкой по экрану (глубина из предпрохода),
-//   где луч ушёл за кадр — небо с облаками той же формулой, что купол;
+//   где луч ушёл за кадр — небо с облаками той же формулой, что купол (картой, water_sky.wesl);
 // * солнечная и лунная дорожки (GGX с шероховатостью, растущей вдаль);
 // * пена у берега (по глубине) и на гребнях крутых волн, рассеяние в гребнях на просвет;
 // * снизу, из-под воды: окно Снелла (небо и берег сквозь поверхность) и полное внутреннее
@@ -22,7 +22,7 @@ import bevy_pbr::render::{
 };
 import medieval_rpg::shaders::far_land::{far_clip, far_squeezed, far_start};
 import medieval_rpg::shaders::far_air::far_haze;
-import medieval_rpg::shaders::sky_common::{SkyParams, sky_radiance, sky_radiance_parts, mountain_map_uv, dome_uv, vnoise, fbm3};
+import medieval_rpg::shaders::sky_common::{SkyParams, sky_radiance, mountain_map_uv, dome_uv, vnoise, fbm3};
 @if(DISTANCE_FOG)
 import bevy_pbr::render::mesh_view_bindings::fog;
 @if(DISTANCE_FOG)
@@ -76,6 +76,11 @@ var<uniform> cloud_dome: CloudDome;
 var mountain_map: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(107)
 var mountain_map_sampler: sampler;
+// Небо без объёмных облаков и гор (water_sky.wesl), круг «рыбий глаз», как у карты облаков.
+@group(constants::MATERIAL_BIND_GROUP) @binding(108)
+var water_sky: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(109)
+var water_sky_sampler: sampler;
 
 // Как в sky.wesl: сколько ветер унёс облака к этому кадру.
 fn cloud_drift() -> vec3<f32> {
@@ -105,10 +110,12 @@ const SPREAD = array<vec3<f32>, 5>(
 // Небо в отражении — как на куполе: днём кучевые из карты облаков, поверх них горы. `mirror` — луч,
 // отражённый гладкой водой, `rough` — насколько волны вдали разводят от него лучи (`SPREAD`),
 // `far_k` — вода вдали (0..1).
-fn reflected_sky(wp: vec3<f32>, r: vec3<f32>, s: SkyParams, t: f32, mirror: vec3<f32>, rough: f32, far_k: f32) -> vec3<f32> {
+fn reflected_sky(wp: vec3<f32>, r: vec3<f32>, s: SkyParams, mirror: vec3<f32>, rough: f32, far_k: f32) -> vec3<f32> {
     let vol_k = clamp(s.sun.w, 0.0, 1.0) * (1.0 - clamp(s.extra.x, 0.0, 1.0)) * cloud_dome.origin.w;
-    var cover = 0.0;
-    var col = sky_radiance_parts(r, s, t, false, &cover, 1.0 - vol_k, false);
+    // Переливы неба, ореол солнца, пелена и перистые облака — готовой картой. Формула здесь же, в
+    // каждой точке воды, занимала почти половину её работы и столько регистров, что видеокарта
+    // бралась за меньшее число точек сразу.
+    var col = textureSampleLevel(water_sky, water_sky_sampler, dome_uv(r), 0.0).rgb;
     if vol_k > 0.001 && r.y > 0.004 {
         var c = vec4<f32>(0.0);
         if far_k < 0.999 {
@@ -316,30 +323,42 @@ fn scene_color(uv: vec2<f32>) -> vec3<f32> {
     return c;
 }
 
+// Место на экране точки луча: xy — до деления, z — на что делить.
+fn ray_uv(c: vec3<f32>) -> vec2<f32> {
+    let ndc = c.xy / c.z;
+    return vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
 // Отражение по экрану: шагаем по отражённому лучу, пока он не уйдёт за то, что нарисовано
 // в кадре. Возвращает цвет и уверенность (0 — луч ушёл за кадр или в небо).
 fn trace_reflection(wp: vec3<f32>, r: vec3<f32>, jitter: f32) -> vec4<f32> {
     var hit = vec4<f32>(0.0);
     @if(DEPTH_PREPASS && VIEW_TRANSMISSION_TEXTURE) {
+        // Вдоль луча его место на экране (до деления) и глубина меняются по прямой: на матрицы
+        // умножаем раз, а не на каждом шаге. z — расстояние вглубь экрана (w у точки в кадре).
+        let c0 = position_world_to_clip(wp).xyw;
+        let cr = (view.clip_from_world * vec4<f32>(r, 0.0)).xyw;
+        let eye = wp - view.world_position.xyz;
+        let eye2 = dot(eye, eye);
+        let eye_r = 2.0 * dot(eye, r);
         var s = 0.6 + jitter * 0.6;
         var prev = 0.0;
-        for (var i = 0; i < 20; i++) {
-            let p = wp + r * s;
-            let clip = position_world_to_clip(p);
-            if clip.w <= 0.0 {
+        // Дальше 260 м отражению уже не верим (`far` ниже — ноль): туда и не шагаем.
+        for (var i = 0; i < 20 && prev < 260.0; i++) {
+            let clip = c0 + cr * s;
+            if clip.z <= 0.0 {
                 break;
             }
-            let ndc = clip.xy / clip.w;
-            let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            let uv = ray_uv(clip);
             if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
                 break;
             }
-            let ray_z = position_world_to_view(p).z;
+            let ray_z = -clip.z;
             let sz = scene_view_z(uv);
             let behind = sz - ray_z;
             // Дальняя земля сжата по глубине к куполу неба: в буфере глубины она стоит стеной
             // за морем, и луч «попадал» в неё — вдали ложилась бледная полоса. Это не отражение.
-            if water.far.x > 0.5 && length(p - view.world_position.xyz) * sz / min(ray_z, -0.01) > water.far.y * 0.9 {
+            if water.far.x > 0.5 && sqrt(eye2 + s * (eye_r + s)) * sz / min(ray_z, -0.01) > water.far.y * 0.9 {
                 break;
             }
             // Луч зашёл за поверхность, но не слишком глубоко (иначе это то, что перед ним).
@@ -349,24 +368,20 @@ fn trace_reflection(wp: vec3<f32>, r: vec3<f32>, jitter: f32) -> vec4<f32> {
                 var b = s;
                 for (var j = 0; j < 4; j++) {
                     let m = (a + b) * 0.5;
-                    let pm = wp + r * m;
-                    let cm = position_world_to_clip(pm);
-                    let um = vec2<f32>(cm.x / cm.w * 0.5 + 0.5, 0.5 - cm.y / cm.w * 0.5);
-                    if scene_view_z(um) - position_world_to_view(pm).z > 0.0 {
+                    let cm = c0 + cr * m;
+                    if scene_view_z(ray_uv(cm)) + cm.z > 0.0 {
                         b = m;
                     } else {
                         a = m;
                     }
                 }
-                let pf = wp + r * b;
-                let cf = position_world_to_clip(pf);
-                let uf = vec2<f32>(cf.x / cf.w * 0.5 + 0.5, 0.5 - cf.y / cf.w * 0.5);
+                let cf = c0 + cr * b;
+                let uf = ray_uv(cf);
                 // Попали в дно под водой (вода в буфер глубины не пишет) — это не отражение:
                 // вдали дно глубокого моря ложилось в воду бледной полосой.
-                // Точка сцены — на луче из глаза через pf, на глубине кадра в этой точке.
-                let cam = view.world_position.xyz;
-                let ratio = scene_view_z(uf) / min(position_world_to_view(pf).z, -0.01);
-                if cam.y + (pf.y - cam.y) * ratio < water.waves.y - 0.5 {
+                // Точка сцены — на луче из глаза через конец луча, на глубине кадра в этой точке.
+                let ratio = scene_view_z(uf) / min(-cf.z, -0.01);
+                if view.world_position.y + (eye.y + r.y * b) * ratio < water.waves.y - 0.5 {
                     break;
                 }
                 let edge = smoothstep(0.0, 0.08, min(min(uf.x, 1.0 - uf.x), min(uf.y, 1.0 - uf.y)));
@@ -408,10 +423,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // (иначе мерцает), её заменяет шероховатость блика. Простая вода — без ряби.
     let fade_small = (1.0 - smoothstep(40.0, 220.0, dist)) * (1.0 - water.params.w);
     var g = vec2<f32>(0.0);
-    // В бухте больших волн нет, зато мелкая рябь видна вся: она дробит отражение леса и неба
-    // на светлые и тёмные штрихи.
-    g += wave_grad(p, normalize(vec2<f32>(0.95, -0.3)), 1.45, 0.06, t) * fade_small;
-    if water.params.w < 0.5 {
+    // У простой воды мелочи нет вовсе (`fade_small` — ноль).
+    if fade_small > 0.0 {
+        // В бухте больших волн нет, зато мелкая рябь видна вся: она дробит отражение леса и неба
+        // на светлые и тёмные штрихи.
+        g += wave_grad(p, normalize(vec2<f32>(0.95, -0.3)), 1.45, 0.06, t) * fade_small;
         g += wave_grad(p, normalize(vec2<f32>(-0.4, 0.9)), 0.9, 0.05, t) * fade_small;
         g += wave_grad(p, normalize(vec2<f32>(0.6, -0.8)), 0.55, 0.04, t) * fade_small;
         // У самых ног рябь мельче: крупные блики вплотную выглядели масляными кольцами.
@@ -425,8 +441,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     @if(VERTEX_UVS_A) {
         crest = in.uv.x;
     }
-    let foam_noise = fbm3(wp.xz * 0.9 + vec2<f32>(t * 0.12, -t * 0.07));
-    let foam_fine = vnoise(wp.xz * 6.0 + vec2<f32>(t * 0.3, 0.0));
 
     if below {
         // ---- Снизу, из-под воды ----
@@ -500,15 +514,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     ray_len = mix(ray_len, max(ray_len, 80.0), open_k);
     let thick = ray_len * max(v.y, 0.05);
 
-    // Прибой: полосы пены бегут к берегу и рвутся на кружево.
-    let shore_band = 1.0 - smoothstep(0.0, 0.45, thick + (foam_noise - 0.5) * 0.3);
-    let surf = 0.5 + 0.5 * sin(thick * 10.0 - t * 1.5 + foam_noise * 5.0);
-    let lace = smoothstep(0.25, 0.6, foam_fine * 0.6 + foam_noise * 0.6);
-    var foam = shore_band * mix(0.35, 1.0, surf) * mix(0.45, 1.0, lace);
-    // Гребни: где волна сжата сильнее всего, рваными пятнами.
-    let crest_foam = smoothstep(0.32, 0.62, crest + (foam_noise - 0.5) * 0.35) * smoothstep(0.35, 0.75, foam_fine + foam_noise * 0.4);
-    foam = max(foam, crest_foam * 0.85 * (1.0 - smoothstep(150.0, 400.0, dist)));
-    foam = clamp(foam * water.shallow.w, 0.0, 1.0);
+    // Там, где пены не бывает ни при каком шуме (глубже 0,6 м, а гребень полог или дальше 400 м),
+    // шум не считаем.
+    var foam = 0.0;
+    if thick < 0.6 || (crest > 0.145 && dist < 400.0) {
+        let foam_noise = fbm3(wp.xz * 0.9 + vec2<f32>(t * 0.12, -t * 0.07));
+        let foam_fine = vnoise(wp.xz * 6.0 + vec2<f32>(t * 0.3, 0.0));
+        // Прибой: полосы пены бегут к берегу и рвутся на кружево.
+        let shore_band = 1.0 - smoothstep(0.0, 0.45, thick + (foam_noise - 0.5) * 0.3);
+        let surf = 0.5 + 0.5 * sin(thick * 10.0 - t * 1.5 + foam_noise * 5.0);
+        let lace = smoothstep(0.25, 0.6, foam_fine * 0.6 + foam_noise * 0.6);
+        foam = shore_band * mix(0.35, 1.0, surf) * mix(0.45, 1.0, lace);
+        // Гребни: где волна сжата сильнее всего, рваными пятнами.
+        let crest_foam = smoothstep(0.32, 0.62, crest + (foam_noise - 0.5) * 0.35) * smoothstep(0.35, 0.75, foam_fine + foam_noise * 0.4);
+        foam = max(foam, crest_foam * 0.85 * (1.0 - smoothstep(150.0, 400.0, dist)));
+        foam = clamp(foam * water.shallow.w, 0.0, 1.0);
+    }
     N = normalize(mix(N, vec3<f32>(0.0, 1.0, 0.0), foam * 0.6));
 
     // Освещённость толщи и пены (рассеянный свет, солнце с тенями от берега и кораблей,
@@ -566,7 +587,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     r = normalize(r);
     var s = water.sky;
     s.zenith.w = t;
-    var refl = reflected_sky(wp, r, s, t, mirror, mix(0.5, 1.0, calm), far_k);
+    var refl = reflected_sky(wp, r, s, mirror, mix(0.5, 1.0, calm), far_k);
     // Рябь смешивает в отражении синий зенит со светлым небом у горизонта: вода не синяя, а
     // серо-стальная с зеленцой.
     // Днём — сильнее: вблизи вода смотрит в синий зенит и без этого лежала синими пятнами (на
@@ -627,10 +648,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
             len = mix(mix(len, max(len, ray_len), sq_k), max(len, 80.0), open_k);
         }
+        // Свет идёт до дна сверху и потом от дна к глазу: гаснет на обоих отрезках.
+        let tr = exp(-sigma() * (len + len * max(v.y, 0.05)));
         var bottom = scene_color(uv);
         // Дно сквозь толщу размыто тем сильнее, чем толще вода: резкие края теней и швы
         // на дне не проступают квадратами. Соседей над водой (сваи, борт) не подмешиваем.
-        if have_depth {
+        // Где от дна доходит меньше двухтысячной света, его не видно — не размываем.
+        if have_depth && max(tr.x, max(tr.y, tr.z)) > 0.0005 {
             let r = clamp(len * 0.012, 0.0, 0.03) / max(1.0, dist * 0.05);
             if r > 0.0005 {
                 var sum = bottom;
@@ -648,19 +672,18 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             }
         }
         // Каустика на дне: точка дна по лучу, блики гаснут с глубиной и в тени туч.
-        if have_depth && water.params.w < 0.5 {
+        let ck_near = 1.0 - smoothstep(40.0, 120.0, dist);
+        if have_depth && water.params.w < 0.5 && ck_near > 0.0 {
             let fwd = -normalize(view.world_from_view[2].xyz);
             let along = len / max(dot(-v, fwd), 0.15);
             let bp = wp - v * along;
             let d = max(water.waves.y - bp.y, 0.0);
             let sun_k = smoothstep(0.0, 0.25, water.sky.sun.y) * (1.0 - 0.8 * clamp(water.sky.extra.y, 0.0, 1.0));
-            let ck = caustic(bp.xz + N.xz * 0.6, t) * exp(-d * 0.22) * smoothstep(0.05, 0.6, d) * sun_k * (1.0 - smoothstep(40.0, 120.0, dist));
+            let ck = caustic(bp.xz + N.xz * 0.6, t) * exp(-d * 0.22) * smoothstep(0.05, 0.6, d) * sun_k * ck_near;
             bottom *= 1.0 + ck * 1.6;
         }
         // Мокрый камень под водой темнее сухого (иначе светлая галька светится бирюзой).
         bottom *= mix(1.0, 0.5, smoothstep(0.0, 0.25, len));
-        // Свет идёт до дна сверху и потом от дна к глазу: гаснет на обоих отрезках.
-        let tr = exp(-sigma() * (len + len * max(v.y, 0.05)));
         let through = bottom * tr + inscatter * (vec3<f32>(1.0) - tr);
         col = mix(through, refl, fres) + spec + spec_moon;
     }

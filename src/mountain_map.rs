@@ -74,25 +74,38 @@ impl Plugin for MountainMapPlugin {
     }
 }
 
-fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    // Точка панорамы — около 0,05° (на высоких эффектах): не крупнее точки экрана.
+/// Размер панорамы. На куполе неба её точка (около 0,05° на высоких эффектах) — не крупнее точки
+/// экрана. Когда горы — настоящая дальняя земля (`far`), панорама видна только в ряби моря, где
+/// соседние точки экрана смотрят в разные стороны: там точка вдвое крупнее ничего не меняет, а
+/// рисовать вчетверо меньше.
+fn size_for(far: bool) -> UVec2 {
     // `MRPG_CLOUD_MAP` (для снимков на программном рендере) уменьшает и её.
     let small = std::env::var("MRPG_CLOUD_MAP").ok().and_then(|s| s.parse::<u32>().ok()).is_some_and(|s| s <= 1024);
-    let width = if small || crate::settings::startup().effects < 2 { 2048u32 } else { 4096 };
+    let width = if small || far || crate::settings::startup().effects < 2 { 2048u32 } else { 4096 };
     // По высоте панорама охватывает 0,86 рад (из предгорий главная гряда встаёт высоко).
-    let size = UVec2::new(width, width / 6);
+    UVec2::new(width, width / 6)
+}
+
+fn target(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
     let mut img = Image::new_target_texture(size.x, size.y, sky_strips::FORMAT, None);
     img.sampler = ImageSampler::linear();
-    let image = images.add(img);
-    let paint = MountainPaint { sky: SkyUniform::default(), view: Vec4::new(size.x as f32, size.y as f32, 0.0, 0.0), eye: MountainView::default() };
+    images.add(img)
+}
+
+fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
+    let size = size_for(crate::settings::startup().far_land);
+    let image = target(&mut images, size);
+    let paint = MountainPaint { sky: SkyUniform::default(), view: size.as_vec2().extend(0.0).extend(0.0), eye: MountainView::default() };
     commands.insert_resource(Strip::new(paint, image.clone()));
     commands.insert_resource(MountainMap { image, size, col: 0, due: 0.0, ready: false, from: Vec3::splat(f32::MAX) });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive(
     time: Res<Time>,
     map: Option<ResMut<MountainMap>>,
     strip: Option<ResMut<Strip<MountainPaint>>>,
+    mut images: ResMut<Assets<Image>>,
     mut skies: ResMut<Assets<SkyMaterial>>,
     mut waters: ResMut<Assets<crate::sky::WaterMaterial>>,
     dome: Query<&MeshMaterial3d<SkyMaterial>, With<SkyDome>>,
@@ -102,6 +115,14 @@ fn drive(
     let (Some(mut map), Some(mut strip)) = (map, strip) else { return };
     let on = crate::level::active() == crate::level::LevelKind::Chersonesus;
     if on {
+        // Дальнюю землю включили или выключили в настройках.
+        let size = size_for(crate::far_terrain::far_active());
+        if map.size != size {
+            map.image = target(&mut images, size);
+            (map.size, map.col, map.ready) = (size, 0, false);
+            strip.image = map.image.clone();
+            strip.map.view = size.as_vec2().extend(0.0).extend(0.0);
+        }
         if map.col >= map.size.x {
             map.ready = true;
             map.col = 0;

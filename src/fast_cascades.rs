@@ -16,6 +16,9 @@
 //! Дальность ступеней LOD считается на месте той же формулой, что у Bevy (`fast_views::in_range`),
 //! без таблицы `VisibleEntityRanges`: так её проход можно не делать вовсе (см. `fast_views`).
 //!
+//! У людей тень отбрасывает фигура из трёх ступеней (`person_shadow`): в каждый каскад идёт только
+//! та, что подходит к его точке карты.
+//!
 //! `MRPG_CASCADES=bevy` — проверка Bevy как есть (для замеров «до/после»).
 //! `MRPG_CASCADE_CHECK=1` — каждый отброшенный общей коробкой меш ещё и проверяется как у Bevy;
 //! расхождения (их быть не должно) — в журнал, а меш тогда проверяется по каскадам как обычно.
@@ -35,6 +38,8 @@ use bevy::utils::Parallel;
 use crate::cascade_turns::Turns;
 use crate::far_terrain::FarChunk;
 use crate::fast_views::{in_range, RangeCheck};
+use crate::level::shadow_tiles::{self, InShadowTile};
+use crate::person_shadow::{ShadowStep, step_for};
 use crate::shadow_reach::{self, SunReach};
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -153,7 +158,7 @@ fn check_cascades(
     >,
     turns: Res<Turns>,
     casters: Query<
-        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>),
+        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>, Option<&ShadowStep>, Has<InShadowTile>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
     check: Option<Res<RangeCheck>>,
@@ -213,6 +218,10 @@ fn check_cascades(
                 }
                 _ => vec![SunReach::default(); cascades.len()],
             };
+            let texel = |i: usize| matrices.cascades.get(view).and_then(|m| m.get(i)).map_or(0.0, |c| c.texel_size);
+            let steps: Vec<ShadowStep> = (0..cascades.len()).map(|i| step_for(texel(i))).collect();
+            // В самую дальнюю карту город рисуется плитками, а не своими мешами.
+            let tiled = cascades.len().checked_sub(1).filter(|&last| last > 0 && shadow_tiles::fit(texel(last)));
             for q in view_queue.iter_mut() {
                 q.resize(cascades.len(), Vec::default());
             }
@@ -222,7 +231,7 @@ fn check_cascades(
                     lists.resize(cascades.len(), Vec::default());
                     (defer_queue.borrow_local_mut(), lists)
                 },
-                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum, far)| {
+                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum, far, step, in_tile)| {
                     // Краем кадра дальняя земля не режется только для камеры (`FarChunk`).
                     let no_frustum = no_frustum && !far;
                     if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
@@ -275,7 +284,15 @@ fn check_cascades(
                         return;
                     };
                     let mut any = false;
-                    for ((f, reach), list) in cascades.iter().zip(&reach).zip(lists.iter_mut()) {
+                    for (i, (((f, reach), of), list)) in cascades.iter().zip(&reach).zip(&steps).zip(lists.iter_mut()).enumerate() {
+                        let wanted = match step {
+                            Some(&ShadowStep::TILE) => tiled == Some(i),
+                            Some(step) => step == of,
+                            None => !in_tile || tiled != Some(i),
+                        };
+                        if !wanted {
+                            continue;
+                        }
                         if !no_frustum && (reach.misses(aabb, &affine) || !f.intersects_obb(aabb, &affine, false, true)) {
                             continue;
                         }

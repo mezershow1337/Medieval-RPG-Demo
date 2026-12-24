@@ -241,7 +241,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(NetState::default())
         .insert_resource(start)
         .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::item_lod::ItemLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
-        .add_plugins(level::LevelCollidersPlugin)
+        .add_plugins((level::LevelCollidersPlugin, level::shadow_tiles::ShadowTilesPlugin))
         .insert_resource(RemoteIndex::default())
         .init_resource::<crate::npc_motion::SnapClock>()
         .insert_resource(PlayerNames::default())
@@ -361,7 +361,13 @@ fn shot_tour(
     }
     // Упрощённые копии людей и вещей или участки дальней земли ещё строятся или ждут выгрузки в
     // видеокарту — снимать и мерить рано.
-    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() || crate::gpu_upload::uploads_pending() > 0 {
+    if crate::person_lod::building()
+        || crate::person_shadow::building()
+        || crate::item_lod::building()
+        || crate::far_terrain::building()
+        || level::shadow_tiles::building()
+        || crate::gpu_upload::uploads_pending() > 0
+    {
         *n = 0;
         return;
     }
@@ -402,6 +408,12 @@ fn shot_tour(
         world_time.unpause();
     }
     let hold = if *i == 0 { first } else if changed { next.max(16) } else { next };
+    // У пары и первый снимок — с замершего мира: сглаживание кадров на обоих успевает сойтись.
+    let pair = std::env::var_os("MRPG_TOUR_AB").is_some();
+    if pair && *n == hold {
+        world_time.pause();
+    }
+    let hold = if pair { hold + next } else { hold };
     if *n > hold / 3 && !crate::perf_log::own_frame() {
         speed.0.push(real.delta_secs());
     }
@@ -409,8 +421,7 @@ fn shot_tour(
         info!("обход: снимок {name}");
         speed.save(&format!("{dir}/speed.txt"), name);
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
-        if std::env::var_os("MRPG_TOUR_AB").is_some() {
-            world_time.pause();
+        if pair {
             *base = true;
         } else {
             *i += 1;
@@ -478,9 +489,12 @@ impl SpotSpeed {
     /// Строка в файл: имя, FPS, средний, 99-й процентиль и худший кадр (мс).
     fn save(&mut self, path: &str, name: &str) {
         use std::io::Write;
+        if self.0.is_empty() {
+            return;
+        }
         self.0.sort_by(f32::total_cmp);
-        let ms = 1000.0 * self.0.iter().sum::<f32>() / self.0.len().max(1) as f32;
-        let at = |share: f32| 1000.0 * self.0.get(((self.0.len() as f32 - 1.0) * share) as usize).copied().unwrap_or(0.0);
+        let ms = 1000.0 * self.0.iter().sum::<f32>() / self.0.len() as f32;
+        let at = |share: f32| 1000.0 * self.0[((self.0.len() as f32 - 1.0) * share) as usize];
         let line = format!("{name}\t{:.1}\t{ms:.2}\t{:.1}\t{:.1}\n", 1000.0 / ms.max(1e-3), at(0.99), at(1.0));
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
         if let Err(e) = file.and_then(|mut f| f.write_all(line.as_bytes())) {

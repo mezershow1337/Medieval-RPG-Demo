@@ -338,7 +338,13 @@ impl Plugin for ClockClientPlugin {
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ClockSync(pub f64);
 
-fn tick_client_clock(time: Res<Time>, mut clock: ResMut<WorldClock>, mut sync: MessageReader<ClockSync>) {
+fn tick_client_clock(time: Res<Time>, world: Option<Res<Time<Virtual>>>, mut clock: ResMut<WorldClock>, mut sync: MessageReader<ClockSync>) {
+    // Мир замер ради парного снимка (`MRPG_TOUR_AB`), а сервер в своём потоке живёт дальше: по его
+    // часам люди ушли бы с мест между двумя снимками.
+    if world.is_some_and(|t| t.is_paused()) {
+        sync.clear();
+        return;
+    }
     clock.game += time.delta_secs_f64() * pace();
     for s in sync.read() {
         let diff = s.0 - clock.game;

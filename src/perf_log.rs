@@ -249,14 +249,16 @@ type PartMarks = (
     Has<MeshMaterial3d<crate::sky::WaterMaterial>>,
     Has<crate::detail_lod::DetailLod>,
     Has<MeshMaterial3d<StandardMaterial>>,
+    Has<crate::person_shadow::ShadowStep>,
 );
 
-/// Часть сцены: купол неба, люди и звери (всё со скелетом), трава и деревья, вода, мелочь уровня,
-/// вещи с обычным материалом, остальное — стены, крыши и земля.
-fn part_of((sky, skinned, foliage, water, decor, plain): (bool, bool, bool, bool, bool, bool)) -> &'static str {
+/// Часть сцены: купол неба, люди и звери (всё со скелетом), плитки города для дальних теней, трава
+/// и деревья, вода, мелочь уровня, вещи с обычным материалом, остальное — стены, крыши и земля.
+fn part_of((sky, skinned, foliage, water, decor, plain, shadow_only): (bool, bool, bool, bool, bool, bool, bool)) -> &'static str {
     match () {
         _ if sky => "sky",
         _ if skinned => "people",
+        _ if shadow_only => "tiles",
         _ if foliage => "foliage",
         _ if water => "water",
         _ if decor => "decor",
@@ -279,52 +281,79 @@ fn count_triangles(mut events: MessageReader<AssetEvent<Mesh>>, meshes: Res<Asse
     }
 }
 
-/// Из каких частей сцены складываются треугольники в поле зрения камеры и каких мешей в них
-/// больше всего.
+/// Из каких частей сцены складываются треугольники в поле зрения камеры и в картах теней солнца и
+/// каких мешей в них больше всего.
 #[derive(bevy::ecs::system::SystemParam)]
 struct PartCensus<'w, 's> {
     triangles: Res<'w, MeshTriangles>,
     assets: Res<'w, AssetServer>,
     surfaces: Option<Res<'w, Assets<crate::graphics::SurfaceMaterial>>>,
-    cams: Query<'w, 's, (&'static bevy::camera::visibility::VisibleEntities, &'static Camera), With<Camera3d>>,
+    cams: Query<'w, 's, (Entity, &'static bevy::camera::visibility::VisibleEntities, &'static Camera), With<Camera3d>>,
+    sun: Query<'w, 's, &'static bevy::camera::visibility::CascadesVisibleEntities>,
     meshes: Query<'w, 's, CensusMesh>,
 }
 
 type CensusMesh = (&'static Mesh3d, Option<&'static Name>, Option<&'static MeshMaterial3d<crate::graphics::SurfaceMaterial>>, &'static GlobalTransform, PartMarks);
 
+/// Сколько мешей и треугольников у чего-нибудь.
+type Sums<K> = std::collections::HashMap<K, (usize, u64)>;
+
+/// Меши одного вида (камеры или каскада теней): по частям сцены, по видам мешей и поштучно.
+#[derive(Default)]
+struct Census {
+    parts: Sums<&'static str>,
+    kinds: Sums<String>,
+    heaviest: Vec<(u64, String, Vec3)>,
+}
+
 impl PartCensus<'_, '_> {
-    fn line(&self) -> String {
-        let mut parts: std::collections::HashMap<&str, (usize, u64)> = default();
-        let mut kinds: std::collections::HashMap<String, (usize, u64)> = default();
-        let mut heaviest: Vec<(u64, String, Vec3)> = Vec::new();
-        for (visible, _) in self.cams.iter().filter(|(_, c)| c.is_active) {
-            for (mesh, name, surface, at, marks) in self.meshes.iter_many(visible.entities.values().flatten()).flatten() {
-                let triangles = u64::from(self.triangles.0.get(&mesh.0.id()).copied().unwrap_or(0));
-                // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть
-                // сцены и узор поверхности (`params.x` материала).
-                let part = part_of(marks);
-                let pattern = surface.and_then(|m| self.surfaces.as_ref()?.get(&m.0)).map(|m| m.extension.params.x);
-                let kind = match (self.assets.get_path(mesh.0.id()), name, pattern) {
-                    (Some(path), _, _) => path.to_string(),
-                    (None, Some(name), _) => name.to_string(),
-                    (None, None, Some(pattern)) => format!("{part}:{pattern}"),
-                    _ => part.to_string(),
-                };
-                heaviest.push((triangles, kind.clone(), at.translation()));
-                for sum in [parts.entry(part).or_default(), kinds.entry(kind).or_default()] {
-                    sum.0 += 1;
-                    sum.1 += triangles;
-                }
+    fn add<'a>(&self, census: &mut Census, entities: impl Iterator<Item = &'a Entity>) {
+        for (mesh, name, surface, at, marks) in self.meshes.iter_many(entities).flatten() {
+            let triangles = u64::from(self.triangles.0.get(&mesh.0.id()).copied().unwrap_or(0));
+            // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть
+            // сцены и узор поверхности (`params.x` материала).
+            let part = part_of(marks);
+            let pattern = surface.and_then(|m| self.surfaces.as_ref()?.get(&m.0)).map(|m| m.extension.params.x);
+            let kind = match (self.assets.get_path(mesh.0.id()), name, pattern) {
+                (Some(path), _, _) => path.to_string(),
+                (None, Some(name), _) => name.to_string(),
+                (None, None, Some(pattern)) => format!("{part}:{pattern}"),
+                _ => part.to_string(),
+            };
+            census.heaviest.push((triangles, kind.clone(), at.translation()));
+            for sum in [census.parts.entry(part).or_default(), census.kinds.entry(kind).or_default()] {
+                sum.0 += 1;
+                sum.1 += triangles;
             }
         }
-        fn list<K: std::fmt::Display>(sums: std::collections::HashMap<K, (usize, u64)>, top: usize) -> String {
+    }
+
+    fn line(&self) -> String {
+        fn list<K: std::fmt::Display>(sums: Sums<K>, top: usize) -> String {
             let mut sums: Vec<_> = sums.into_iter().collect();
             sums.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
             sums.iter().take(top).map(|(name, (n, t))| format!("  {name} {n} / {:.0}", *t as f32 / 1000.0)).collect()
         }
-        heaviest.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
-        let single: String = heaviest.iter().take(12).map(|(t, kind, at)| format!("  {kind} {:.0} [{:.0} {:.0} {:.0}]", *t as f32 / 1000.0, at.x, at.y, at.z)).collect();
-        format!("  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n  Самые тяжёлые меши (тыс. треугольников, место):{single}\n", list(parts, 9), list(kinds, 24))
+        let mut seen = Census::default();
+        let mut cascades: Vec<Census> = Vec::new();
+        for (camera, visible, _) in self.cams.iter().filter(|(_, _, c)| c.is_active) {
+            self.add(&mut seen, visible.entities.values().flatten());
+            for (i, list) in self.sun.iter().filter_map(|s| s.entities.get(&camera)).flat_map(|l| l.iter().enumerate()) {
+                cascades.resize_with(cascades.len().max(i + 1), Census::default);
+                self.add(&mut cascades[i], list.entities.iter());
+            }
+        }
+        seen.heaviest.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
+        let single: String = seen.heaviest.iter().take(12).map(|(t, kind, at)| format!("  {kind} {:.0} [{:.0} {:.0} {:.0}]", *t as f32 / 1000.0, at.x, at.y, at.z)).collect();
+        let mut out = format!(
+            "  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n  Самые тяжёлые меши (тыс. треугольников, место):{single}\n",
+            list(seen.parts, 9),
+            list(seen.kinds, 24)
+        );
+        for (i, c) in cascades.into_iter().enumerate() {
+            out += &format!("  Тени солнца, каскад {i}, мешей / тыс. треугольников:{}  из них{}\n", list(c.parts, 9), list(c.kinds, 14));
+        }
+        out
     }
 }
 

@@ -2,6 +2,8 @@ import package::{
     render::{
         pbr_types,
         pbr_functions::alpha_discard,
+        pbr_functions::winding_corrected_front_facing,
+        mesh_bindings::mesh,
         pbr_fragment::pbr_input_from_standard_material,
     },
     decal::clustered::apply_decals,
@@ -59,8 +61,20 @@ fn fragment(
 @if(FORWARD_DECAL)
     in.uv = forward_decal_info.uv;
 
+    var front = is_front;
+    // Medieval RPG patch: the cloth of a skinned figure is one two-sided layer. Its back face is
+    // shaded exactly like the mirrored second layer it replaces, i.e. as the front face of a
+    // surface with the opposite normal and the same tangent and bitangent.
+@if(SKINNED)
+    if !winding_corrected_front_facing(mesh[in.instance_index].flags, is_front) {
+        front = !is_front;
+        in.world_normal = -in.world_normal;
+        @if(VERTEX_TANGENTS)
+        in.world_tangent.w = -in.world_tangent.w;
+    }
+
     // generate a PbrInput struct from the StandardMaterial bindings
-    var pbr_input = pbr_input_from_standard_material(in, is_front);
+    var pbr_input = pbr_input_from_standard_material(in, front);
 
     // alpha discard
     pbr_input.material.base_color = alpha_discard(

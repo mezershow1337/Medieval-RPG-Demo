@@ -71,7 +71,7 @@ pub struct MorphWeightsInfo {
     /// The offset to the first weight for this mesh instance in the
     /// `prev_morph_weights` buffer, if applicable
     pub(crate) prev_weight_offset: Option<u32>,
-    /// The total number of morph targets that this mesh instance has.
+    /// The number of morph targets of this mesh instance that are in use.
     weight_count: u32,
 }
 
@@ -184,7 +184,7 @@ pub struct GpuMorphDescriptor {
     pub targets_offset: u32,
     /// The number of vertices in the mesh.
     pub vertex_count: u32,
-    /// The number of morph targets this mesh has.
+    /// The number of morph targets of this mesh instance that are in use.
     pub weight_count: u32,
 }
 
@@ -251,12 +251,9 @@ pub fn extract_morphs(
     uniform: ResMut<MorphUniforms>,
     query: Extract<Query<(Entity, &ViewVisibility, &MeshMorphWeights)>>,
     weights_query: Extract<Query<&MorphWeights>>,
-    render_device: Res<RenderDevice>,
 ) {
     // Borrow check workaround.
     let (morph_indices, uniform) = (morph_indices.into_inner(), uniform.into_inner());
-
-    let morphs_use_uniform_buffers = skin::skins_use_uniform_buffers(&render_device.limits());
 
     // Swap buffers. We need to keep the previous frame's buffer around for the
     // purposes of motion vector computation.
@@ -291,54 +288,99 @@ pub fn extract_morphs(
             continue;
         };
 
-        // Write the weights to the buffer. If we're using uniform buffers, then
-        // we have to pad out the buffer to its fixed length.
-        let start = uniform.current_buffer.len();
-        if morphs_use_uniform_buffers {
-            let legal_weights = weights
-                .iter()
-                .chain(iter::repeat(&0.0))
-                .take(MAX_MORPH_WEIGHTS)
-                .copied();
-            uniform.current_buffer.extend(legal_weights);
-            add_to_alignment::<f32>(&mut uniform.current_buffer);
-        } else {
-            uniform.current_buffer.extend(weights.iter().copied());
-        }
-
-        // Find the index of the weights for the previous frame in the buffer.
-        let maybe_prev_weights_offset =
-            maybe_old_morph_target_info
-                .as_ref()
-                .and_then(|old_morph_target_info| {
-                    old_morph_target_info
-                        .get(&MainEntity::from(entity))
-                        .map(|morph_target_info| morph_target_info.current_weight_offset)
-                });
-
-        // Store the location of the weights for future use.
-        match *morph_indices {
-            MorphIndices::Uniform {
-                ref mut current, ..
-            } => {
-                let index = (start * size_of::<f32>()) as u32;
-                current.insert(entity.into(), MorphIndex { index });
-            }
-            MorphIndices::Storage {
-                morph_weights_info: ref mut morph_target_info,
+        // Medieval RPG patch: with storage buffers only the targets in use reach the GPU, three
+        // numbers each: the target's index and its weights in this frame and in the last one.
+        // Most of the targets of a figure (body shapes, facial features) have a zero weight, and
+        // the vertex shader used to read every one of them for every vertex, twice.
+        if let Some(old_morph_target_info) = &maybe_old_morph_target_info {
+            let MorphUniforms {
+                current_buffer,
+                prev_buffer,
                 ..
-            } => {
-                morph_target_info.insert(
+            } = &mut *uniform;
+            // An empty buffer would never be written, and neither would the descriptors.
+            if current_buffer.is_empty() {
+                current_buffer.extend([0.0; MORPH_USE]);
+            }
+            let start = current_buffer.len();
+            let last_frame = old_morph_target_info
+                .get(&MainEntity::from(entity))
+                .map(|old| old.uses(prev_buffer.values()));
+            current_buffer.extend(uses(weights, last_frame));
+            if let MorphIndices::Storage {
+                ref mut morph_weights_info,
+                ..
+            } = *morph_indices
+            {
+                morph_weights_info.insert(
                     entity.into(),
                     MorphWeightsInfo {
                         current_weight_offset: start as u32,
-                        prev_weight_offset: maybe_prev_weights_offset,
-                        weight_count: weights.len() as u32,
+                        prev_weight_offset: Some(start as u32),
+                        weight_count: ((current_buffer.len() - start) / MORPH_USE) as u32,
                     },
                 );
             }
+            continue;
+        }
+
+        // Write the weights to the buffer. If we're using uniform buffers, then
+        // we have to pad out the buffer to its fixed length.
+        let start = uniform.current_buffer.len();
+        let legal_weights = weights
+            .iter()
+            .chain(iter::repeat(&0.0))
+            .take(MAX_MORPH_WEIGHTS)
+            .copied();
+        uniform.current_buffer.extend(legal_weights);
+        add_to_alignment::<f32>(&mut uniform.current_buffer);
+
+        // Store the location of the weights for future use.
+        if let MorphIndices::Uniform {
+            ref mut current, ..
+        } = *morph_indices
+        {
+            let index = (start * size_of::<f32>()) as u32;
+            current.insert(entity.into(), MorphIndex { index });
         }
     }
+}
+
+/// How many numbers describe one morph target in use: its index, its weight, and its weight in the
+/// last frame.
+const MORPH_USE: usize = 3;
+
+impl MorphWeightsInfo {
+    /// The targets of this mesh instance that are in use, [`MORPH_USE`] numbers each, in the
+    /// `buffer` they were written to.
+    fn uses<'a>(&self, buffer: &'a [f32]) -> &'a [f32] {
+        let start = self.current_weight_offset as usize;
+        &buffer[start..start + self.weight_count as usize * MORPH_USE]
+    }
+}
+
+/// The targets in use for these `weights`: those with a nonzero weight now or in the last frame.
+/// `last_frame` is what this function returned in the last frame, if the instance was there; if
+/// not, it hasn't moved.
+fn uses<'a>(
+    weights: &'a [f32],
+    last_frame: Option<&'a [f32]>,
+) -> impl Iterator<Item = f32> + 'a {
+    weights
+        .iter()
+        .enumerate()
+        .map(move |(target, &weight)| {
+            let last_weight = match last_frame {
+                Some(uses) => uses
+                    .chunks_exact(MORPH_USE)
+                    .find(|u| u[0] == target as f32)
+                    .map_or(0.0, |u| u[1]),
+                None => weight,
+            };
+            [target as f32, weight, last_weight]
+        })
+        .filter(|u| u[1] != 0.0 || u[2] != 0.0)
+        .flatten()
 }
 
 /// A system that writes [`GpuMorphDescriptor`] values to the [`MorphUniforms`]
@@ -443,5 +485,24 @@ pub fn no_automatic_morph_batching(
 
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_targets_in_use_are_written() {
+        let all = |weights: &[f32], last: Option<&[f32]>| uses(weights, last).collect::<Vec<f32>>();
+        // A new instance hasn't moved.
+        let first = all(&[0.0, 0.5, 0.0, -0.25], None);
+        assert_eq!(first, [1.0, 0.5, 0.5, 3.0, -0.25, -0.25]);
+        // A weight that has just become zero is still there for the motion vectors.
+        let second = all(&[0.0, 0.0, 1.0, -0.5], Some(&first));
+        assert_eq!(second, [1.0, 0.0, 0.5, 2.0, 1.0, 0.0, 3.0, -0.5, -0.25]);
+        let third = all(&[0.0, 0.0, 1.0, -0.5], Some(&second));
+        assert_eq!(third, [2.0, 1.0, 1.0, 3.0, -0.5, -0.5]);
+        assert!(all(&[0.0; 4], None).is_empty());
     }
 }
