@@ -554,15 +554,6 @@ where
         }
     }
 
-    /// MRPG-DEBUG (temporary): all entities, the bins, the representative entity.
-    pub fn mrpg_entities(&self) -> (Vec<MainEntity>, usize, Option<MainEntity>) {
-        (
-            self.binned_mesh_instance_index_to_entity.clone(),
-            self.bin_key_to_bin_index.len(),
-            self.representative_entity(),
-        )
-    }
-
     /// Returns the first entity in the first bin (if there is one).
     pub(crate) fn representative_entity(&self) -> Option<MainEntity> {
         let first_bin_index = self.bin_key_to_bin_index.values().next()?;

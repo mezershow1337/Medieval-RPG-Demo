@@ -71,7 +71,9 @@ pub struct FastViewsPlugin;
 pub struct RangeCheck;
 
 impl Plugin for FastViewsPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.add_systems(Update, mark_shadow_origin);
+    }
 
     // В `finish`: системы Bevy к этому времени точно добавлены.
     fn finish(&self, app: &mut App) {
@@ -141,6 +143,21 @@ impl Plugin for FastViewsPlugin {
             if lights { "с дальностью на месте" } else { "как у Bevy" },
             if check { "сверяется" } else if table { "оставлена" } else { "не нужна" }
         );
+    }
+}
+
+/// До какого расстояния люди и мелочь бросают тень, Bevy считает от камеры с отметкой
+/// `ShadowLodOrigin`, а без неё — от любой камеры окна, пусть и выключенной. В обходе для снимков это
+/// камера игрока, который стоит где-то в другом месте, а когда сцена рисуется в картинку другого
+/// размера — камера интерфейса, она в начале координат: люди рядом с камерой оставались без теней.
+/// Отмечаем ту камеру, которая рисует мир.
+fn mark_shadow_origin(mut commands: Commands, cams: Query<(Entity, &Camera, Has<ShadowLodOrigin>), With<Camera3d>>) {
+    for (camera, settings, marked) in &cams {
+        match (settings.is_active, marked) {
+            (true, false) => drop(commands.entity(camera).insert(ShadowLodOrigin)),
+            (false, true) => drop(commands.entity(camera).remove::<ShadowLodOrigin>()),
+            _ => {}
+        }
     }
 }
 
@@ -507,4 +524,26 @@ fn check_point_lights(
         }
     }
     report("точечные светы", wrong.into_inner());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Дальность теней считается от камеры, которая рисует мир, а не от выключенной.
+    #[test]
+    fn shadow_range_starts_at_drawing_camera() {
+        let mut app = App::new();
+        app.add_systems(Update, mark_shadow_origin);
+        let mut camera = |is_active| app.world_mut().spawn((Camera3d::default(), Camera { is_active, ..default() })).id();
+        let (first, second, muted) = (camera(true), camera(false), camera(false));
+        app.update();
+        let marked = |app: &App| [first, second, muted].map(|c| app.world().entity(c).contains::<ShadowLodOrigin>());
+        assert_eq!(marked(&app), [true, false, false]);
+        for (c, on) in [(first, false), (second, true)] {
+            app.world_mut().get_mut::<Camera>(c).unwrap().is_active = on;
+        }
+        app.update();
+        assert_eq!(marked(&app), [false, true, false]);
+    }
 }

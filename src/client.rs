@@ -376,13 +376,14 @@ fn shot_tour(
     let next: u32 = std::env::var("MRPG_TOUR_NEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди с исходными мешами,
     // без упрощённых копий. `far` — то же про дальние горы (красят себя сами, а не лист во весь
-    // экран) и дальние тени (в каждом кадре). Между двумя снимками время мира стоит: люди на обоих
-    // снимках в тех же позах, и разница снимков — только от этого.
+    // экран) и дальние тени (в каждом кадре и от самих мешей, без плиток). Между двумя снимками
+    // время мира стоит: люди на обоих в тех же позах, и разница снимков — только от этого.
     let far = std::env::var("MRPG_TOUR_AB").is_ok_and(|v| v.trim() == "far");
     let set_base = |off: bool| {
         if far {
             crate::far_terrain::set_screen_off(off);
             crate::cascade_turns::set_off(off);
+            level::shadow_tiles::set_off(off);
         } else {
             crate::person_lod::set_off(off);
         }

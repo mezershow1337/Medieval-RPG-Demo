@@ -136,98 +136,16 @@ impl Plugin for PersonShadowPlugin {
     fn build(&self, app: &mut App) {
         if enabled() {
             app.init_resource::<Parts>().add_systems(Update, (build_parts, build_figures).chain());
-            if std::env::var("MRPG_PEOPLE_SHADOW").is_ok_and(|v| v.trim() == "check")
-                && let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp)
-            {
-                use bevy::render::{Render, RenderSystems, renderer::render_system};
-                render.add_systems(Render, check_figures.in_set(RenderSystems::Render).before(render_system));
-            }
         }
     }
-}
-
-/// Материал фигур (для [`check_figures`]).
-static MATERIAL: std::sync::OnceLock<AssetId<StandardMaterial>> = std::sync::OnceLock::new();
-
-/// `MRPG_PEOPLE_SHADOW=check`: раз в 10 кадров — сколько видимых фигур прошло каждый шаг от сцены до
-/// карт теней.
-#[allow(clippy::too_many_arguments)]
-fn check_figures(
-    mut frame: Local<u32>,
-    instances: Res<bevy::pbr::RenderMaterialInstances>,
-    materials: Res<bevy::render::erased_render_asset::ErasedRenderAssets<bevy::pbr::PreparedMaterial>>,
-    mesh_instances: Res<bevy::pbr::RenderMeshInstances>,
-    meshes: Res<bevy::render::render_asset::RenderAssets<bevy::render::mesh::RenderMesh>>,
-    allocator: Res<bevy::render::mesh::allocator::MeshAllocator>,
-    pipelines: Res<bevy::pbr::SpecializedShadowMaterialPipelineCache>,
-    cache: Res<bevy::render::render_resource::PipelineCache>,
-    phases: Res<bevy::render::render_phase::ViewBinnedRenderPhases<bevy::pbr::Shadow>>,
-    buffers: Option<Res<bevy::render::batching::gpu_preprocessing::BatchedInstanceBuffers<bevy::pbr::MeshUniform, bevy::pbr::MeshInputUniform>>>,
-    skins: Res<bevy::pbr::SkinUniforms>,
-) {
-    use bevy::render::render_resource::CachedPipelineState as State;
-    *frame += 1;
-    let Some(material) = MATERIAL.get().filter(|_| *frame % 10 == 0) else { return };
-    let id = material.untyped();
-    let (mut seen, mut queued, mut casts, mut uploaded, mut slabs) = (0, 0, 0, 0, 0);
-    let mut records = [0usize; 6];
-    let mut figures = HashSet::new();
-    for (entity, instance) in instances.instances.iter() {
-        if instance.asset_id != id {
-            continue;
-        }
-        seen += 1;
-        figures.insert(*entity);
-        let Some(data) = mesh_instances.render_mesh_queue_data(*entity) else { continue };
-        queued += 1;
-        casts += usize::from(data.flags().contains(bevy::pbr::RenderMeshInstanceFlags::SHADOW_CASTER));
-        uploaded += usize::from(meshes.get(data.mesh_asset_id()).is_some());
-        slabs += usize::from(allocator.mesh_slabs(&data.mesh_asset_id()).is_some());
-        if let Some(record) = buffers.as_ref().and_then(|b| b.current_input_buffer.get(data.current_uniform_index.0)) {
-            records[0] += 1;
-            records[1] += usize::from(record.index_count == 0);
-            records[2] += usize::from(record.current_skin_index == u32::MAX);
-            records[3] += usize::from(Some(record.current_skin_index) != skins.skin_index(*entity));
-            let want = allocator.mesh_index_slice(&data.mesh_asset_id()).map(|s| s.range.start);
-            records[4] += usize::from(Some(record.first_index_index) != want);
-            let want = allocator.mesh_vertex_slice(&data.mesh_asset_id()).map(|s| s.range.start);
-            records[5] += usize::from(Some(record.first_vertex_index) != want);
-        }
-    }
-    let mut out = format!("Фигуры: видно {seen}, материал готов {}, меш {queued}, тень {casts}, в видеокарте {uploaded}, в плитах {slabs}", materials.get(id).is_some());
-    out += &format!(", записей {}: без индексов {}, без скелета {}, чужой скелет {}, чужие индексы {}, чужие вершины {}", records[0], records[1], records[2], records[3], records[4], records[5]);
-    for (view, phase) in phases.iter() {
-        let of_view: Vec<_> = pipelines.get(view).into_iter().flat_map(|p| p.iter()).filter(|(e, _)| figures.contains(*e)).map(|(_, p)| p.0).collect();
-        let kinds: HashSet<_> = of_view.iter().copied().collect();
-        let states: Vec<&str> = kinds
-            .iter()
-            .map(|p| match cache.get_render_pipeline_state(*p) {
-                State::Queued => "в очереди",
-                State::Creating(_) => "собирается",
-                State::Ok(_) => "готов",
-                State::Err(_) => "ошибка",
-            })
-            .collect();
-        let sets = phase.multidrawable_meshes.keys().filter(|k| kinds.contains(&k.pipeline)).count();
-        out += &format!("; {}: {} фигур, конвейеры {states:?}, групп {sets}", view.subview_index, of_view.len());
-        for set in phase.multidrawable_meshes.iter().filter(|(k, _)| kinds.contains(&k.pipeline)).map(|(_, set)| set) {
-            let (all, bins, first) = set.mrpg_entities();
-            let unique: HashSet<_> = all.iter().copied().collect();
-            let stale = all.iter().filter(|e| mesh_instances.render_mesh_queue_data(**e).is_none()).count();
-            let first_ok = first.is_some_and(|e| mesh_instances.render_mesh_queue_data(e).is_some());
-            out += &format!(" [{} шт, повторов {}, без меша {stale}, корзин {bins}, первый {first_ok}]", all.len(), all.len() - unique.len());
-        }
-    }
-    info!("{out}");
 }
 
 /// Копии деталей — в двух фоновых потоках, пачками по [`BATCH_VERTICES`]: по детали за кадр на
 /// медленной видеокарте выходило бы больше минуты.
-fn build_parts(models: Option<Res<crate::rig::CharacterModels>>, meshes: Res<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut parts: ResMut<Parts>, cams: Query<(), With<crate::player::PlayerCamera>>, mut seen: Local<u32>) {
+fn build_parts(models: Option<Res<crate::rig::CharacterModels>>, meshes: Res<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>, mut parts: ResMut<Parts>) {
     if parts.done {
         return;
     }
-    *seen += u32::from(!cams.is_empty());
     let Some(models) = models else { return };
     let p = &mut *parts;
     if !p.started {
@@ -237,7 +155,6 @@ fn build_parts(models: Option<Res<crate::rig::CharacterModels>>, meshes: Res<Ass
         p.queue = models.shadow_meshes().into();
         // У ткани в фигуре одна сторона, а тень она бросает с обеих.
         p.material = materials.add(StandardMaterial { cull_mode: None, double_sided: true, ..default() });
-        let _ = MATERIAL.set(p.material.id());
     }
     let mut i = 0;
     while i < p.running.len() {
@@ -259,13 +176,8 @@ fn build_parts(models: Option<Res<crate::rig::CharacterModels>>, meshes: Res<Ass
         }
         p.running.push(AsyncComputeTaskPool::get().spawn(async move { batch.into_iter().map(|(id, mesh, ribbons)| (id, shapes(&mesh, ribbons))).collect() }));
     }
-    let hold = std::env::var("MRPG_FIGURE_AT").ok().and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| *seen < n);
-    if p.queue.is_empty() && p.running.is_empty() && !hold {
+    if p.queue.is_empty() && p.running.is_empty() {
         p.done = true;
-        info!("Фигуры собраны на кадре {} камеры игрока", *seen);
-        if let Some(n) = std::env::var("MRPG_PIPE_HOLD").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-            bevy::render::render_resource::MRPG_PIPE_HOLD.store(n, Ordering::Relaxed);
-        }
         let sum = |k: usize| p.shapes.values().map(|s| s[k].idx.len() / 3).sum::<usize>();
         info!("Тени людей: {} деталей за {:.1} с, треугольников по ступеням {:?}", p.shapes.len(), p.since.map_or(0.0, |s| s.elapsed().as_secs_f32()), [0, 1, 2].map(sum));
     }

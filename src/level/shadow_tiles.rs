@@ -65,7 +65,14 @@ pub fn building() -> bool {
 /// плитки могут оказаться грубее новой карты: тогда в ней рисуются обычные меши.
 pub fn fit(texel: f32) -> bool {
     let error = READY.load(Ordering::Relaxed);
-    error > 0 && texel * 1000.0 >= 2.0 * error as f32
+    error > 0 && texel * 1000.0 >= 2.0 * error as f32 && !OFF.load(Ordering::Relaxed)
+}
+
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Самую дальнюю карту рисуют сами меши, как раньше, — для снимка сравнения (`MRPG_TOUR_AB=far`).
+pub fn set_off(off: bool) {
+    OFF.store(off, Ordering::Relaxed);
 }
 
 /// Входит ли меш в плитки: непрозрачный и стоит в городе (земля за городом — сплошной ковёр).
