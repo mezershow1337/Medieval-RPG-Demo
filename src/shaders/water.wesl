@@ -554,14 +554,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // настоящее море у горизонта не зеркало — оно темнее неба и отражает небо повыше.
     let far_k = smoothstep(30.0, 350.0, dist) * (1.0 - water.params.w);
     // В закрытой бухте ряби мало — вода ближе к зеркалу и отражает светлое небо у горизонта.
-    let cap = mix(mix(0.5, 0.8, gust), mix(0.16, 0.34, gust), calm);
+    // Порывы в открытом море — тёмные и светлые дорожки, но не полосы: разница в полтора раза.
+    let cap = mix(mix(0.5, 0.8, gust), mix(0.23, 0.35, gust), calm);
     fres = mix(fres, min(fres, cap), far_k);
 
     // Отражение неба (луч не ниже горизонта — там море видит само себя).
     var r = reflect(-v, N);
     r.y = max(r.y, 0.004);
     let mirror = r;
-    r.y += mix(0.24, 0.08, gust) * far_k * mix(0.35, 1.0, calm);
+    r.y += mix(0.2, 0.1, gust) * far_k * mix(0.35, 1.0, calm);
     r = normalize(r);
     var s = water.sky;
     s.zenith.w = t;
