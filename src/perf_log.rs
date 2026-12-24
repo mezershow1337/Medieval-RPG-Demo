@@ -5,14 +5,21 @@
 //! - процессор, основной мир: сколько мс заняли PreUpdate, Update и PostUpdate (видимость,
 //!   трансформы), остальное кадра — выгрузка в мир отрисовки и ожидание;
 //! - процессор, мир отрисовки: подготовка, сортировка, запись команд;
-//! - видеокарта: самые дорогие проходы (тени, основной, SSAO, вода, пост-обработка) —
-//!   время по меткам видеокарты (`RenderDiagnosticsPlugin`, Vulkan и DX12);
+//! - видеокарта: проходы (тени, основной, SSAO, вода, пост-обработка) — время по меткам
+//!   видеокарты (`RenderDiagnosticsPlugin`, Vulkan и DX12), и сколько она занята мимо них;
 //! - сколько сущностей и мешей, сколько из них видно, сколько точечных светов с тенью;
 //! - сколько вызовов рисования уходит видеокарте по проходам и что их дробит (конвейеры,
 //!   материалы, участки памяти мешей): от числа вызовов зависит «отправка».
 //!
 //! Так по файлу от игрока видно, что тормозит именно у него: процессор или видеокарта,
 //! и какой проход.
+//!
+//! `MRPG_PERF_GPU=0` — без меток видеокарты: метки и счётчики конвейера в каждом проходе
+//! сами стоят видеокарте времени, так видно FPS ровно как в игре без замера.
+//! `MRPG_PERF_GPU=ts` — метки времени без счётчиков конвейера.
+//!
+//! `MRPG_HIDE=people,foliage` — спрятать часть сцены: насколько короче стал кадр без неё, столько
+//! она и стоит (что бывает — см. `part_of`).
 
 use bevy::app::MainScheduleOrder;
 use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
@@ -58,6 +65,45 @@ const SUBMIT_NAMES: [&str; SUBMIT_MARKS - 1] = ["проходы", "отправ�
 /// Последняя перепись вызовов рисования (мир отрисовки пишет, отчёт читает).
 static DRAWS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
+/// Метки видеокарты в проходах (`MRPG_PERF_GPU=0` — без них).
+fn gpu_marks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MRPG_PERF_GPU").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Чем видеокарта занята между проходами и сколько групп привязок собрано заново, строками
+/// отчёта (правка Bevy, `vendor/bevy_render`). «От начала до конца» — между первой и последней
+/// меткой кадра, «между кадрами» — от последней метки кадра до первой следующего: загрузка
+/// данных, показ кадра и ожидание процессора.
+fn gpu_gaps_lines() -> String {
+    let t = bevy::render::diagnostic::take_gpu_timeline();
+    let mut out = String::new();
+    if t.frames > 0 {
+        let n = t.frames as f64;
+        let mut gaps: Vec<_> = t.gaps.iter().map(|((a, b), v)| (a, b, v / n)).collect();
+        gaps.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let all: f64 = gaps.iter().map(|g| g.2).sum();
+        out += &format!("  Видеокарта по меткам: от начала до конца {:.1} мс, между кадрами {:.1}, вне проходов {all:.1}:", t.frame_ms / n, t.between_ms / n);
+        for (a, b, v) in gaps.iter().take_while(|g| g.2 >= 0.03) {
+            out += &format!("  {a} → {b} {v:.2}");
+        }
+        out += "\n";
+    }
+    let b = bevy::render::renderer::take_bind_group_stats();
+    if b.frames > 0 {
+        let n = b.frames as f64;
+        let mut new: Vec<_> = b.created.iter().map(|(name, v)| (name, *v as f64 / n)).collect();
+        new.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let all: f64 = new.iter().map(|v| v.1).sum();
+        out += &format!("  Группы привязок за кадр: из кэша {:.0}, новых {all:.0}:", b.reused as f64 / n);
+        for (name, v) in new.iter().take(8) {
+            out += &format!("  {name} {v:.1}");
+        }
+        out += "\n";
+    }
+    out
+}
+
 fn now_us() -> u64 {
     T0.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
@@ -76,13 +122,18 @@ fn mark_submit(i: usize) -> impl FnMut() {
 
 impl Plugin for PerfLogPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "prof")]
+        app.add_plugins(crate::prof::ProfPlugin);
         if !enabled() {
             return;
         }
         if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
             app.add_plugins(FrameTimeDiagnosticsPlugin::default());
         }
-        app.add_plugins((bevy::render::diagnostic::RenderDiagnosticsPlugin, EntityCountDiagnosticsPlugin::default()));
+        if gpu_marks() {
+            app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
+        }
+        app.add_plugins(EntityCountDiagnosticsPlugin::default());
         app.init_schedule(AfterPreUpdate);
         app.init_schedule(AfterUpdate);
         app.init_schedule(AfterPostUpdate);
@@ -96,7 +147,12 @@ impl Plugin for PerfLogPlugin {
             .add_systems(AfterPreUpdate, mark_main(1))
             .add_systems(AfterUpdate, mark_main(2))
             .add_systems(AfterPostUpdate, mark_main(3))
-            .add_systems(Last, write_report);
+            .init_resource::<MeshTriangles>()
+            .add_systems(Last, (count_triangles, write_report).chain());
+        if let Ok(parts) = std::env::var("MRPG_HIDE") {
+            info!("Замер: спрятано {parts}");
+            app.insert_resource(HiddenParts(parts.split(',').map(|p| p.trim().to_string()).collect())).add_systems(Last, hide_parts);
+        }
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render.add_systems(
                 Render,
@@ -119,6 +175,106 @@ impl Plugin for PerfLogPlugin {
                     mark_submit(2).in_set(RenderGraphSystems::Finish),
                 ),
             );
+        }
+    }
+}
+
+/// Что прятать в замере (`MRPG_HIDE`).
+#[derive(Resource)]
+struct HiddenParts(Vec<String>);
+
+/// По каким признакам меш относится к части сцены.
+type PartMarks = (
+    Has<crate::graphics::SkyDome>,
+    Has<bevy::mesh::skinning::SkinnedMesh>,
+    Has<MeshMaterial3d<crate::vegetation::FoliageMaterial>>,
+    Has<MeshMaterial3d<crate::sky::WaterMaterial>>,
+    Has<crate::detail_lod::DetailLod>,
+    Has<MeshMaterial3d<StandardMaterial>>,
+);
+
+/// Часть сцены: купол неба, люди и звери (всё со скелетом), трава и деревья, вода, мелочь уровня,
+/// вещи с обычным материалом, остальное — стены, крыши и земля.
+fn part_of((sky, skinned, foliage, water, decor, plain): (bool, bool, bool, bool, bool, bool)) -> &'static str {
+    match () {
+        _ if sky => "sky",
+        _ if skinned => "people",
+        _ if foliage => "foliage",
+        _ if water => "water",
+        _ if decor => "decor",
+        _ if plain => "plain",
+        _ => "walls",
+    }
+}
+
+/// Треугольников в меше. Считаем, когда меш появился: ушедший на видеокарту уже не спросить.
+#[derive(Resource, Default)]
+struct MeshTriangles(std::collections::HashMap<AssetId<Mesh>, u32>);
+
+fn count_triangles(mut events: MessageReader<AssetEvent<Mesh>>, meshes: Res<Assets<Mesh>>, mut triangles: ResMut<MeshTriangles>) {
+    for event in events.read() {
+        if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event
+            && let Some(Ok(Some(indices))) = meshes.get(*id).map(|m| m.try_indices_option())
+        {
+            triangles.0.insert(*id, indices.len() as u32 / 3);
+        }
+    }
+}
+
+/// Из каких частей сцены складываются треугольники в поле зрения камеры и каких мешей в них
+/// больше всего.
+#[derive(bevy::ecs::system::SystemParam)]
+struct PartCensus<'w, 's> {
+    triangles: Res<'w, MeshTriangles>,
+    assets: Res<'w, AssetServer>,
+    surfaces: Option<Res<'w, Assets<crate::graphics::SurfaceMaterial>>>,
+    cams: Query<'w, 's, (&'static bevy::camera::visibility::VisibleEntities, &'static Camera), With<Camera3d>>,
+    meshes: Query<'w, 's, CensusMesh>,
+}
+
+type CensusMesh = (&'static Mesh3d, Option<&'static Name>, Option<&'static MeshMaterial3d<crate::graphics::SurfaceMaterial>>, &'static GlobalTransform, PartMarks);
+
+impl PartCensus<'_, '_> {
+    fn line(&self) -> String {
+        let mut parts: std::collections::HashMap<&str, (usize, u64)> = default();
+        let mut kinds: std::collections::HashMap<String, (usize, u64)> = default();
+        let mut heaviest: Vec<(u64, String, Vec3)> = Vec::new();
+        for (visible, _) in self.cams.iter().filter(|(_, c)| c.is_active) {
+            for (mesh, name, surface, at, marks) in self.meshes.iter_many(visible.entities.values().flatten()).flatten() {
+                let triangles = u64::from(self.triangles.0.get(&mesh.0.id()).copied().unwrap_or(0));
+                // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть
+                // сцены и узор поверхности (`params.x` материала).
+                let part = part_of(marks);
+                let pattern = surface.and_then(|m| self.surfaces.as_ref()?.get(&m.0)).map(|m| m.extension.params.x);
+                let kind = match (self.assets.get_path(mesh.0.id()), name, pattern) {
+                    (Some(path), _, _) => path.to_string(),
+                    (None, Some(name), _) => name.to_string(),
+                    (None, None, Some(pattern)) => format!("{part}:{pattern}"),
+                    _ => part.to_string(),
+                };
+                heaviest.push((triangles, kind.clone(), at.translation()));
+                for sum in [parts.entry(part).or_default(), kinds.entry(kind).or_default()] {
+                    sum.0 += 1;
+                    sum.1 += triangles;
+                }
+            }
+        }
+        fn list<K: std::fmt::Display>(sums: std::collections::HashMap<K, (usize, u64)>, top: usize) -> String {
+            let mut sums: Vec<_> = sums.into_iter().collect();
+            sums.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
+            sums.iter().take(top).map(|(name, (n, t))| format!("  {name} {n} / {:.0}", *t as f32 / 1000.0)).collect()
+        }
+        heaviest.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
+        let single: String = heaviest.iter().take(12).map(|(t, kind, at)| format!("  {kind} {:.0} [{:.0} {:.0} {:.0}]", *t as f32 / 1000.0, at.x, at.y, at.z)).collect();
+        format!("  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n  Самые тяжёлые меши (тыс. треугольников, место):{single}\n", list(parts, 9), list(kinds, 24))
+    }
+}
+
+/// Спрятанное уходит на слой, которого не видят ни камеры, ни светы.
+fn hide_parts(mut commands: Commands, hidden: Res<HiddenParts>, added: Query<(Entity, PartMarks), Added<Mesh3d>>) {
+    for (entity, marks) in &added {
+        if hidden.0.iter().any(|p| p == part_of(marks)) {
+            commands.entity(entity).try_insert(bevy::camera::visibility::RenderLayers::layer(31));
         }
     }
 }
@@ -265,6 +421,7 @@ fn write_report(
     lights: Query<(&PointLight, &ViewVisibility)>,
     cams: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
     mats: MaterialCensus,
+    parts: PartCensus,
     mut acc: Local<Acc>,
 ) {
     let dt = time.delta_secs();
@@ -354,11 +511,25 @@ fn write_report(
         .collect();
     gpu.sort_by(|a, b| b.1.total_cmp(&a.1));
     let total: f64 = gpu.iter().filter(|(n, _)| !n.contains('/')).map(|(_, v)| *v).sum();
+    if !gpu_marks() {
+        out += "  Видеокарта: метки выключены (MRPG_PERF_GPU=0)";
+    }
     out += &format!("  Видеокарта всего ≈ {total:.1} мс:");
-    for (name, v) in gpu.iter().take(12) {
+    for (name, v) in gpu.iter().take_while(|(_, v)| *v >= 0.02) {
         out += &format!("  {name} {v:.2}");
     }
     out += "\n";
+    // Сколько геометрии и точек экрана прошло через проход: по ним видно, во что он упирается.
+    let stat = |pass: &str, what: &str| store.get(&bevy::diagnostic::DiagnosticPath::from_components(["render", pass, what])).and_then(|d| d.average()).unwrap_or(0.0) / 1000.0;
+    out += "  Вершин / треугольников → после отсечения / точек, тыс.:";
+    for (name, _) in &gpu {
+        let [v, t, clipped, f] = ["vertex_shader_invocations", "clipper_invocations", "clipper_primitives_out", "fragment_shader_invocations"].map(|what| stat(name, what));
+        if v + f >= 0.1 {
+            out += &format!("  {name} {v:.0} / {t:.0} → {clipped:.0} / {f:.0}");
+        }
+    }
+    out += "\n";
+    out += &gpu_gaps_lines();
     let mut cpu: Vec<(String, f64)> = store
         .iter()
         .filter_map(|d| {
@@ -376,6 +547,7 @@ fn write_report(
     out += &format!("  Сущностей {entities:.0}, мешей {all_meshes} (видно {vis_meshes}), светов-точек видно {} (с тенью {shadowed})\n", lit.len());
     out += &DRAWS.lock().unwrap_or_else(|e| e.into_inner());
     out += &mats.line();
+    out += &parts.line();
     if let Some(p) = path() {
         use std::io::Write;
         // Не больше ~2 МБ: старое уходит в perf-prev.txt.

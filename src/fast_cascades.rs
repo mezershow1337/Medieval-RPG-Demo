@@ -9,6 +9,10 @@
 //! списки теней те же, что были. А каскады 2D-камер (облака, панорама гор, интерфейс) Bevy
 //! строит, но теней для них не рисует — их не проверяем вовсе.
 //!
+//! Потом — ещё проверка, которой у Bevy нет: дойдёт ли тень меша до своего куска кадра
+//! (`shadow_reach`). Коробка каскада намного больше куска кадра внутри неё, и большая часть мешей
+//! в ней — сбоку и за спиной; их тени в кадр не попадают, и рисовать их незачем.
+//!
 //! Дальность ступеней LOD считается на месте той же формулой, что у Bevy (`fast_views::in_range`),
 //! без таблицы `VisibleEntityRanges`: так её проход можно не делать вовсе (см. `fast_views`).
 //!
@@ -23,12 +27,14 @@ use bevy::camera::visibility::{
     VisibleMeshEntities,
 };
 use bevy::ecs::schedule::ScheduleCleanupPolicy;
-use bevy::light::{NotShadowCaster, SimulationLightSystems};
+use bevy::light::{CascadeShadowConfig, Cascades, NotShadowCaster, SimulationLightSystems};
 use bevy::math::{Affine3A, Vec3A, Vec4};
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::utils::Parallel;
+use crate::far_terrain::FarChunk;
 use crate::fast_views::{in_range, RangeCheck};
+use crate::shadow_reach::{self, SunReach};
 use std::ops::DerefMut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -99,17 +105,38 @@ fn outside(planes: &[Vec4; 5], aabb: &Aabb, affine: &Affine3A) -> bool {
     })
 }
 
+/// Куски кадра, на которые ложатся тени каждого каскада: точка кадра берёт каскад по глубине, а у
+/// дальнего края своего каскада — ещё и следующий.
+fn cascade_reach(frustum: &Frustum, camera: &GlobalTransform, sun: &GlobalTransform, config: &CascadeShadowConfig, cascades: &[bevy::light::cascade::Cascade]) -> Vec<SunReach> {
+    let to = Vec3A::from(*sun.forward());
+    let mut near = 0.0;
+    config
+        .bounds
+        .iter()
+        .zip(cascades)
+        .map(|(&far, cascade)| {
+            // Карта читается рядом с точкой: сдвиг по нормали и размытие края — несколько точек карты.
+            let reach = SunReach::new(frustum, camera, (near, far), to, 0.3 + 8.0 * cascade.texel_size);
+            near = far * (1.0 - config.overlap_proportion);
+            reach
+        })
+        .collect()
+}
+
 #[allow(clippy::type_complexity)]
 fn check_cascades(
     mut commands: Commands,
-    mut lights: Query<(&DirectionalLight, &CascadesFrusta, &mut CascadesVisibleEntities, Option<&RenderLayers>, &ViewVisibility), Without<SpotLight>>,
+    mut lights: Query<
+        (&DirectionalLight, &CascadesFrusta, &mut CascadesVisibleEntities, Option<&RenderLayers>, &ViewVisibility, &GlobalTransform, &CascadeShadowConfig, &Cascades),
+        Without<SpotLight>,
+    >,
     casters: Query<
-        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>),
+        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
     check: Option<Res<RangeCheck>>,
     table: Option<Res<VisibleEntityRanges>>,
-    cams3d: Query<&GlobalTransform, With<Camera3d>>,
+    cams3d: Query<(&GlobalTransform, &Frustum), With<Camera3d>>,
     mut defer_queue: Local<Parallel<Vec<Entity>>>,
     mut view_queue: Local<Parallel<Vec<Vec<Entity>>>>,
     mut flags: Local<Option<(bool, bool)>>,
@@ -126,7 +153,7 @@ fn check_cascades(
     let table = table.as_deref().filter(|_| check.is_some());
     let wrong_ranges = AtomicUsize::new(0);
     let wrong = AtomicUsize::new(0);
-    for (light, frusta, mut visible, light_mask, light_visible) in &mut lights {
+    for (light, frusta, mut visible, light_mask, light_visible, sun, config, matrices) in &mut lights {
         // Списки по камерам — как у Bevy: лишние камеры долой, новые — пустыми списками.
         let mut gone = Vec::new();
         for (view, lists) in &mut visible.entities {
@@ -150,7 +177,7 @@ fn check_cascades(
             // Каскады Bevy строит для каждой включённой камеры, и для 2D тоже (полосы облаков,
             // панорама гор, интерфейс), а тени рисует только для 3D (`prepare_lights`). Проверять
             // десятки тысяч мешей для теней, которые никто не нарисует, незачем.
-            let Ok(camera) = cams3d.get(*view) else {
+            let Ok((camera, camera_frustum)) = cams3d.get(*view) else {
                 for list in visible.entities.get_mut(view).into_iter().flatten() {
                     list.entities.clear();
                 }
@@ -158,6 +185,10 @@ fn check_cascades(
             };
             let at = camera.translation_vec3a();
             let outer = outer_planes(cascades);
+            let reach = match matrices.cascades.get(view) {
+                Some(m) if shadow_reach::enabled() && m.len() == cascades.len() && config.bounds.len() == cascades.len() => cascade_reach(camera_frustum, camera, sun, config, m),
+                _ => vec![SunReach::default(); cascades.len()],
+            };
             for q in view_queue.iter_mut() {
                 q.resize(cascades.len(), Vec::default());
             }
@@ -167,7 +198,9 @@ fn check_cascades(
                     lists.resize(cascades.len(), Vec::default());
                     (defer_queue.borrow_local_mut(), lists)
                 },
-                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum)| {
+                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum, far)| {
+                    // Краем кадра дальняя земля не режется только для камеры (`FarChunk`).
+                    let no_frustum = no_frustum && !far;
                     if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
                         return;
                     }
@@ -218,8 +251,8 @@ fn check_cascades(
                         return;
                     };
                     let mut any = false;
-                    for (f, list) in cascades.iter().zip(lists.iter_mut()) {
-                        if !no_frustum && !f.intersects_obb(aabb, &affine, false, true) {
+                    for ((f, reach), list) in cascades.iter().zip(&reach).zip(lists.iter_mut()) {
+                        if !no_frustum && (reach.misses(aabb, &affine) || !f.intersects_obb(aabb, &affine, false, true)) {
                             continue;
                         }
                         any = true;

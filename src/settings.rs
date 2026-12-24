@@ -374,6 +374,12 @@ fn bump(settings: &Res<Settings>, generation: &mut Local<u32>) -> u32 {
     **generation
 }
 
+/// Для замеров: `MRPG_FRAME_LATENCY=N` — на сколько кадров процессор может уйти вперёд
+/// видеокарты (у wgpu по умолчанию 2).
+pub fn frame_latency() -> Option<std::num::NonZero<u32>> {
+    std::env::var("MRPG_FRAME_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()).and_then(std::num::NonZero::new)
+}
+
 fn apply_window(settings: Res<Settings>, mut window: Single<&mut Window, With<PrimaryWindow>>) {
     if !settings.is_changed() {
         return;
@@ -434,10 +440,7 @@ fn apply_sun(settings: Res<Settings>, mut map: ResMut<DirectionalLightShadowMap>
     for (e, mut light, mut cfg) in &mut sun {
         light.shadow_maps_enabled = settings.shadows > 0;
         *cfg = CascadeShadowConfigBuilder { num_cascades: cascades, first_cascade_far_bound: first.min(dist * 0.5), maximum_distance: dist, ..default() }.build();
-        // Каскады солнца тоже не рисуют закрытое: утварь и мебель под крышами в карту теней
-        // не попадают (тень от них всё равно легла бы на тень крыши). Работает только вместе
-        // с отсечением у камеры (см. `apply_cameras`).
-        if occlusion_culling(&settings) {
+        if occlusion_culling(&settings).sun {
             commands.entity(e).insert(OcclusionCulling);
         } else {
             commands.entity(e).remove::<OcclusionCulling>();
@@ -445,11 +448,32 @@ fn apply_sun(settings: Res<Settings>, mut map: ResMut<DirectionalLightShadowMap>
     }
 }
 
-/// Отсекать ли закрытое (камера и каскады солнца). Нужен предпроход глубины — он есть при TAA,
-/// то есть с эффектами от средних. `MRPG_OCCLUSION=0` — выключить (для замеров).
-fn occlusion_culling(settings: &Settings) -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    settings.effects >= 1 && !*OFF.get_or_init(|| std::env::var("MRPG_OCCLUSION").is_ok_and(|v| v.trim() == "0"))
+/// Где видеокарта пропускает закрытые меши.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct OcclusionPlan {
+    camera: bool,
+    sun: bool,
+}
+
+/// Отсекать ли закрытое. Нужен предпроход глубины — он есть при TAA, то есть с эффектами от
+/// средних.
+///
+/// У теней солнца не отсекаем: каждому каскаду это стоило второго прохода теней и своей
+/// пирамиды глубины, а закрытое сверху (утварь и мебель под крышами) — мелочь, её проще
+/// нарисовать. RX 580, порт, высокие: тени солнца 5,5 мс с отсечением и 3,9 без него; в других
+/// местах поровну, но пирамиды (до 0,8 мс) не нужны нигде. Тени те же.
+///
+/// Для замеров: `MRPG_OCCLUSION=0` — нигде, `sun` — и у камеры, и у солнца (как раньше).
+fn occlusion_culling(settings: &Settings) -> OcclusionPlan {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    occlusion_plan(settings.effects, ENV.get_or_init(|| std::env::var("MRPG_OCCLUSION").ok()).as_deref())
+}
+
+fn occlusion_plan(effects: u8, env: Option<&str>) -> OcclusionPlan {
+    let env = env.map(str::trim);
+    let camera = effects >= 1 && env != Some("0");
+    // У солнца — только вместе с камерой: пирамиды каскадов строит её проход.
+    OcclusionPlan { camera, sun: camera && env == Some("sun") }
 }
 
 /// Камеры: дальность, дымка, FOV, сглаживание и пост-эффекты.
@@ -485,7 +509,7 @@ fn apply_cameras(
         // Отсечение закрытого: видеокарта сперва рисует глубину того, что было видно в прошлом
         // кадре, и по ней пропускает меши, целиком спрятанные за стенами и крышами (их вершины
         // даже не считаются). Видимое рисуется как раньше — картинка та же.
-        if occlusion_culling(&settings) {
+        if occlusion_culling(&settings).camera {
             ec.insert(OcclusionCulling);
         } else {
             ec.remove::<OcclusionCulling>();
@@ -508,9 +532,11 @@ fn apply_cameras(
     }
 }
 
-/// Небо — сфера вокруг камеры; она должна помещаться внутрь дальности прорисовки.
+/// Небо — сфера вокруг камеры; она должна помещаться внутрь дальности прорисовки: такая её доля.
+pub const SKY_SHARE: f32 = 0.9;
+
 pub fn sky_radius(settings: &Settings) -> f32 {
-    settings.draw_distance * 0.9
+    settings.draw_distance * SKY_SHARE
 }
 
 /// Картинка, в которую рисуется 3D-сцена при масштабе рендера меньше 100 %.
@@ -808,6 +834,15 @@ mod tests {
     #[test]
     fn default_is_medium() {
         assert_eq!(Settings::default().preset(), Some(Preset::Medium));
+    }
+
+    #[test]
+    fn occlusion_is_for_the_camera_only() {
+        assert_eq!(occlusion_plan(1, None), OcclusionPlan { camera: true, sun: false });
+        assert_eq!(occlusion_plan(2, Some("sun")), OcclusionPlan { camera: true, sun: true });
+        assert_eq!(occlusion_plan(2, Some(" 0 ")), OcclusionPlan { camera: false, sun: false });
+        // Без предпрохода глубины (низкие эффекты) отсекать не по чему.
+        assert_eq!(occlusion_plan(0, Some("sun")), OcclusionPlan { camera: false, sun: false });
     }
 }
 

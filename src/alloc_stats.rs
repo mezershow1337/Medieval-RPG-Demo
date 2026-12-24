@@ -144,13 +144,15 @@ mod tests {
     fn counts_live_bytes() {
         enable();
         let before: i64 = snapshot().iter().map(|c| c.0).sum();
-        // black_box: иначе компилятор выкинет неиспользуемое выделение целиком.
-        let big = std::hint::black_box(vec![7u8; 40 << 20]);
+        // black_box: иначе компилятор выкинет неиспользуемое выделение целиком. Гигабайт только
+        // заказан, а не записан: памяти он не занимает.
+        let big = std::hint::black_box(Vec::<u8>::with_capacity(1 << 30));
         let during: i64 = snapshot().iter().map(|c| c.0).sum();
         drop(big);
         let after: i64 = snapshot().iter().map(|c| c.0).sum();
-        // Другие тесты в параллельных потоках тоже выделяют — сравниваем с запасом.
-        assert!(during - before > 30 << 20, "{before} → {during}");
-        assert!(during - after > 30 << 20, "{during} → {after}");
+        // Другие тесты в параллельных потоках тоже выделяют и освобождают (меши — десятками
+        // мегабайт) — сравниваем с запасом.
+        assert!(during - before > 700 << 20, "{before} → {during}");
+        assert!(during - after > 700 << 20, "{during} → {after}");
     }
 }

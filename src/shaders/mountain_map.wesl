@@ -5,13 +5,13 @@
 
 import medieval_rpg::shaders::sky_common::{SkyParams, MountainView, mountain_shade, mountain_map_dir};
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(0)
+@group(0) @binding(0)
 var<uniform> sky: SkyParams;
 // xy — размер панорамы в точках.
-@group(constants::MATERIAL_BIND_GROUP) @binding(1)
+@group(0) @binding(1)
 var<uniform> view: vec4<f32>;
 // Откуда смотрим (см. MountainView): горы считаются от игрока.
-@group(constants::MATERIAL_BIND_GROUP) @binding(2)
+@group(0) @binding(2)
 var<uniform> mview: MountainView;
 
 @fragment

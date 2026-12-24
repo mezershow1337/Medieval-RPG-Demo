@@ -1,8 +1,6 @@
 // Вершины поверхностей уровня в предпроходе (глубина, нормали, векторы движения для TAA) и
-// в тенях — как у Bevy (bevy_pbr::prepass), плюс дальняя земля: внутри старой карты ближе купола
-// её участки уходят под землю так же, как в основном проходе (surface_vertex.wesl), иначе их
-// глубина закрыла бы землю карты. Глубину к куполу здесь не поджимаем: в предпроходе дальние
-// склоны остаются на своём настоящем расстоянии (для SSAO и TAA так даже точнее).
+// в тенях — как у Bevy (bevy_pbr::prepass), плюс дальняя земля (far_land.wesl): её узлы стоят там
+// же, что в основном проходе (surface_vertex.wesl), и глубина та же.
 
 import bevy_pbr::{
     prepass::{
@@ -19,6 +17,7 @@ import bevy_pbr::{
         view_transformations::position_world_to_clip,
     },
 };
+import medieval_rpg::shaders::far_land::{far_node, far_clip, far_hidden};
 
 
 
@@ -33,13 +32,6 @@ struct SurfaceShared {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(107)
 var<uniform> surface: SurfaceShared;
-
-// Дальняя земля внутри старой карты ближе купола: её закрывает своя земля карты.
-fn far_hidden(w: vec3<f32>, d: f32, margin: f32) -> bool {
-    let r = surface.far_rect;
-    return w.x > r.x + margin && w.x < r.y - margin && w.z > r.z + margin && w.z < r.w - margin && d < surface.far.y - margin;
-}
-
 
 @if(MORPH_TARGETS)
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
@@ -114,28 +106,36 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var world_from_local = mesh_world_from_local;
 
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
-    var sink = 0.0;
+    // На сколько узел дальней земли сдвинут по высоте.
+    var lift = 0.0;
+    out.position = position_world_to_clip(out.world_position.xyz);
     if surface.far.x > 0.5 {
-        var w = out.world_position.xyz;
-        let d = length(w - view.world_position.xyz);
         var cell = 2.0;
+        var morph = vec2<f32>(0.0, 1.0);
 @if(VERTEX_UVS_A) {
-        cell = floor(vertex.uv.y);
+        cell = vertex.uv.y;
 }
 @if(VERTEX_COLORS) {
-        // Морф к сетке участка на уровень грубее (far_terrain.rs, CDLOD): к дальнему краю
-        // дальности своего уровня узел встаёт на его высоту — на стыке нет щели.
-        let rng = vertex.color.y * cell * 128.0;
-        w.y += vertex.color.x * smoothstep(0.6 * rng, 0.85 * rng, d);
+        morph = vertex.color.xy;
 }
-        if far_hidden(w, d, 3.0 * cell + 4.0) {
-            sink = 400.0;
-        } else if far_hidden(w, d, -3.0) {
-            sink = 0.3 + 0.15 * cell;
+        let node = far_node(out.world_position.xyz, cell, morph, surface.far, surface.far_rect);
+        lift = node.world.y - out.world_position.y;
+        out.world_position = vec4<f32>(node.world, 1.0);
+        // У солнца (вид без перспективы) глубина настоящая. У камеры — та же, что в основном
+        // проходе: горы, закрытые другими горами, и небо за ними не красятся. Кроме спрятанного под
+        // картой и полосы у его края: там основной проход часть точек отбрасывает, и своей глубиной
+        // они закрыли бы землю самой карты и горы за ней (на гребне холма светила бы дыра). Такие
+        // узлы стоят за куполом неба: точке, которую основной проход красит, они не мешают.
+        let near_hidden = far_hidden(node.world, node.d, -(12.0 * cell + 3.0), surface.far, surface.far_rect);
+        if view.clip_from_view[3][3] != 0.0 {
+            out.position = position_world_to_clip(node.world);
+        } else if near_hidden {
+            out.position = position_world_to_clip(node.world);
+            out.position.z *= min(node.d / (surface.far.y * 1.02), 1.0);
+        } else {
+            out.position = far_clip(node.world, surface.far);
         }
-        out.world_position = vec4<f32>(w.x, w.y - sink, w.z, 1.0);
     }
-    out.position = position_world_to_clip(out.world_position.xyz);
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
     out.unclipped_depth = out.position.z;
     out.position.z = min(out.position.z, 1.0); // Clamp depth to avoid clipping
@@ -204,7 +204,7 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         prev_model,
         vec4<f32>(prev_vertex.position, 1.0)
     );
-    out.previous_world_position.y -= sink;
+    out.previous_world_position.y += lift;
 }
 
 @if(VERTEX_OUTPUT_INSTANCE_INDEX)

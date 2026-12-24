@@ -188,7 +188,7 @@ pub fn run(start: crate::menu::Start) {
         // `rig::attach_rigs`, там это исправлено), — запас на похожие гонки в других местах.
         .set_error_handler(bevy::ecs::error::warn)
         .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), ..default() }),
+            primary_window: Some(Window { title: "Херсонес, 510 — Medieval RPG".into(), present_mode: bevy::window::PresentMode::AutoVsync, focused: !crate::settings::background_run(), desired_maximum_frame_latency: crate::settings::frame_latency(), ..default() }),
             ..default()
         }).set(crate::gpu::render_plugin()).set(crate::gpu::log_plugin()).set(crate::gpu::task_pool_plugin()))
         .add_plugins(crate::gpu::GpuWatchPlugin)
@@ -203,7 +203,8 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
         .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
-        .add_plugins((crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin))
+        .add_plugins((crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin))
+        .add_plugins((crate::bevy_shaders::BevyShadersPlugin, crate::shader_override::ShaderOverridePlugin))
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
         .add_plugins(crate::gates::GatesClientPlugin)
@@ -239,7 +240,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(RenetClient::new(connection_config()))
         .insert_resource(NetState::default())
         .insert_resource(start)
-        .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
+        .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::item_lod::ItemLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
         .add_plugins(level::LevelCollidersPlugin)
         .insert_resource(RemoteIndex::default())
         .init_resource::<crate::npc_motion::SnapClock>()
@@ -384,8 +385,8 @@ fn shot_tour(
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
-    // Упрощённые копии людей или участки дальней земли ещё строятся — снимать и мерить рано.
-    if crate::person_lod::building() || crate::far_terrain::building() {
+    // Упрощённые копии людей и вещей или участки дальней земли ещё строятся — снимать и мерить рано.
+    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() {
         *n = 0;
         return;
     }

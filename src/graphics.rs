@@ -406,6 +406,8 @@ impl Plugin for GraphicsPlugin {
         embedded_asset!(app, "shaders/smoke.wesl");
         // Общая функция неба — модуль, который импортируют небо, море и дым.
         bevy::shader::load_shader_library!(app, "shaders/sky_common.wesl");
+        // Узлы дальней земли — один код для предпрохода и основного прохода.
+        bevy::shader::load_shader_library!(app, "shaders/far_land.wesl");
         app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin));
         app.add_plugins((
             // Поверхности рисуются материалами видов с общей таблицей (`surface_table`).
@@ -444,6 +446,12 @@ impl Plugin for GraphicsPlugin {
         let roads = crate::level::roads::road_images();
         let (atlas, index) = (images.add(roads.atlas), images.add(roads.index));
         let _ = ROAD_TEXTURES.set((atlas, index, roads.params));
+        // Шум поверхностей — готовой картинкой. Читается сэмплером фото (повтор и мипы), поэтому
+        // только вместе с ними; `MRPG_SURF_NOISE=0` — считать в шейдере, как раньше (для замеров).
+        let in_shader = std::env::var("MRPG_SURF_NOISE").is_ok_and(|v| v.trim() == "0");
+        if surface_textures().is_some() && !in_shader {
+            let _ = SURFACE_NOISE.set(images.add(crate::surface_noise::noise_image()));
+        }
     }
 }
 
@@ -503,6 +511,12 @@ pub struct SurfaceExt {
     pub road_atlas: Option<Handle<Image>>,
     #[texture(106, sample_type = "u_int")]
     pub road_index: Option<Handle<Image>>,
+    /// Карты дальней земли (`far_terrain.rs`): нормаль; лес, складки рельефа и горизонт.
+    #[texture(109)]
+    #[sampler(111)]
+    pub far_normal: Option<Handle<Image>>,
+    #[texture(110)]
+    pub far_data: Option<Handle<Image>>,
     /// Параметры карты дорог (`level::roads::RoadImages::params`).
     #[uniform(100)]
     pub road_a: Vec4,
@@ -586,6 +600,12 @@ impl SurfaceKey {
         static ALL_PROJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ALL_PROJ.get_or_init(|| std::env::var("MRPG_SURF_ALL").is_ok_and(|v| v.trim() == "1")) {
             defs.push("SURF_ALL_PROJ".into());
+        }
+        // Для замеров: `MRPG_SURF_PROBE=1` — поверхности без узора (ровный серый, свет тот же):
+        // сколько основного прохода стоит сам узор.
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PROBE.get_or_init(|| std::env::var("MRPG_SURF_PROBE").is_ok_and(|v| v.trim() == "1")) {
+            defs.push("SURF_PROBE".into());
         }
         defs
     }
@@ -763,6 +783,8 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
             nrm: tex.map(|t| t.1.clone()),
             road_atlas: roads.map(|r| r.0.clone()),
             road_index: roads.map(|r| r.1.clone()),
+            far_normal: None,
+            far_data: None,
             road_a: roads.map_or(Vec4::new(1.0e6, 1.0e6, 1.0, 1.0), |r| r.2[0]),
             road_b: roads.map_or(Vec4::ONE, |r| r.2[1]),
         },
@@ -959,11 +981,18 @@ pub fn variant_layers(base: u32) -> [u32; 2] {
 static SURFACE_TEXTURES: std::sync::OnceLock<Option<(Handle<Image>, Handle<Image>)>> = std::sync::OnceLock::new();
 /// Карта дорог для шейдера земли: атлас, карта плиток, параметры (см. `level::roads`).
 static ROAD_TEXTURES: std::sync::OnceLock<(Handle<Image>, Handle<Image>, [Vec4; 2])> = std::sync::OnceLock::new();
+/// Картинка шума для шейдера поверхностей (`surface_noise.rs`).
+static SURFACE_NOISE: std::sync::OnceLock<Handle<Image>> = std::sync::OnceLock::new();
 /// Каких слоёв не нашлось (или они битые): их место в массиве пустое.
 static MISSING_LAYERS: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
 
 fn surface_textures() -> Option<&'static (Handle<Image>, Handle<Image>)> {
     SURFACE_TEXTURES.get().and_then(|t| t.as_ref())
+}
+
+/// Картинка шума поверхностей, если она есть.
+pub(crate) fn surface_noise() -> Option<Handle<Image>> {
+    SURFACE_NOISE.get().cloned()
 }
 
 fn photo_layer_ok(l: u32) -> bool {
@@ -1303,9 +1332,18 @@ pub struct SunLight;
 #[derive(Component)]
 pub struct HazeVolume;
 
-const SKY_RADIUS: f32 = 900.0;
+/// Радиус сферы неба, больше которого она не бывает (м).
+pub const SKY_RADIUS: f32 = 900.0;
 
-/// На каком расстоянии от камеры стоит сфера неба (м).
+/// Слой глубины, в который поджаты дальняя земля и вода за куполом неба, — в долях радиуса купола
+/// (`LAYER_FROM` и `LAYER_TO` в far_land.wesl). Начинается сразу за куполом: всё, что стоит на своём
+/// месте ближе купола, ближе и слоя.
+pub const FAR_LAYER: (f32, f32) = (1.0002, 1.0045);
+
+/// Во сколько раз сфера неба больше купола: её плоские грани (они ближе вершин) лежат за слоем.
+const SKY_BEHIND: f32 = 1.008;
+
+/// На каком расстоянии от камеры стоит купол неба (м).
 pub fn sky_dome_radius(settings: &crate::settings::Settings) -> f32 {
     crate::settings::sky_radius(settings).min(SKY_RADIUS)
 }
@@ -1313,7 +1351,7 @@ pub fn sky_dome_radius(settings: &crate::settings::Settings) -> f32 {
 fn follow_sky(cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>, settings: Res<crate::settings::Settings>, mut sky: Query<&mut Transform, With<SkyDome>>) {
     let Some(cam) = active_camera(&cameras) else { return };
     // Сфера неба — внутри дальности прорисовки, иначе камера её обрежет.
-    let scale = (crate::settings::sky_radius(&settings) / SKY_RADIUS).min(1.0);
+    let scale = sky_dome_radius(&settings) / SKY_RADIUS * SKY_BEHIND;
     for mut t in &mut sky {
         t.translation = cam.translation();
         t.scale = Vec3::splat(scale);
@@ -1423,6 +1461,33 @@ fn attach_sky_light(mut commands: Commands, env: Option<Res<crate::sky::SkyEnvir
 #[cfg(test)]
 mod tests {
     use crate::surface_layers::*;
+
+    /// За куполом неба всё идёт по порядку: купол, слой дальней земли и воды, грани сферы неба,
+    /// спрятанные узлы предпрохода. Шейдер считает с теми же числами.
+    #[test]
+    fn far_layer_lies_between_dome_and_sky() {
+        use super::{FAR_LAYER, SKY_BEHIND, sky_mesh};
+        use bevy::prelude::*;
+        let src = include_str!("shaders/far_land.wesl");
+        let value = |name: &str| -> f32 {
+            let line = src.lines().find(|l| l.starts_with(&format!("const {name}:"))).unwrap_or_else(|| panic!("{name} в far_land.wesl"));
+            line.split('=').nth(1).unwrap().trim().trim_end_matches(';').parse().unwrap()
+        };
+        assert_eq!((value("LAYER_FROM"), value("LAYER_TO")), FAR_LAYER);
+        assert!(FAR_LAYER.0 > 1.0 && FAR_LAYER.0 < FAR_LAYER.1);
+        // Самая близкая к камере точка сферы — посреди её плоской грани.
+        let mesh = sky_mesh(1.0);
+        let pos: Vec<Vec3> = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap().iter().map(|p| Vec3::from_array(*p)).collect();
+        let idx: Vec<usize> = mesh.indices().unwrap().iter().collect();
+        let nearest = idx
+            .chunks(3)
+            .filter_map(|t| Some((pos[t[0]], (pos[t[1]] - pos[t[0]]).cross(pos[t[2]] - pos[t[0]]).try_normalize()?)))
+            .map(|(a, n)| a.dot(n).abs())
+            .fold(f32::MAX, f32::min);
+        assert!(nearest > 0.99 && nearest * SKY_BEHIND > FAR_LAYER.1 + 0.0005, "грани сферы неба ближе слоя: {nearest}");
+        let hidden = include_str!("shaders/surface_prepass_vertex.wesl").split("surface.far.y * ").nth(1).unwrap().split(')').next().unwrap();
+        assert!(hidden.parse::<f32>().unwrap() > SKY_BEHIND + 0.005);
+    }
 
     /// Вариант шейдера выбирается по тем же условиям, что и ветка в surface.wesl.
     #[test]

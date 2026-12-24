@@ -18,13 +18,13 @@ struct CloudView {
     quality: vec4<f32>,
 }
 
-@group(constants::MATERIAL_BIND_GROUP) @binding(0)
+@group(0) @binding(0)
 var<uniform> sky: SkyParams;
-@group(constants::MATERIAL_BIND_GROUP) @binding(1)
+@group(0) @binding(1)
 var cloud_noise: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(2)
+@group(0) @binding(2)
 var cloud_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(3)
+@group(0) @binding(3)
 var<uniform> cloud: CloudView;
 
 // Слой кучевых облаков, м над уровнем моря.

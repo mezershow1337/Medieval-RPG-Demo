@@ -46,3 +46,8 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# Bevy с правкой: группы мешей грузятся в видеокарту, только когда изменились
+# (vendor/README.md). При смене версии Bevy правку надо перенести или убрать.
+[patch.crates-io]
+bevy_render = { path = "vendor/bevy_render" }
