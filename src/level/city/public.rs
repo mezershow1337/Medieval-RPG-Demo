@@ -220,6 +220,9 @@ pub fn agora(b: &mut Builder) {
     b.at(a.cx(), a.cz());
     let mut rng = Rng::new(404);
     b.decor([a.x0, 0.0, a.z0], [a.x1, 0.035, a.z1], Mat::Paving);
+    // Верх балки над колоннами — под скатом: вровень с ним (5,6) её наружное ребро торчало из
+    // черепицы белым пунктиром.
+    const BEAM_TOP: f32 = 5.5;
     // Северная стоя: задняя стена, колоннада, черепичный скат.
     let back_z = a.z0 + 0.35;
     let col_z = a.z0 + 7.0;
@@ -229,7 +232,7 @@ pub fn agora(b: &mut Builder) {
         let x = a.x0 + 1.0 + (a.w() - 2.0) * k as f32 / n as f32;
         column(b, Vec3::new(x, 0.0, col_z), 5.0, 0.28, Mat::Limestone);
     }
-    b.mesh(Mat::Limestone).cuboid(Vec3::new(a.x0 + 0.5, 5.0, col_z - 0.45), Vec3::new(a.x1 - 0.5, 5.6, col_z + 0.45));
+    b.mesh(Mat::Limestone).cuboid(Vec3::new(a.x0 + 0.5, 5.0, col_z - 0.45), Vec3::new(a.x1 - 0.5, BEAM_TOP, col_z + 0.45));
     kit::lean_roof(b, Rect::new(a.x0, a.z0, a.x1, col_z + 0.4), Side::N, 7.0, 5.6, 0.6);
     kit::lean_fill(b, Rect::new(a.x0, a.z0, a.x1, col_z + 0.4), Side::N, 7.0, 5.6, 0.7, 6.0, &[], Mat::Limestone);
     // Западная стоя.
@@ -240,7 +243,7 @@ pub fn agora(b: &mut Builder) {
         let z = col_z + 3.0 + (a.z1 - col_z - 4.0) * k as f32 / 9.0;
         column(b, Vec3::new(col_x, 0.0, z), 5.0, 0.28, Mat::Limestone);
     }
-    b.mesh(Mat::Limestone).cuboid(Vec3::new(col_x - 0.45, 5.0, col_z + 0.5), Vec3::new(col_x + 0.45, 5.6, a.z1 - 0.5));
+    b.mesh(Mat::Limestone).cuboid(Vec3::new(col_x - 0.45, 5.0, col_z + 0.5), Vec3::new(col_x + 0.45, BEAM_TOP, a.z1 - 0.5));
     kit::lean_roof(b, Rect::new(a.x0, col_z + 0.5, col_x + 0.4, a.z1), Side::W, 7.0, 5.6, 0.6);
     // Торец западной стои над скатом северной — иначе в углу видно под крышу.
     kit::lean_fill(b, Rect::new(a.x0, col_z + 0.5, col_x + 0.4, a.z1), Side::W, 7.0, 5.6, 0.7, 6.0, &[(col_z + 0.25, col_z + 0.7, 5.6)], Mat::Limestone);
