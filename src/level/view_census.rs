@@ -89,14 +89,14 @@ impl Eye {
     }
 }
 
-/// Расстояние, на котором рисуется дальняя земля (`far_clip` в surface_vertex.wesl).
+/// Расстояние, на котором рисуется дальняя земля (`far_clip` в far_land.wesl).
 fn squeezed(d: f32, dome: f32) -> f32 {
-    let s0 = dome * 0.975;
+    let (from, to) = crate::graphics::FAR_LAYER;
+    let s0 = dome * from;
     if d <= s0 {
         return d;
     }
-    let band = dome * 0.995 - s0;
-    s0 + band * (1.0 + (d - s0) / s0).ln() / (1.0 + ((52800.0 - s0) / s0).max(1.0)).ln()
+    s0 + dome * (to - from) * (d / s0).ln() / (52800.0 / s0).max(2.0).ln()
 }
 
 struct Frame {
@@ -109,7 +109,7 @@ struct Frame {
 
 impl Frame {
     fn triangle(&mut self, eye: &Eye, t: &[Vec3; 3], id: u32, far: bool) {
-        // Глубина дальней земли поджата к куполу неба, как в surface_vertex.wesl (`far_clip`).
+        // Глубина дальней земли поджата к куполу неба, как в far_land.wesl (`far_clip`).
         let v = t.map(|p| {
             let v = eye.to_view(p);
             if far { v * (squeezed(v.length(), eye.dome) / v.length()) } else { v }
@@ -368,12 +368,37 @@ fn view_census() {
 
 /// Насколько упрощённые копии клеток отходят от полной геометрии: доли допуска ступени в обе
 /// стороны — «пропало» (точки исходной поверхности до копии) и «лишнее» (точки копии до
-/// исходной), по материалам.
+/// исходной), по материалам, и сколько в них треугольников. `MRPG_AUDIT_MAT=Terrain` — только этот
+/// материал, `MRPG_AUDIT_STEP=1` — все клетки, а не каждая девятая.
 #[test]
 #[ignore]
 fn lod_audit() {
     let step: usize = std::env::var("MRPG_AUDIT_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(9);
-    let cells: Vec<DecorMesh> = level_parts().into_iter().filter(|p| !p.lods.is_empty()).step_by(step).collect();
+    let only = std::env::var("MRPG_AUDIT_MAT").ok();
+    let t0 = std::time::Instant::now();
+    let parts: Vec<DecorMesh> = level_parts().into_iter().filter(|p| only.as_ref().is_none_or(|m| *m == format!("{:?}", p.mat))).collect();
+    println!("меши уровня: {:.1} с", t0.elapsed().as_secs_f32());
+    let count = |m: &Mesh| m.indices().map_or(0, |i| i.len() / 3);
+    let mut sums: std::collections::BTreeMap<String, [usize; 6]> = Default::default();
+    for p in &parts {
+        let full = count(&p.mesh);
+        let s = sums.entry(format!("{:?}", p.mat)).or_default();
+        s[0] += 1;
+        // Ступени, которой у клетки нет, соответствует прежняя.
+        let mut last = full;
+        s[1] += full;
+        for (k, e) in LOD_ERRORS.iter().enumerate() {
+            if let Some((_, m)) = p.lods.iter().find(|l| l.0 == *e) {
+                last = m.as_ref().map_or(0, count);
+            }
+            s[2 + k] += last;
+        }
+    }
+    println!("материал: клеток; тыс. треугольников — полных и по ступеням {LOD_ERRORS:?} м");
+    for (k, [n, t @ ..]) in sums {
+        println!("{k:22} {n:5}  {}", t.map(|t| format!("{:.1}", t as f32 / 1000.0)).join(" "));
+    }
+    let cells: Vec<DecorMesh> = parts.into_iter().filter(|p| !p.lods.is_empty()).step_by(step).collect();
     let tris = |mesh: &Mesh| item(String::new(), mesh, Vec3::ZERO, false).map_or(Vec::new(), |i| i.tris);
     let rows = par_map(cells, |p| {
         let full = tris(&p.mesh);

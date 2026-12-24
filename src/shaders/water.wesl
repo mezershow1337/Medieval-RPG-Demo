@@ -20,6 +20,7 @@ import bevy_pbr::render::{
     pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     view_transformations::{depth_ndc_to_view_z, position_world_to_view, position_world_to_clip},
 };
+import medieval_rpg::shaders::far_land::far_clip;
 import medieval_rpg::shaders::sky_common::{SkyParams, sky_radiance, sky_radiance_parts, mountain_map_uv, dome_uv, vnoise, fbm3};
 @if(DISTANCE_FOG)
 import bevy_pbr::render::mesh_view_bindings::fog;
@@ -173,21 +174,13 @@ fn gerstner(p: vec2<f32>, t: f32, amp: f32, fade_dist: f32) -> Gerstner {
     return g;
 }
 
-// Дальше купола неба дальняя земля сжимается по глубине в полосу перед куполом
-// (surface_vertex.wesl, far_clip) — вода сжимается так же, иначе дно закрывало бы море.
+// Дальше купола неба дальняя земля сжимается по глубине в слой у купола (far_land.wesl) — вода
+// сжимается так же, иначе дно закрывало бы море.
 fn far_squash(w: vec3<f32>) -> vec4<f32> {
-    let cam = view.world_position.xyz;
-    let v = w - cam;
-    let d = length(v);
-    let s0 = water.far.y * 0.975;
-    if water.far.x < 0.5 || d <= s0 {
+    if water.far.x < 0.5 {
         return position_world_to_clip(w);
     }
-    let band = water.far.y * 0.995 - s0;
-    let x = (d - s0) / s0;
-    let xm = max((52800.0 - s0) / s0, 1.0);
-    let d2 = s0 + band * log(1.0 + x) / log(1.0 + xm);
-    return position_world_to_clip(cam + v * (d2 / d));
+    return far_clip(w, water.far);
 }
 
 @vertex
@@ -440,9 +433,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // по ней выходила почти нулевой — вода просвечивала до дна бледным песком. Там толщу
     // берём по карте глубин.
     // У самого края купола в буфере глубины ещё и обрезки дальней земли над картой, так что
-    // карта глубин вступает заранее (с 0,65 радиуса) и толща — не меньше, чем по ней.
-    let sq_k = select(0.0, smoothstep(0.65, 0.8, dist / max(water.far.y * 0.975, 1.0)), water.far.x > 0.5);
-    ray_len = mix(ray_len, max(ray_len, depth_map / max(v.y, 0.08)), sq_k);
+    // карта глубин вступает заранее (с 0,65 радиуса) и толща — не меньше, чем по ней. Где дно
+    // уже поджато, кроме карты взять толщу неоткуда, и наклон луча там настоящий, а не от 0,08.
+    let to_dome = dist / max(water.far.y, 1.0);
+    let sq_k = select(0.0, smoothstep(0.65, 0.8, to_dome), water.far.x > 0.5);
+    let lean = mix(0.08, 0.004, smoothstep(0.9, 1.0, to_dome));
+    ray_len = mix(ray_len, max(ray_len, depth_map / max(v.y, lean)), sq_k);
     // За краем карты — открытое море: дно дальней земли там поднято под самую воду
     // (far_terrain.rs, чтобы вдали, за сеткой воды, оно рисовалось гладью), а толщу берём
     // как в глубоком море.

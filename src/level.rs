@@ -1894,13 +1894,18 @@ fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, how: DetailSplit)
 /// У крупного (`shell`) края поверхностей на месте: их продолжение — в соседних клетках.
 fn level_cell(mat: Mat, shell: bool, mb: MeshBuilder, lod: bool) -> DecorMesh {
     let (a, b) = mb.bounds().unwrap_or_default();
-    let origin = cell_origin(a, b);
+    let mut origin = cell_origin(a, b);
+    if mat == Mat::Terrain {
+        // Горы карты выше ста метров, а кромки соседних участков должны сойтись до последнего
+        // знака, поэтому высоты остаются как есть (x и z у сетки ровные, их сдвиг не округляет).
+        origin.y = 0.0;
+    }
     let half = (b - origin).max(origin - a);
     let mut steps: Vec<(f32, Vec<u32>)> = Vec::new();
     if lod && mb.tri_count() >= LOD_MIN_TRIS {
         // Кустик зелени — десятки листьев вокруг одного стебля: издали это пятно, и ширина его
-        // листьев порознь не сверяется.
-        let islands = (!matches!(mat, Mat::HerbGreen | Mat::HerbSilver)).then(|| mb.islands());
+        // листьев порознь не сверяется. Земля — сплошной ковёр, тонкого в ней нет.
+        let islands = (!matches!(mat, Mat::HerbGreen | Mat::HerbSilver | Mat::Terrain)).then(|| mb.islands());
         for e in LOD_ERRORS {
             let (done, src) = steps.last().map_or((0.0, mb.indices()), |(d, s)| (*d, s.as_slice()));
             // Землю шейдер красит по крутизне (трава, голая земля, скала) — ей допуск нормали строже.
@@ -1976,10 +1981,18 @@ fn split_piece(mat: Mat, chunk: Chunk, mb: MeshBuilder, how: DetailSplit) -> (Op
     if mb.is_empty() {
         return (None, Vec::new());
     }
-    // Огромные плиты (пол на весь мир) и земля за городом — целиком, как раньше.
-    let Some(cell) = how.cell.filter(|_| chunk != (i16::MAX, i16::MAX) && mat != Mat::Terrain) else {
+    // Огромные плиты (пол на весь мир) — целиком, как раньше.
+    let Some(cell) = how.cell.filter(|_| chunk != (i16::MAX, i16::MAX)) else {
         return (Some(whole_piece(mat, mb)), Vec::new());
     };
+    // Земля за городом — одним мешем на участок, но с копиями для дали: на крутых местах её сетка
+    // в полтора метра, и в сотне метров от камеры её треугольники мельче точки экрана.
+    if mat == Mat::Terrain {
+        if !(how.shell && how.lod) {
+            return (Some(whole_piece(mat, mb)), Vec::new());
+        }
+        return (None, vec![((mat, true, chunk.0 as i32, chunk.1 as i32), mb)]);
+    }
     let mut parts = mb.split_parts(|a, b| {
         let shell = (b - a).max_element() >= SHELL_MIN;
         if shell && !how.shell {

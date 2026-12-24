@@ -32,6 +32,7 @@ use bevy::math::{Affine3A, Vec3A, Vec4};
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::utils::Parallel;
+use crate::far_terrain::FarChunk;
 use crate::fast_views::{in_range, RangeCheck};
 use crate::shadow_reach::{self, SunReach};
 use std::ops::DerefMut;
@@ -130,7 +131,7 @@ fn check_cascades(
         Without<SpotLight>,
     >,
     casters: Query<
-        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>),
+        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
     check: Option<Res<RangeCheck>>,
@@ -197,7 +198,9 @@ fn check_cascades(
                     lists.resize(cascades.len(), Vec::default());
                     (defer_queue.borrow_local_mut(), lists)
                 },
-                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum)| {
+                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum, far)| {
+                    // Краем кадра дальняя земля не режется только для камеры (`FarChunk`).
+                    let no_frustum = no_frustum && !far;
                     if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
                         return;
                     }

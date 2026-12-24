@@ -14,11 +14,25 @@
 //! 3. Факел с тенью рисует их шестью видами, по одному на грань куба. Когда он гаснет или уходит из
 //!    виду, Bevy убирает из рендера сам свет, а виды оставляет: каждый кадр они проходят всю цепочку
 //!    отсева впустую и копятся, пока игрок ходит. Здесь они удаляются ([`drop_stale_lamps`]).
+//! 4. Меш с `NoFrustumCulling` Bevy рисует в каждую грань каждого факела и в каждый каскад солнца.
+//!    У участков дальней земли этот признак нужен только камере (`far_terrain.rs`), и свет
+//!    проверяет их рамку, как у всех: иначе в грань факела под крышей шли горы целиком.
+//!
+//! 5. Небо — сфера вокруг камеры чуть ближе дальности прорисовки, и всё, что целиком за ней, не
+//!    видно ни точкой. Дальней плоскостью кадра Bevy не отсекает, и земля всей карты, сёла и леса
+//!    за сферой каждый кадр шли в списки камеры. Здесь они отпадают ([`Dome`]). Дальняя земля и
+//!    море рисуются перед сферой, сколько бы до них ни было, — у них `NoFrustumCulling`.
+//!
+//! 6. Расписание кадра (`Core3d`) Bevy проходит заново для каждого вида: для камеры и для каждой из
+//!    шести граней каждого факела. Почти все его системы там пустые или только записывают команды
+//!    одну за другой, а раздача каждой по потокам стоила больше их самих. Здесь оно идёт в одном
+//!    потоке; дорогая часть (перевод команд для видеокарты) всё так же идёт в пуле.
 //!
 //! `MRPG_VIEWS=bevy` — системы Bevy как есть (для замеров «до/после»).
 //! `MRPG_VIEWS_CHECK=1` — таблица Bevy остаётся, и каждая проверка дальности здесь и в тенях
 //! солнца сверяется с ней; расхождения (их быть не должно) — в журнал.
 
+use crate::far_terrain::FarChunk;
 use crate::shadow_reach::{self, lamp_views};
 use bevy::camera::primitives::{Aabb, CUBE_MAP_FACES, CubemapFrusta, Frustum, Sphere};
 use bevy::camera::visibility::{
@@ -26,7 +40,8 @@ use bevy::camera::visibility::{
     VisibleEntityRanges, VisibleMeshEntities,
 };
 use bevy::camera::{RenderTarget, ShadowLodOrigin};
-use bevy::ecs::schedule::ScheduleCleanupPolicy;
+use bevy::core_pipeline::{Core2d, Core3d};
+use bevy::ecs::schedule::{ScheduleCleanupPolicy, ScheduleLabel, SingleThreadedExecutor};
 use bevy::light::cluster::ClusterVisibilityClass;
 use bevy::light::{NotShadowCaster, SimulationLightSystems};
 use bevy::math::Vec3A;
@@ -99,6 +114,11 @@ impl Plugin for FastViewsPlugin {
             replaced("check_visibility_ranges", n);
         }
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
+            for label in [Core3d.intern(), Core2d.intern()] {
+                render.edit_schedule(label, |schedule| {
+                    schedule.set_executor(SingleThreadedExecutor::new());
+                });
+            }
             render.add_systems(Render, drop_stale_lamps.after(RenderSystems::ExtractCommands).before(RenderSystems::CreateViews));
         }
         info!(
@@ -140,6 +160,27 @@ struct View {
     /// Откуда меряется дальность LOD (у Bevy камера без положения в таблицу не попадает, и меши
     /// со ступенями для неё не видны).
     at: Option<Vec3A>,
+    /// Сфера неба вокруг камеры.
+    dome: Option<Dome>,
+}
+
+/// Сфера неба: она непрозрачна и пишет глубину, так что изнутри за ней ничего не видно.
+#[derive(Clone, Copy)]
+struct Dome {
+    center: Vec3A,
+    radius: f32,
+}
+
+impl Dome {
+    /// Сфера, внутри которой глаз `eye` (с запасом на грани сетки: они ближе её радиуса).
+    fn around(self, eye: Vec3A) -> bool {
+        self.center.distance(eye) < self.radius * 0.95
+    }
+
+    /// Шар целиком снаружи.
+    fn hides(&self, s: &Sphere) -> bool {
+        self.center.distance_squared(s.center) > (self.radius + s.radius).powi(2)
+    }
 }
 
 /// Расхождения дальности с таблицей Bevy за кадр (только при `MRPG_VIEWS_CHECK=1`).
@@ -169,13 +210,21 @@ fn check_views(
         ),
         Without<NoCpuCulling>,
     >,
+    domes: Query<(&GlobalTransform, &InheritedVisibility, Option<&RenderLayers>), With<crate::graphics::SkyDome>>,
     check: Option<Res<RangeCheck>>,
     table: Option<Res<VisibleEntityRanges>>,
 ) {
     active.clear();
     for (entity, _, frustum, mask, camera, no_cpu_culling, transform) in &view_query {
         if camera.is_active {
-            active.push(View { entity, frustum: *frustum, mask: mask.cloned().unwrap_or_default(), no_cpu_culling, at: transform.map(GlobalTransform::translation_vec3a) });
+            let mask = mask.cloned().unwrap_or_default();
+            let at = transform.map(GlobalTransform::translation_vec3a);
+            let dome = domes
+                .iter()
+                .filter(|(_, shown, layers)| shown.get() && mask.intersects(layers.unwrap_or_default()))
+                .map(|(t, ..)| Dome { center: t.translation_vec3a(), radius: crate::graphics::SKY_RADIUS * t.scale().max_element() })
+                .find(|d| at.is_some_and(|eye| d.around(eye)));
+            active.push(View { entity, frustum: *frustum, mask, no_cpu_culling, at, dome });
         }
     }
     if active.is_empty() {
@@ -225,11 +274,14 @@ fn check_views(
                             let model_sphere = Sphere { center: world_from_local.transform_point3a(model_aabb.center), radius: transform.radius_vec3a(model_aabb.half_extents) };
                             (world_from_local, model_sphere)
                         });
-                        if !view.frustum.intersects_sphere(model_sphere, false) || !view.frustum.intersects_obb(model_aabb, world_from_local, true, false) {
+                        if view.dome.is_some_and(|d| d.hides(model_sphere))
+                            || !view.frustum.intersects_sphere(model_sphere, false)
+                            || !view.frustum.intersects_obb(model_aabb, world_from_local, true, false)
+                        {
                             continue;
                         }
                     } else if let Some(model_sphere) = sphere
-                        && !view.frustum.intersects_sphere(model_sphere, false)
+                        && (view.dome.is_some_and(|d| d.hides(model_sphere)) || !view.frustum.intersects_sphere(model_sphere, false))
                     {
                         continue;
                     }
@@ -273,7 +325,7 @@ fn check_point_lights(
     mut point_lights: Query<(&PointLight, &GlobalTransform, &CubemapFrusta, &mut CubemapVisibleEntities, Option<&RenderLayers>)>,
     mut spot_lights: Query<(&SpotLight, &GlobalTransform, &Frustum, &mut VisibleMeshEntities, Option<&RenderLayers>)>,
     mut casters: Query<
-        (Entity, &InheritedVisibility, &mut ViewVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>),
+        (Entity, &InheritedVisibility, &mut ViewVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
     mut camera_query: Query<(Entity, &RenderTarget), With<Camera>>,
@@ -323,7 +375,9 @@ fn check_point_lights(
                     std::array::from_fn(|i| reach.as_ref().is_none_or(|views| views.iter().any(|v| !v.face_misses(Vec3A::from(CUBE_MAP_FACES[i].target)))));
                 casters.par_iter_mut().for_each_init(
                     || cube_queue.borrow_local_mut(),
-                    |queues, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling)| {
+                    |queues, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling, far)| {
+                        // Краем кадра дальняя земля не режется только для камеры (`FarChunk`).
+                        let no_frustum_culling = no_frustum_culling && !far;
                         if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
                             return;
                         }
@@ -375,7 +429,8 @@ fn check_point_lights(
                 let light_sphere = Sphere { center: Vec3A::from(transform.translation()), radius: light.range };
                 casters.par_iter_mut().for_each_init(
                     || spot_queue.borrow_local_mut(),
-                    |queue, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling)| {
+                    |queue, (entity, inherited, mut view_visibility, mask, aabb, transform, range, no_frustum_culling, far)| {
+                        let no_frustum_culling = no_frustum_culling && !far;
                         if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
                             return;
                         }

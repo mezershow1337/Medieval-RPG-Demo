@@ -18,6 +18,9 @@ import bevy_pbr::{
     ssao::utils::ssao_multibounce,
 };
 
+@if(!SURF_SPLIT || SURF_FARX)
+import medieval_rpg::shaders::far_land::far_hidden;
+
 @if(PREPASS_PIPELINE)
 import bevy_pbr::{
     prepass::io::{VertexOutput, FragmentOutput},
@@ -92,6 +95,16 @@ var road_index: texture_2d<u32>;
 @if(SURF_NOISE)
 @group(constants::MATERIAL_BIND_GROUP) @binding(108)
 var noise_map: texture_2d<f32>;
+// Карты дальней земли (far_terrain.rs, `FarMaps`): точка — узел полной сетки участка.
+@if(!SURF_SPLIT || SURF_FARX)
+@group(constants::MATERIAL_BIND_GROUP) @binding(109)
+var far_normal: texture_2d<f32>;
+@if(!SURF_SPLIT || SURF_FARX)
+@group(constants::MATERIAL_BIND_GROUP) @binding(110)
+var far_data: texture_2d<f32>;
+@if(!SURF_SPLIT || SURF_FARX)
+@group(constants::MATERIAL_BIND_GROUP) @binding(111)
+var far_sampler: sampler;
 
 // ---------- карта дорог ----------
 // Дороги нарисованы самой землёй (а не лентами поверх): карта запечена в level/roads.rs
@@ -1030,12 +1043,6 @@ fn fbm_aa(p: vec2<f32>, m: mat3x2<f32>) -> f32 {
     return mix(fbm(p, sqrt(length(row[0]) * length(row[1]))), 0.47, smoothstep(0.35, 1.2, w));
 }
 
-// Дальняя земля внутри старой карты ближе купола (её рисует карта).
-fn far_hidden(w: vec3<f32>, d: f32, margin: f32) -> bool {
-    let r = surface.far_rect;
-    return w.x > r.x + margin && w.x < r.y - margin && w.z > r.z + margin && w.z < r.w - margin && d < surface.far.y - margin;
-}
-
 // Рельеф вдали по средним цветам слоёв: трава, сухая почва, осыпь, скала — те же маски и
 // числа, что у рельефа с фото (вид 19), только без самих фото.
 fn far_plain(wp: vec3<f32>, n: vec3<f32>, base_a: vec3<f32>, base_b: vec3<f32>, mean: vec3<f32>) -> Photo {
@@ -1204,7 +1211,7 @@ fn far_sun_low() -> f32 {
 
 @if(!PREPASS_PIPELINE)
 // Тень гор на дальней земле: с участком запечён угол горизонта к утреннему и вечернему
-// солнцу (far_terrain.rs, uv_b), и если солнце ниже его — прямого света нет, остаётся небо.
+// солнцу (far_terrain.rs, `far_unpack`), и если солнце ниже его — прямого света нет, остаётся небо.
 // Так на закате подножия и восточные склоны уходят в тень раньше вершин.
 fn far_light(c: vec4<f32>, N: vec3<f32>, hzv: vec2<f32>, wp: vec3<f32>) -> vec4<f32> {
     if lights.n_directional_lights == 0u {
@@ -2555,7 +2562,7 @@ fn shade(in: VertexOutput, is_front: bool) -> FragmentOutput {
 @if(VERTEX_UVS_A) {
         // Складки рельефа (запечены в участок, far_terrain.rs `cavity`): в кулуарах и лощинах
         // неба видно меньше, гребни открыты — так хребет читается и в тени, и вдали.
-        let cav = fract(in.uv.y) / 0.98 * 1.25;
+        let cav = in.uv.y * 1.25;
         pbr_input.diffuse_occlusion *= cav;
         pbr_input.material.base_color = vec4<f32>(pbr_input.material.base_color.rgb * mix(1.0, cav, 0.45), 1.0);
 }
@@ -2574,11 +2581,25 @@ fn shade(in: VertexOutput, is_front: bool) -> FragmentOutput {
 }
     // Дальняя земля под землёй старой карты (ближе купола) не нужна.
 @if(!SURF_SPLIT || SURF_FARX) {
-    if surface.far.x > 0.5 && far_hidden(wp, length(view.world_position.xyz - wp), 3.0) {
+    if surface.far.x > 0.5 && far_hidden(wp, length(view.world_position.xyz - wp), 3.0, surface.far, surface.far_rect) {
         discard;
     }
 }
     return out;
+}
+
+@if(VERTEX_UVS_A && VERTEX_UVS_B && (!SURF_SPLIT || SURF_FARX))
+// Дальняя земля: всё, что зависит от места на участке, кроме формы, — из карт (far_terrain.rs):
+// нормаль, густота леса, складки рельефа и горизонт к низкому солнцу. Второй UV — место в картах.
+fn far_unpack(p: VertexOutput) -> VertexOutput {
+    var o = p;
+    let nxz = textureSampleLevel(far_normal, far_sampler, p.uv_b, 0.0).xy;
+    let data = textureSampleLevel(far_data, far_sampler, p.uv_b, 0.0);
+    o.world_normal = vec3<f32>(nxz.x, sqrt(max(1.0 - dot(nxz, nxz), 0.0)), nxz.y);
+    o.uv = data.xy;
+    // Четверть угла: из uv_b.x берётся ещё и вариант текстуры, у земли он должен остаться нулём.
+    o.uv_b = (data.zw * 1.1 - 0.1) * 0.25;
+    return o;
 }
 
 @fragment
@@ -2586,12 +2607,18 @@ fn fragment(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
+    var vin = in;
 @if(VERTEX_UVS_A && (!SURF_SPLIT || SURF_FARX)) {
     // Дальняя земля, ушедшая под землю старой карты (surface_vertex.wesl): её закрывает ближняя
     // земля, и считать её незачем — а с `discard` в шейдере видеокарта сначала красит, потом
     // проверяет глубину.
     if surface.far.x > 0.5 && in.uv.y < -50.0 {
         discard;
+    }
+}
+@if(VERTEX_UVS_A && VERTEX_UVS_B && (!SURF_SPLIT || SURF_FARX)) {
+    if surface.far.x > 0.5 {
+        vin = far_unpack(vin);
     }
 }
     init_loops();
@@ -2604,7 +2631,6 @@ fn fragment(
     // регистры. Волна почти всегда целиком из одного меша, то есть одной строки, и круг один;
     // все четыре точки квадрата — одного треугольника, так что производные и мипы верны.
     // Внутри круга — вся точка, со светом: тогда между кругами переносится только готовый цвет.
-    var vin = in;
     loop {
         let first = subgroupBroadcastFirst(tag);
         // Вход точки «меняется» на каждом круге (строки 0xffffffff не бывает, значения те же):
@@ -2644,7 +2670,7 @@ fn fragment(
     }
 } @else {
     sidx = tag;
-    out = shade(in, is_front);
+    out = shade(vin, is_front);
 }
     return out;
 }

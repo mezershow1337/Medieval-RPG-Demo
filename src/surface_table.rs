@@ -60,6 +60,12 @@ pub struct SurfaceDraw {
     /// Готовая картинка шума (`surface_noise.rs`); без неё шейдер считает шум сам.
     #[texture(108)]
     pub noise: Option<Handle<Image>>,
+    /// Карты дальней земли — как в `SurfaceExt`.
+    #[texture(109)]
+    #[sampler(111)]
+    pub far_normal: Option<Handle<Image>>,
+    #[texture(110)]
+    pub far_data: Option<Handle<Image>>,
     /// Карта дорог и дальняя земля — как в `SurfaceExt` (`struct SurfaceShared` в шейдерах).
     #[uniform(107)]
     pub road_a: Vec4,
@@ -203,7 +209,7 @@ fn shared_base(m: &SurfaceMaterial) -> StandardMaterial {
 fn group_key(m: &SurfaceMaterial) -> String {
     let e = &m.extension;
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         SurfaceKey::from(e),
         base_in_row(m),
         shared_base(m),
@@ -211,6 +217,8 @@ fn group_key(m: &SurfaceMaterial) -> String {
         e.nrm,
         e.road_atlas,
         e.road_index,
+        e.far_normal,
+        e.far_data,
         e.road_a.to_array(),
         e.road_b.to_array(),
         e.far.to_array(),
@@ -273,6 +281,8 @@ impl SurfaceTable {
                 nrm: e.nrm.clone(),
                 road_atlas: e.road_atlas.clone(),
                 road_index: e.road_index.clone(),
+                far_normal: e.far_normal.clone(),
+                far_data: e.far_data.clone(),
                 road_a: e.road_a,
                 road_b: e.road_b,
                 far: e.far,

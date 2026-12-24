@@ -24,7 +24,7 @@
 //!   и меш рисуется. Из села Фоки город за стеной — полоска в два десятка пикселей под небом, и
 //!   видеокарта рисовала его весь, до утвари внутри домов. Теперь — самый мелкий мип, где под
 //!   рамкой не больше [`CULL_CELLS`] клеток, и ровно эти клетки.
-//! - Дальняя земля ложится перед самым куполом неба (`far_clip` в surface_vertex.wesl), то есть
+//! - Дальняя земля ложится у самого купола неба (`far_clip` в far_land.wesl), то есть
 //!   ближе, чем стоит её рамка, и для видеокарты у неё рамки не было вовсе: горы до горизонта
 //!   рисовались целиком и за домами. Теперь рамка есть (`far_terrain::drawn_box`), а сравниваются
 //!   расстояния — с тем же поджатием, что у вершин.
@@ -306,7 +306,9 @@ const CULL_TEST: &str = "
         let half = abs(world_from_local[0].xyz) * aabb_half_extents.x
             + abs(world_from_local[1].xyz) * aabb_half_extents.y
             + abs(world_from_local[2].xyz) * aabb_half_extents.z;
-        mrpg_away = mrpg_squeezed(length(max(abs(view.world_position - center) - half, vec3(0.0))));
+        // Запас 5 % и метр: дрожание кадра (TAA) и глубина посреди крупных треугольников
+        // (`MAX_LEG` в far_terrain.rs).
+        mrpg_away = mrpg_squeezed(length(max(abs(view.world_position - center) - half, vec3(0.0))) * 0.95 - 1.0);
     }
 
     // Are we culled out?
@@ -323,21 +325,21 @@ fn cull_functions() -> String {
         .replace("CELLS_MAX", &CULL_CELLS.to_string())
         .replace("DOME_SHARE", &format!("{:?}", crate::settings::SKY_SHARE))
         .replace("DOME_MAX", &format!("{:?}", crate::graphics::SKY_RADIUS))
+        .replace("LAYER_FROM", &format!("{:?}", crate::graphics::FAR_LAYER.0))
+        .replace("LAYER_TO", &format!("{:?}", crate::graphics::FAR_LAYER.1))
 }
 
 /// Глубина обратная (ближе — больше), в клетке пирамиды — самая дальняя.
 const CULL_FNS: &str = "@if(OCCLUSION_CULLING)
-/// MRPG: расстояние, на котором рисуется дальняя земля (`far_clip` в surface_vertex.wesl).
+/// MRPG: расстояние, на котором рисуется дальняя земля (`far_clip` в far_land.wesl).
 fn mrpg_squeezed(d: f32) -> f32 {
     // Дальняя грань кадра стоит на дальности прорисовки, купол неба — чуть ближе (graphics.rs).
     let dome = min(dot(vec4(view.world_position, 1.0), view.frustum[5]) * DOME_SHARE, DOME_MAX);
-    let s0 = dome * 0.975;
+    let s0 = dome * LAYER_FROM;
     if (d <= s0) {
         return d;
     }
-    let band = dome * 0.995 - s0;
-    let xm = max((52800.0 - s0) / s0, 1.0);
-    return s0 + band * log(1.0 + (d - s0) / s0) / log(1.0 + xm);
+    return s0 + dome * (LAYER_TO - LAYER_FROM) * log(d / s0) / log(max(52800.0 / s0, 2.0));
 }
 
 @if(OCCLUSION_CULLING)
@@ -369,10 +371,9 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
         }
         level += 1;
     }
-    // Лучи — для расстояния до закрывающего; 0,2 % и 5 см — запас на дрожание кадра (TAA).
+    // Лучи — для расстояния до закрывающего.
     let ray_scale = vec2(1.0 / clip_from_view[0][0], 1.0 / clip_from_view[1][1]);
     let near = clip_from_view[3][2];
-    let limit = away * 0.998 - 0.05;
     for (var y = first.y; y <= last.y; y += 1) {
         for (var x = first.x; x <= last.x; x += 1) {
             let occluder = textureLoad(depth_pyramid, vec2<i32>(x, y), level).x;
@@ -381,7 +382,7 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
                 let a = abs(vec2(f32(x), f32(y)) / vec2<f32>(size) * 2.0 - 1.0);
                 let b = abs(vec2(f32(x + 1), f32(y + 1)) / vec2<f32>(size) * 2.0 - 1.0);
                 let ray = max(a, b) * ray_scale;
-                if (!(near * sqrt(1.0 + dot(ray, ray)) < limit * occluder)) {
+                if (!(near * sqrt(1.0 + dot(ray, ray)) < away * occluder)) {
                     return false;
                 }
             } else if (!(depth < occluder)) {

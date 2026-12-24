@@ -122,6 +122,8 @@ fn mark_submit(i: usize) -> impl FnMut() {
 
 impl Plugin for PerfLogPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "prof")]
+        app.add_plugins(crate::prof::ProfPlugin);
         if !enabled() {
             return;
         }

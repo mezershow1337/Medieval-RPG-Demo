@@ -18,7 +18,7 @@ use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::detail_lod::MAX_PX;
+use crate::detail_lod::{Due, MAX_PX};
 use crate::person_lod::ERRORS;
 
 /// Модели легче (в треугольниках) не упрощаем.
@@ -51,6 +51,11 @@ impl Steps {
         let near = d - self.radius * scale;
         self.copies.iter().take_while(|(e, _)| near * MAX_PX * px >= e * scale).count()
     }
+
+    /// Насколько глаз может сдвинуться, пока ступень `level` не сменится, м.
+    fn slack(&self, level: usize, d: f32, scale: f32, px: f32) -> f32 {
+        crate::detail_lod::slack(d, level, |k| self.copies.get(k).map(|(e, _)| (e / (MAX_PX * px) + self.radius) * scale))
+    }
 }
 
 /// Готовая модель: (исходный меш, середина и радиус шара, копии).
@@ -65,6 +70,8 @@ struct ItemSteps {
     task: Option<Task<Vec<Built>>>,
     /// Копии ушли в видеокарту: (модель, ступени, сколько кадров назад).
     uploading: Vec<(AssetId<Mesh>, Steps, u8)>,
+    /// Сколько раз пополнялось `ready`.
+    version: u32,
 }
 
 static BUILDING: AtomicBool = AtomicBool::new(false);
@@ -155,6 +162,7 @@ fn build_steps(mut steps: ResMut<ItemSteps>, mut meshes: ResMut<Assets<Mesh>>) {
         if *frames >= UPLOAD_FRAMES {
             let (base, steps, _) = s.uploading.swap_remove(i);
             s.ready.insert(base, steps);
+            s.version += 1;
         } else {
             i += 1;
         }
@@ -183,17 +191,42 @@ fn sphere(mesh: &Mesh) -> Option<(Vec3A, f32)> {
     Some((center, pos.iter().map(|p| center.distance(Vec3A::from(*p))).fold(0.0, f32::max)))
 }
 
-/// Ступень каждой вещи — по расстоянию до ближней камеры.
-fn show_steps(cameras: crate::detail_lod::Cameras, steps: Res<ItemSteps>, mut items: Query<(&mut ItemLod, &GlobalTransform, &mut Mesh3d)>) {
+/// Ступень каждой вещи — по расстоянию до ближней камеры. Вещь проверяется, когда её ступень могла
+/// смениться: сдвинулась сама, глаз прошёл достаточно ([`Due`]) или готовы новые копии.
+#[allow(clippy::type_complexity)]
+fn show_steps(
+    cameras: crate::detail_lod::Cameras,
+    steps: Res<ItemSteps>,
+    mut items: ParamSet<(
+        Query<Entity, (With<ItemLod>, Or<(Changed<ItemLod>, Changed<GlobalTransform>)>)>,
+        Query<(Entity, &mut ItemLod, &GlobalTransform, &mut Mesh3d)>,
+    )>,
+    mut due: Local<Due>,
+    mut version: Local<u32>,
+) {
     let Some((eyes, px)) = crate::detail_lod::viewers(&cameras) else { return };
-    items.par_iter_mut().for_each(|(mut lod, transform, mut mesh)| {
-        let Some(s) = steps.ready.get(&lod.base.id()) else { return };
+    let due = &mut *due;
+    let all = due.look(&eyes, px);
+    if all || *version != steps.version {
+        *version = steps.version;
+        due.all(items.p1().iter().map(|(item, ..)| item));
+    } else {
+        due.now.extend(&items.p0());
+        due.collect();
+    }
+    let mut items = items.p1();
+    for i in 0..due.now.len() {
+        // Вещи уже может не быть (подобрали, ушла из виду).
+        let Ok((item, mut lod, transform, mut mesh)) = items.get_mut(due.now[i]) else { continue };
+        let Some(s) = steps.ready.get(&lod.base.id()) else { continue };
         let affine = transform.affine();
         let m = affine.matrix3;
         let scale = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
         let center = affine.transform_point3a(s.center);
         let d = eyes.iter().map(|e| e.distance(center)).fold(f32::INFINITY, f32::min);
-        let want = match s.level_at(d, scale, px) {
+        let level = s.level_at(d, scale, px);
+        due.later(item, s.slack(level, d, scale, px));
+        let want = match level {
             0 => &lod.base,
             k => &s.copies[k - 1].1,
         };
@@ -202,12 +235,20 @@ fn show_steps(cameras: crate::detail_lod::Cameras, steps: Res<ItemSteps>, mut it
             lod.shown = want.id();
             mesh.0 = want;
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Системы ступеней не спорят сами с собой за данные (Bevy проверяет это лишь при запуске игры).
+    #[test]
+    fn systems_start() {
+        let mut world = World::new();
+        IntoSystem::into_system(show_steps).initialize(&mut world);
+        crate::detail_lod::check_systems(&mut world);
+    }
 
     /// Меши модели из `.glb` (положения, нормали, развёртка).
     fn model(path: &std::path::Path) -> Vec<Mesh> {

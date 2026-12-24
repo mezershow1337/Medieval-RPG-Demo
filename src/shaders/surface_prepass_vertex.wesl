@@ -122,14 +122,18 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         lift = node.world.y - out.world_position.y;
         out.world_position = vec4<f32>(node.world, 1.0);
         // У солнца (вид без перспективы) глубина настоящая. У камеры — та же, что в основном
-        // проходе: горы, закрытые другими горами, и небо за ними не красятся. Кроме полосы у края
-        // спрятанного под картой: там основной проход часть точек отбрасывает, и поджатая глубина
-        // закрыла бы землю самой карты — остаётся настоящая, она дальше.
+        // проходе: горы, закрытые другими горами, и небо за ними не красятся. Кроме спрятанного под
+        // картой и полосы у его края: там основной проход часть точек отбрасывает, и своей глубиной
+        // они закрыли бы землю самой карты и горы за ней (на гребне холма светила бы дыра). Такие
+        // узлы стоят за куполом неба: точке, которую основной проход красит, они не мешают.
         let near_hidden = far_hidden(node.world, node.d, -(12.0 * cell + 3.0), surface.far, surface.far_rect);
-        if view.clip_from_view[3][3] == 0.0 && !near_hidden {
-            out.position = far_clip(node.world, surface.far);
-        } else {
+        if view.clip_from_view[3][3] != 0.0 {
             out.position = position_world_to_clip(node.world);
+        } else if near_hidden {
+            out.position = position_world_to_clip(node.world);
+            out.position.z *= min(node.d / (surface.far.y * 1.02), 1.0);
+        } else {
+            out.position = far_clip(node.world, surface.far);
         }
     }
 @if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {

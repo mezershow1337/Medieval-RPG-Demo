@@ -12,11 +12,17 @@
 //! (а люди и вещи появляются и пропадают почти каждый кадр). Ступень одна на все виды — по
 //! ближней камере: тени солнца Bevy и так считал от камеры.
 //!
+//! Клеток больше десяти тысяч, а ступень меняется у единиц за секунду. Поэтому каждая клетка
+//! проверяется, только когда глаз прошёл столько, что её ступень уже могла смениться ([`Due`]):
+//! расстояние до неё меняется не быстрее, чем движется глаз.
+//!
 //! `MRPG_LOD_FORCE=1` (или 2) — для проверки: всюду показывать эту ступень (огрехи упрощения
 //! видны вблизи, если они есть).
 
 use bevy::math::Vec3A;
 use bevy::prelude::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 /// Ошибка ступени на экране — не больше стольких пикселей.
 pub const MAX_PX: f32 = 0.5;
@@ -59,6 +65,78 @@ impl DetailLod {
         }
         self.errors.iter().take_while(|&&e| d * MAX_PX * px >= e).count()
     }
+
+    /// Насколько глаз может сдвинуться, пока ступень `level` на расстоянии `d` точно не сменится, м.
+    fn slack(&self, level: usize, d: f32, px: f32) -> f32 {
+        if forced().is_some() {
+            return f32::INFINITY;
+        }
+        slack(d, level, |k| self.errors.get(k).map(|e| e / (MAX_PX * px)))
+    }
+}
+
+/// Насколько глаз на расстоянии `d` может сдвинуться, пока ступень `level` не сменится, м; `start(k)` —
+/// с какого расстояния видна ступень `k + 1` (`None` — её нет). Чуть меньше точного: запас на
+/// округления, ступень проверится немного раньше, чем сменится.
+pub fn slack(d: f32, level: usize, start: impl Fn(usize) -> Option<f32>) -> f32 {
+    let back = level.checked_sub(1).and_then(&start).map_or(f32::INFINITY, |s| d - s);
+    let on = start(level).map_or(f32::INFINITY, |s| s - d);
+    (back.min(on) * 0.999 - 0.01).max(0.0)
+}
+
+/// Кого когда проверять: путь глаза копится, и клетка (вещь) ждёт, пока он не дойдёт до её срока.
+#[derive(Default)]
+pub struct Due {
+    /// Путь (биты f64: у неотрицательных чисел порядок тот же), с которого клетку пора проверить.
+    heap: BinaryHeap<Reverse<(u64, Entity)>>,
+    path: f64,
+    eyes: Vec<Vec3A>,
+    px: f32,
+    /// Кому пора в этом кадре.
+    pub now: Vec<Entity>,
+    /// Сколько сроков копить, прежде чем пересчитать всё: у вещи в руках идущего человека срок
+    /// каждый кадр новый, а пока глаз стоит, старые из очереди не уходят.
+    limit: usize,
+}
+
+impl Due {
+    /// Глаза на этот кадр. `true` — сменилось всё сразу (их число или угол пикселя): проверять
+    /// всех заново.
+    pub fn look(&mut self, eyes: &[Vec3A], px: f32) -> bool {
+        let anew = self.eyes.len() != eyes.len() || self.px != px || self.heap.len() > self.limit;
+        // Глаз может быть несколько; ближний к клетке сдвинулся не больше, чем самый быстрый.
+        self.path += self.eyes.iter().zip(eyes).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max) as f64;
+        self.eyes.clear();
+        self.eyes.extend_from_slice(eyes);
+        self.px = px;
+        self.now.clear();
+        anew
+    }
+
+    /// Проверить всех заново.
+    pub fn all(&mut self, everyone: impl Iterator<Item = Entity>) {
+        self.heap.clear();
+        self.now.extend(everyone);
+        self.limit = self.now.len() * 4 + 1000;
+    }
+
+    /// Клетка проверена; через `slack` метров пути — снова.
+    pub fn later(&mut self, cell: Entity, slack: f32) {
+        if slack.is_finite() {
+            self.heap.push(Reverse(((self.path + slack as f64).to_bits(), cell)));
+        }
+    }
+
+    /// Кому пора — в `now`.
+    pub fn collect(&mut self) {
+        while let Some(&Reverse((at, cell))) = self.heap.peek() {
+            if f64::from_bits(at) > self.path {
+                break;
+            }
+            self.heap.pop();
+            self.now.push(cell);
+        }
+    }
 }
 
 /// `MRPG_LOD_FORCE`: показать всюду одну ступень (для проверки).
@@ -100,12 +178,29 @@ pub fn viewers(cameras: &Cameras) -> Option<(Vec<Vec3A>, f32)> {
 }
 
 /// Ступени клеток: расстояние — до ближней камеры. Меш подменяется, только когда ступень сменилась.
-fn apply_detail_lod(cameras: Cameras, mut lods: Query<(&DetailLod, &GlobalTransform, &mut Mesh3d, &mut Visibility)>) {
+#[allow(clippy::type_complexity)]
+fn apply_detail_lod(
+    cameras: Cameras,
+    mut lods: Query<(Entity, &DetailLod, &GlobalTransform, &mut Mesh3d, &mut Visibility)>,
+    fresh: Query<Entity, Or<(Added<DetailLod>, (With<DetailLod>, Changed<GlobalTransform>))>>,
+    mut due: Local<Due>,
+) {
     let Some((eyes, px)) = viewers(&cameras) else { return };
-    lods.par_iter_mut().for_each(|(lod, transform, mut mesh, mut visibility)| {
+    let due = &mut *due;
+    if due.look(&eyes, px) {
+        due.all(lods.iter().map(|(cell, ..)| cell));
+    } else {
+        due.now.extend(&fresh);
+        due.collect();
+    }
+    for i in 0..due.now.len() {
+        // Клетки уже может не быть (сменился уровень).
+        let Ok((cell, lod, transform, mut mesh, mut visibility)) = lods.get_mut(due.now[i]) else { continue };
         let at = transform.translation_vec3a();
         let d = eyes.iter().map(|e| lod.nearest(*e - at)).fold(f32::INFINITY, f32::min);
-        match &lod.meshes[lod.level_at(d, px)] {
+        let level = lod.level_at(d, px);
+        due.later(cell, lod.slack(level, d, px));
+        match &lod.meshes[level] {
             Some(h) => {
                 if mesh.0 != *h {
                     mesh.0 = h.clone();
@@ -116,7 +211,12 @@ fn apply_detail_lod(cameras: Cameras, mut lods: Query<(&DetailLod, &GlobalTransf
                 visibility.set_if_neq(Visibility::Hidden);
             }
         }
-    });
+    }
+}
+
+#[cfg(test)]
+pub fn check_systems(world: &mut World) {
+    IntoSystem::into_system(apply_detail_lod).initialize(world);
 }
 
 #[cfg(test)]
@@ -149,6 +249,54 @@ mod tests {
         let first = |level: usize| (0..40000).map(|i| i as f32 * 0.025).find(|&d| lod.level_at(d, px) >= level).unwrap();
         assert!((first(1) - 25.7).abs() < 0.5, "ступень 1 с {} м", first(1));
         assert!((first(2) - 103.0).abs() < 1.0, "ступень 2 с {} м", first(2));
+    }
+
+    /// Очередь ничего не пропускает: у каждой клетки на каждом шаге та же ступень, что и при
+    /// проверке всех клеток подряд, — а проверок при этом в десятки раз меньше.
+    #[test]
+    fn due_cells_keep_the_right_step() {
+        let px = px_1080();
+        let mut world = World::new();
+        let cells: Vec<(Entity, DetailLod, Vec3A)> = (0..400)
+            .map(|i| {
+                let at = Vec3A::new((i % 20) as f32 * 16.0, 0.0, (i / 20) as f32 * 16.0);
+                let steps = [0.02, 0.08, 0.2].iter().take(1 + i % 3).map(|e| (*e, None)).collect();
+                (world.spawn_empty().id(), DetailLod::new(Handle::default(), steps, Vec3::new(8.0, 1.0 + (i % 5) as f32, 8.0)), at)
+            })
+            .collect();
+        let find = |e: Entity| cells.iter().find(|c| c.0 == e).unwrap();
+        let mut shown: std::collections::HashMap<Entity, usize> = Default::default();
+        let mut due = Due::default();
+        let (mut checks, mut frames, mut switches) = (0, 0, 0);
+        let mut eye = Vec3A::new(-60.0, 1.7, 40.0);
+        for frame in 0..3000 {
+            // Идём и бежим по кругу, иногда стоим, иногда прыжок (перенос игрока).
+            let a = frame as f32 * 0.004;
+            let speed = [0.0, 0.06, 0.15][frame / 100 % 3];
+            eye += Vec3A::new(a.cos(), 0.1 * (a * 9.0).sin(), a.sin()) * speed;
+            if frame % 700 == 699 {
+                eye.x += 150.0;
+            }
+            if due.look(&[eye], px) {
+                due.all(cells.iter().map(|c| c.0));
+            } else {
+                due.collect();
+            }
+            for i in 0..due.now.len() {
+                let (e, lod, at) = find(due.now[i]);
+                let d = lod.nearest(eye - *at);
+                let level = lod.level_at(d, px);
+                due.later(*e, lod.slack(level, d, px));
+                switches += (shown.insert(*e, level) != Some(level)) as usize;
+                checks += 1;
+            }
+            frames += 1;
+            for (e, lod, at) in &cells {
+                assert_eq!(shown[e], lod.level_at(lod.nearest(eye - *at), px), "кадр {frame}");
+            }
+        }
+        assert!(switches > cells.len() * 2, "ступени почти не менялись ({switches}): проверка пуста");
+        assert!(checks * 20 < frames * cells.len(), "проверок {checks} на {frames} кадров по {} клеток", cells.len());
     }
 
     /// Расстояние — до ближней точки рамки: внутри неё 0, сбоку — по одной оси, от угла — по всем.
