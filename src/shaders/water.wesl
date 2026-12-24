@@ -92,19 +92,20 @@ fn cloud_tap(wp: vec3<f32>, r: vec3<f32>) -> vec4<f32> {
 
 // Вдали в точку экрана помещаются сотни волн, и каждая повёрнута по-своему: в точке отражается не
 // одно место неба, а столб — от горизонта и высоко вверх. С одним местом облака лежали на дальнем
-// море чёткими пятнами, как масло. x — высота луча (во сколько раз выше среднего), y — сдвиг вбок,
-// z — доля.
+// море чёткими пятнами, как масло. x — на сколько луч выше отражения в гладкой воде, y — сдвиг
+// вбок, z — доля.
 const SPREAD = array<vec3<f32>, 5>(
-    vec3<f32>(0.4, 0.03, 0.18),
-    vec3<f32>(0.85, -0.05, 0.27),
-    vec3<f32>(1.5, 0.08, 0.25),
-    vec3<f32>(2.5, -0.12, 0.18),
-    vec3<f32>(4.0, 0.16, 0.12),
+    vec3<f32>(0.05, 0.03, 0.18),
+    vec3<f32>(0.13, -0.05, 0.27),
+    vec3<f32>(0.24, 0.08, 0.25),
+    vec3<f32>(0.41, -0.12, 0.18),
+    vec3<f32>(0.66, 0.16, 0.12),
 );
 
-// Небо в отражении — как на куполе: днём кучевые из карты облаков, поверх них горы. `far_k` — вода
-// вдали (0..1).
-fn reflected_sky(wp: vec3<f32>, r: vec3<f32>, s: SkyParams, t: f32, far_k: f32) -> vec3<f32> {
+// Небо в отражении — как на куполе: днём кучевые из карты облаков, поверх них горы. `mirror` — луч,
+// отражённый гладкой водой, `rough` — насколько волны вдали разводят от него лучи (`SPREAD`),
+// `far_k` — вода вдали (0..1).
+fn reflected_sky(wp: vec3<f32>, r: vec3<f32>, s: SkyParams, t: f32, mirror: vec3<f32>, rough: f32, far_k: f32) -> vec3<f32> {
     let vol_k = clamp(s.sun.w, 0.0, 1.0) * (1.0 - clamp(s.extra.x, 0.0, 1.0)) * cloud_dome.origin.w;
     var cover = 0.0;
     var col = sky_radiance_parts(r, s, t, false, &cover, 1.0 - vol_k, false);
@@ -116,7 +117,7 @@ fn reflected_sky(wp: vec3<f32>, r: vec3<f32>, s: SkyParams, t: f32, far_k: f32) 
         if far_k > 0.001 {
             for (var i = 0; i < 5; i++) {
                 let q = SPREAD[i];
-                c += cloud_tap(wp, normalize(vec3<f32>(r.x - r.z * q.y, r.y * q.x, r.z + r.x * q.y))) * (q.z * far_k);
+                c += cloud_tap(wp, normalize(vec3<f32>(mirror.x - mirror.z * q.y, mirror.y + q.x * rough, mirror.z + mirror.x * q.y))) * (q.z * far_k);
             }
         }
         col = col * (1.0 - c.a * vol_k) + c.rgb * 3.0 * vol_k;
@@ -559,11 +560,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     // Отражение неба (луч не ниже горизонта — там море видит само себя).
     var r = reflect(-v, N);
-    r.y = max(r.y, 0.004) + mix(0.24, 0.08, gust) * far_k * mix(0.35, 1.0, calm);
+    r.y = max(r.y, 0.004);
+    let mirror = r;
+    r.y += mix(0.24, 0.08, gust) * far_k * mix(0.35, 1.0, calm);
     r = normalize(r);
     var s = water.sky;
     s.zenith.w = t;
-    var refl = reflected_sky(wp, r, s, t, far_k);
+    var refl = reflected_sky(wp, r, s, t, mirror, mix(0.5, 1.0, calm), far_k);
     // Рябь смешивает в отражении синий зенит со светлым небом у горизонта: вода не синяя, а
     // серо-стальная с зеленцой.
     // Днём — сильнее: вблизи вода смотрит в синий зенит и без этого лежала синими пятнами (на
