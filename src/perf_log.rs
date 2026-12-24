@@ -73,6 +73,13 @@ static WANT_DRAWS: AtomicBool = AtomicBool::new(true);
 /// их рывок попадает в кадр отчёта и (мир отрисовки отстаёт на кадр) в два следующих.
 static OWN_FRAMES: AtomicU8 = AtomicU8::new(0);
 
+/// В этом кадре замер делает свою долгую работу (отчёт, перепись мешей или памяти).
+pub fn own_work() {
+    if enabled() {
+        OWN_FRAMES.store(3, Ordering::Relaxed);
+    }
+}
+
 /// Прошлый кадр задержал сам замер — скорость игры по нему не судить.
 pub fn own_frame() -> bool {
     OWN_FRAMES.load(Ordering::Relaxed) > 0
@@ -622,7 +629,7 @@ fn write_report(
     }
     let (header, dumped) = (acc.header, acc.dumped);
     *acc = Acc { header, dumped, ..default() };
-    OWN_FRAMES.store(3, Ordering::Relaxed);
+    own_work();
     WANT_DRAWS.store(true, Ordering::Relaxed);
 }
 

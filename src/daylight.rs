@@ -235,6 +235,7 @@ fn rebake_environment(
     }
     let (tx, rx) = channel();
     std::thread::spawn(move || {
+        crate::tex_compress::lower_thread_priority();
         let _ = tx.send(crate::sky::sky_environment_sized(&sky, 64, 0.5));
     });
     bake.pending = Some((sky, Mutex::new(rx)));

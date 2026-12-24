@@ -989,6 +989,7 @@ fn request(town: &'static Town, day: u32) {
         .name("day-plan".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
+            crate::tex_compress::lower_thread_priority();
             let plans = Arc::new(town.plan_day(day));
             if let Ok(mut all) = PLANS.lock() {
                 all.retain(|p| p.day + 1 >= day && p.day <= day + 1);

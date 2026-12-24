@@ -134,6 +134,7 @@ fn count_main(world: &mut World, mut last: Local<Option<Instant>>) {
         return;
     }
     *last = Some(Instant::now());
+    crate::perf_log::own_work();
     if let Some(meshes) = world.get_resource::<Assets<Mesh>>() {
         MAIN_MESHES.store(meshes.len() as u64, Ordering::Relaxed);
         // Меши, уже отданные видеокарте (только мир отрисовки), вершин в основном мире не держат.
@@ -232,6 +233,7 @@ fn mesh_census(
     }
     census.dirty = false;
     census.last = Some(Instant::now());
+    crate::perf_log::own_work();
     // Метки сущностей для мешей без пути (созданных в коде).
     let mut owner: HashMap<AssetId<Mesh>, (String, u32)> = HashMap::new();
     for (ent, m, name, parent) in &users {
@@ -312,6 +314,7 @@ fn image_census(mut events: MessageReader<AssetEvent<Image>>, images: Res<Assets
     }
     census.dirty = false;
     census.last = Some(Instant::now());
+    crate::perf_log::own_work();
     // Группы: (папка, размер, формат, мипы, на видеокарте ли).
     let mut by: HashMap<String, (u32, u64)> = HashMap::new();
     for (path, w, h, l, f, mips, gpu) in census.images.values() {
@@ -358,6 +361,7 @@ fn report(device: Res<RenderDevice>, images: Res<RenderAssets<GpuImage>>, pipeli
         return;
     }
     *last = Some(Instant::now());
+    crate::perf_log::own_work();
     let mut out = format!("=== кадр, t {:.0} с\n", t0.elapsed().as_secs_f32());
     if let Some(r) = device.wgpu_device().generate_allocator_report() {
         out += &allocator_summary(&r);
