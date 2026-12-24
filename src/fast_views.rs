@@ -28,6 +28,11 @@
 //!    одну за другой, а раздача каждой по потокам стоила больше их самих. Здесь оно идёт в одном
 //!    потоке; дорогая часть (перевод команд для видеокарты) всё так же идёт в пуле.
 //!
+//! 7. Каждая система рендера писала команды в свой список, и таких выходило больше пятидесяти за
+//!    кадр. К каждому wgpu ведёт учёт всех буферов и текстур, которые в нём встретились, а с общим
+//!    набором текстур материалов это все текстуры сцены. Здесь списков четыре, поровну по работе
+//!    ([`open_encoder`]); команды и их порядок те же. `MRPG_ENCODERS=bevy` — как у Bevy.
+//!
 //! `MRPG_VIEWS=bevy` — системы Bevy как есть (для замеров «до/после»).
 //! `MRPG_VIEWS_CHECK=1` — таблица Bevy остаётся, и каждая проверка дальности здесь и в тенях
 //! солнца сверяется с ней; расхождения (их быть не должно) — в журнал.
@@ -40,6 +45,7 @@ use bevy::camera::visibility::{
     VisibleEntityRanges, VisibleMeshEntities,
 };
 use bevy::camera::{RenderTarget, ShadowLodOrigin};
+use bevy::core_pipeline::schedule::{RootNonCameraView, camera_driver};
 use bevy::core_pipeline::{Core2d, Core3d};
 use bevy::ecs::schedule::{ScheduleCleanupPolicy, ScheduleLabel, SingleThreadedExecutor};
 use bevy::light::cluster::ClusterVisibilityClass;
@@ -48,11 +54,14 @@ use bevy::math::Vec3A;
 use bevy::pbr::{ExtractedPointLight, PointAndSpotLightViewEntities};
 use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
+use bevy::render::camera::ExtractedCamera;
+use bevy::render::renderer::{PendingCommandBuffers, RenderGraph, RenderGraphSystems, share_encoder, stop_sharing_encoder};
 use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::transform::TransformSystems;
 use bevy::utils::{Parallel, TypeIdHashMap};
 use std::any::TypeId;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 pub struct FastViewsPlugin;
 
@@ -120,6 +129,10 @@ impl Plugin for FastViewsPlugin {
                 });
             }
             render.add_systems(Render, drop_stale_lamps.after(RenderSystems::ExtractCommands).before(RenderSystems::CreateViews));
+            if !env("MRPG_ENCODERS", "bevy") {
+                render.init_resource::<RecordingTime>();
+                render.add_systems(RenderGraph, (open_encoder.before(camera_driver), close_encoder.after(camera_driver)).in_set(RenderGraphSystems::Render));
+            }
         }
         info!(
             "Видимость: камеры {}, точечные светы {}, таблица дальности Bevy {}",
@@ -128,6 +141,26 @@ impl Plugin for FastViewsPlugin {
             if check { "сверяется" } else if table { "оставлена" } else { "не нужна" }
         );
     }
+}
+
+/// Сколько системы рендера писали команды в прошлом кадре: по этому времени команды делятся на
+/// равные куски, чтобы потоки готовили их для видеокарты вместе.
+#[derive(Resource, Default)]
+struct RecordingTime(Duration);
+
+/// На время прохода камер системы рендера пишут команды в несколько общих списков (`share_encoder`
+/// в копии `bevy_render`). Годится, только если все расписания камер и светов идут в этом потоке.
+fn open_encoder(world: &mut World, cameras: &mut QueryState<&ExtractedCamera>, lights: &mut QueryState<&RootNonCameraView>) {
+    let one_thread = [Core3d.intern(), Core2d.intern()];
+    if cameras.iter(world).all(|camera| one_thread.contains(&camera.schedule)) && lights.iter(world).all(|view| one_thread.contains(&view.0)) {
+        share_encoder(world.resource::<RecordingTime>().0);
+    }
+}
+
+/// `&mut World` не для доступа: такие системы идут в потоке самого расписания, там же, где камеры.
+fn close_encoder(world: &mut World) {
+    let spent = stop_sharing_encoder(&mut world.resource_mut::<PendingCommandBuffers>());
+    world.resource_mut::<RecordingTime>().0 = spent;
 }
 
 /// Виды граней у светов, которых в рендере больше нет. С удалением компонента Bevy удаляет и сами

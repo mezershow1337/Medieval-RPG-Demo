@@ -108,11 +108,20 @@ struct GroundMemory {
 }
 
 /// Брошенная или упавшая вещь легла на землю — стук по её материалу.
-fn ground_items(time: Res<Time>, ears: Res<Ears>, q: Query<(Entity, &GroundView, &PropMotion)>, mut mem: Local<GroundMemory>, mut out: MessageWriter<Sfx>) {
+/// Смотрим только вещи, о которых пришли новости: остальные (их в домах тысячи) лежат, как лежали.
+fn ground_items(
+    time: Res<Time>,
+    ears: Res<Ears>,
+    q: Query<(Entity, &GroundView, &PropMotion), Changed<PropMotion>>,
+    mut gone: RemovedComponents<PropMotion>,
+    mut mem: Local<GroundMemory>,
+    mut out: MessageWriter<Sfx>,
+) {
     let now = time.elapsed_secs();
-    let mut count = 0;
+    for e in gone.read() {
+        mem.asleep.remove(&e);
+    }
     for (e, g, m) in &q {
-        count += 1;
         let speed = m.vel.length();
         let peak = speed.max(mem.asleep.get(&e).map(|p| p.2).unwrap_or(0.0));
         let prev = mem.asleep.insert(e, (m.asleep, m.pos, peak));
@@ -130,11 +139,6 @@ fn ground_items(time: Res<Time>, ears: Res<Ears>, q: Query<(Entity, &GroundView,
                 v.2 = 0.0;
             }
         }
-    }
-    // Чистим память только когда вещей стало меньше. Раньше здесь был поиск по Vec для каждой
-    // записи — O(n²) от числа вещей на земле, до 5 мс на кадр в городе.
-    if mem.asleep.len() > count {
-        mem.asleep.retain(|e, _| q.contains(*e));
     }
 }
 

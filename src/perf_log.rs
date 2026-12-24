@@ -22,7 +22,8 @@
 //! она и стоит (что бывает — см. `part_of`).
 
 use bevy::app::MainScheduleOrder;
-use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::ecs::entity::Entities;
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
 use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d};
@@ -133,7 +134,6 @@ impl Plugin for PerfLogPlugin {
         if gpu_marks() {
             app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
         }
-        app.add_plugins(EntityCountDiagnosticsPlugin::default());
         app.init_schedule(AfterPreUpdate);
         app.init_schedule(AfterUpdate);
         app.init_schedule(AfterPostUpdate);
@@ -413,6 +413,7 @@ fn path() -> Option<std::path::PathBuf> {
 fn write_report(
     time: Res<Time<Real>>,
     store: Res<DiagnosticsStore>,
+    all: &Entities,
     settings: Option<Res<crate::settings::Settings>>,
     clock: Option<Res<crate::world_clock::WorldClock>>,
     meshes: Query<&ViewVisibility, With<Mesh3d>>,
@@ -473,7 +474,7 @@ fn write_report(
     let (vis_meshes, all_meshes) = (meshes.iter().filter(|v| v.get()).count(), meshes.iter().count());
     let lit: Vec<_> = lights.iter().filter(|(_, v)| v.get()).collect();
     let shadowed = lit.iter().filter(|(l, _)| l.shadow_maps_enabled).count();
-    let entities = store.get(&EntityCountDiagnosticsPlugin::ENTITY_COUNT).and_then(|d| d.value()).unwrap_or(0.0);
+    let entities = all.count_spawned();
     let hour = clock.map_or(0.0, |c| c.hour());
     let at = crate::graphics::active_camera(&cams).map(|t| t.translation()).unwrap_or_default();
     out += &format!(

@@ -18,7 +18,10 @@ use bevy_ecs::world::DeferredWorld;
 use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_tasks::ComputeTaskPool;
+use core::cell::RefCell;
 use core::marker::PhantomData;
+use core::time::Duration;
+use std::time::Instant;
 use wgpu::CommandBuffer;
 
 #[derive(Default)]
@@ -35,7 +38,74 @@ enum PendingCommandBuffer {
     },
 }
 
+impl PendingCommandBuffer {
+    fn shared(encoder: CommandEncoder) -> Self {
+        Self::Encoder {
+            encoder,
+            #[cfg(feature = "trace")]
+            name: "share_encoder".into(),
+        }
+    }
+}
+
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
+
+/// Medieval RPG patch: what the systems of a one-thread schedule have recorded so far.
+///
+/// By default every render system records into an encoder of its own. wgpu keeps a list of all
+/// buffers and textures in use per encoder, and with bindless materials that is every texture of the
+/// scene: fifty such lists were built, walked at submission and freed every frame. While
+/// [`share_encoder`] is on, the systems that run on this thread pass one encoder along. The commands
+/// go to the GPU in the same order: on one thread the systems run in the order in which their
+/// encoders would have been submitted.
+///
+/// The real work with the commands is in `CommandEncoder::finish`, and that one goes in parallel, an
+/// encoder per task. So there is not one encoder for the whole frame but [`PIECES`] of about the same
+/// size: a new one is opened as soon as the systems have spent their share of the recording time.
+#[derive(Default)]
+struct SharedEncoder {
+    /// Finished pieces: closed encoders and ready command buffers, in the order of recording.
+    done: Vec<PendingCommandBuffer>,
+    open: Option<CommandEncoder>,
+    /// How long the systems have been recording into `open`, and all of them since the start.
+    spent: Duration,
+    total: Duration,
+    /// How much goes into one encoder: a share of the `total` of the last frame.
+    limit: Duration,
+}
+
+impl SharedEncoder {
+    fn close(&mut self) {
+        self.done
+            .extend(self.open.take().map(PendingCommandBuffer::shared));
+        self.spent = Duration::ZERO;
+    }
+}
+
+/// As many as the compute pool has threads on a processor with 4 cores / 8 threads.
+const PIECES: u32 = 4;
+
+std::thread_local! {
+    static SHARED: RefCell<Option<SharedEncoder>> = const { RefCell::new(None) };
+}
+
+/// Medieval RPG patch: from now on the render systems that run on this thread record into common
+/// encoders. `last` is what [`stop_sharing_encoder`] returned in the last frame.
+///
+/// Only for schedules that run on this thread from start to end (`SingleThreadedExecutor`).
+pub fn share_encoder(last: Duration) {
+    SHARED.set(Some(SharedEncoder {
+        limit: last / PIECES,
+        ..Default::default()
+    }));
+}
+
+/// Medieval RPG patch: the end of [`share_encoder`], hands over everything recorded since. Returns
+/// how long the systems were recording.
+pub fn stop_sharing_encoder(pending: &mut PendingCommandBuffers) -> Duration {
+    pending.take_shared();
+    SHARED.take().map_or(Duration::ZERO, |shared| shared.total)
+}
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
 #[derive(Resource)]
@@ -50,13 +120,25 @@ impl Default for PendingCommandBuffers {
 }
 
 impl PendingCommandBuffers {
+    /// Medieval RPG patch: what stands in the common encoder was recorded before whatever comes next.
+    fn take_shared(&mut self) {
+        SHARED.with_borrow_mut(|shared| {
+            if let Some(shared) = shared {
+                shared.close();
+                self.0.commands.append(&mut shared.done);
+            }
+        });
+    }
+
     pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
+        self.take_shared();
         self.0
             .commands
             .extend(buffers.into_iter().map(PendingCommandBuffer::Buffer));
     }
 
     fn append(&mut self, commands: &mut Vec<PendingCommandBuffer>) {
+        self.take_shared();
         self.0.commands.append(commands);
     }
 
@@ -64,6 +146,7 @@ impl PendingCommandBuffers {
         #[cfg(not(feature = "trace"))]
         let _ = name;
 
+        self.take_shared();
         self.0.commands.push(PendingCommandBuffer::Encoder {
             encoder,
             #[cfg(feature = "trace")]
@@ -75,6 +158,7 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
+        self.take_shared();
         let commands = self.0.commands.drain(..);
 
         #[cfg(target_arch = "wasm32")]
@@ -152,6 +236,8 @@ struct RenderContextStateInner {
     command_encoder: Option<CommandEncoder>,
     commands: Vec<PendingCommandBuffer>,
     render_device: Option<RenderDevice>,
+    /// Medieval RPG patch: when this system began to record into the common encoder.
+    shared_since: Option<Instant>,
 }
 
 impl RenderContextStateInner {
@@ -187,7 +273,44 @@ impl RenderContextState {
         self.0.flush_encoder();
     }
 
+    /// Medieval RPG patch: takes the common encoder, if there is one, to go on recording into it.
+    fn take_shared(&mut self) {
+        if self.0.command_encoder.is_some() {
+            return;
+        }
+        SHARED.with_borrow_mut(|shared| {
+            if let Some(shared) = shared {
+                self.0.command_encoder = shared.open.take();
+                self.0.shared_since.get_or_insert_with(Instant::now);
+            }
+        });
+    }
+
+    /// Medieval RPG patch: gives everything recorded back, so that the next system goes on from here.
+    fn give_shared(&mut self) {
+        let Some(since) = self.0.shared_since.take() else {
+            return;
+        };
+        SHARED.with_borrow_mut(|shared| {
+            let Some(shared) = shared else { return };
+            let spent = since.elapsed();
+            shared.total += spent;
+            shared.spent += spent;
+            if !self.0.commands.is_empty() {
+                shared.close();
+                shared.done.append(&mut self.0.commands);
+            }
+            if let Some(encoder) = self.0.command_encoder.take() {
+                shared.open = Some(encoder);
+            }
+            if shared.spent > shared.limit {
+                shared.close();
+            }
+        });
+    }
+
     fn command_encoder(&mut self, label: &str) -> &mut CommandEncoder {
+        self.take_shared();
         let render_device = self
             .0
             .render_device
@@ -267,6 +390,7 @@ impl<'w, 's> RenderContext<'w, 's> {
         descriptor: RenderPassDescriptor<'_>,
     ) -> TrackedRenderPass<'a> {
         self.ensure_device();
+        self.state.take_shared();
 
         let command_encoder = self.state.0.command_encoder.get_or_insert_with(|| {
             self.render_device
@@ -281,11 +405,18 @@ impl<'w, 's> RenderContext<'w, 's> {
 
     /// Adds a finished command buffer to be submitted later.
     pub fn add_command_buffer(&mut self, command_buffer: CommandBuffer) {
+        self.state.take_shared();
         self.state.flush_encoder();
         self.state
             .0
             .commands
             .push(PendingCommandBuffer::Buffer(command_buffer));
+    }
+}
+
+impl Drop for RenderContext<'_, '_> {
+    fn drop(&mut self) {
+        self.state.give_shared();
     }
 }
 

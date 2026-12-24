@@ -195,6 +195,21 @@ fn surface_points(half: Vec3) -> Vec<Vec3> {
     pts
 }
 
+/// Шар, за который тело не выйдет за кадр.
+#[derive(Clone, Copy, Debug)]
+pub struct Zone {
+    at: Vec3,
+    r: f32,
+}
+
+impl Zone {
+    /// Могут ли тела коснуться друг друга за кадр (с запасом на толчки).
+    pub fn meets(&self, o: &Zone) -> bool {
+        let r = self.r + o.r + 0.5;
+        self.at.distance_squared(o.at) <= r * r
+    }
+}
+
 impl PropBody {
     pub fn new(half: Vec3, mass: f32, pos: Vec3, rot: Quat) -> Self {
         let half = half.max(Vec3::splat(MIN_HALF));
@@ -236,6 +251,11 @@ impl PropBody {
     pub fn wake(&mut self) {
         self.asleep = false;
         self.still = 0.0;
+    }
+
+    /// Где тело может оказаться за кадр.
+    pub fn zone(&self, dt: f32) -> Zone {
+        Zone { at: self.pos, r: self.half.length() + self.vel.length() * dt }
     }
 
     /// Сдвинулось ли тело с места покоя, о котором знают клиенты, заметно для глаза (на 3 мм или ~0,6°).
@@ -511,20 +531,8 @@ pub fn step_bodies(bodies: &mut [(&mut PropBody, Option<Hold>)], env: &Env, dt: 
     for i in &awake {
         is_awake[*i] = true;
     }
-    let near: Vec<Vec<usize>> = awake
-        .iter()
-        .map(|i| {
-            let a = &bodies[*i].0;
-            let reach = a.half.length() + a.vel.length() * dt + 0.5;
-            (0..bodies.len())
-                .filter(|j| {
-                    let b = &bodies[*j].0;
-                    let r = reach + b.half.length() + b.vel.length() * dt;
-                    a.pos.distance_squared(b.pos) <= r * r
-                })
-                .collect()
-        })
-        .collect();
+    let zones: Vec<Zone> = bodies.iter().map(|(b, _)| b.zone(dt)).collect();
+    let near: Vec<Vec<usize>> = awake.iter().map(|i| (0..bodies.len()).filter(|j| zones[*i].meets(&zones[*j])).collect()).collect();
     let h = dt / SUBSTEPS as f32;
     for _ in 0..SUBSTEPS {
         for (k, i) in awake.iter().enumerate() {

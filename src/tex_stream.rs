@@ -121,7 +121,7 @@ pub struct TexStreamPlugin;
 
 impl Plugin for TexStreamPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Streamer>().add_systems(PostUpdate, (track, watch, plan, apply).chain().after(AssetEventSystems).after(crate::gpu_upload::UploadPacing));
+        app.init_resource::<Streamer>().add_systems(PostUpdate, (track, forget, watch.run_if(plan_due), plan, apply).chain().after(AssetEventSystems).after(crate::gpu_upload::UploadPacing));
     }
 }
 
@@ -242,17 +242,10 @@ fn track(
     }
 }
 
-/// Сущности с материалами: новые и сдвинутые — в учёт (центр и радиус в мире), убранные — вон.
-#[allow(clippy::type_complexity)]
-fn watch(
-    changed: Query<
-        (Entity, &MeshMaterial3d<StandardMaterial>, &GlobalTransform, Option<&Aabb>),
-        Or<(Changed<GlobalTransform>, Changed<MeshMaterial3d<StandardMaterial>>, Changed<Aabb>)>,
-    >,
-    mut removed: RemovedComponents<MeshMaterial3d<StandardMaterial>>,
-    mut s: ResMut<Streamer>,
-) {
-    let Streamer { watch, watch_at, mat_index, .. } = &mut *s;
+/// Сущности, у которых материала больше нет, — вон из учёта. Каждый кадр: сообщения об этом живут
+/// всего два.
+fn forget(mut removed: RemovedComponents<MeshMaterial3d<StandardMaterial>>, mut s: ResMut<Streamer>) {
+    let Streamer { watch, watch_at, .. } = &mut *s;
     for e in removed.read() {
         let Some(i) = watch_at.remove(&e) else { continue };
         watch.swap_remove(i as usize);
@@ -260,6 +253,24 @@ fn watch(
             watch_at.insert(moved.entity, i);
         }
     }
+}
+
+/// Пора ли считать, какие уровни нужны.
+fn plan_due(time: Res<Time>, s: Res<Streamer>) -> bool {
+    s.last_plan.is_none_or(|t| time.elapsed_secs() - t >= PLAN_EVERY)
+}
+
+/// Сущности с материалами: новые и сдвинутые с прошлого раза — в учёт (центр и радиус в мире).
+/// Только перед расчётом: искать их среди всех моделей мира каждый кадр незачем.
+#[allow(clippy::type_complexity)]
+fn watch(
+    changed: Query<
+        (Entity, &MeshMaterial3d<StandardMaterial>, &GlobalTransform, Option<&Aabb>),
+        Or<(Changed<GlobalTransform>, Changed<MeshMaterial3d<StandardMaterial>>, Changed<Aabb>)>,
+    >,
+    mut s: ResMut<Streamer>,
+) {
+    let Streamer { watch, watch_at, mat_index, .. } = &mut *s;
     for (entity, mat, tf, aabb) in &changed {
         let (center, half) = aabb.map_or((Vec3::ZERO, Vec3::splat(0.5)), |a| (Vec3::from(a.center), Vec3::from(a.half_extents)));
         // Масштаб по осям — длины столбцов матрицы (без полного разложения на поворот).
