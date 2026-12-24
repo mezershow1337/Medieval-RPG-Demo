@@ -503,7 +503,7 @@ fn write_report(
     let mut out = String::new();
     if !acc.header {
         acc.header = true;
-        let s = settings.as_deref().map_or_else(String::new, |s| format!("тени {}, эффекты {}, дальность {}, вода {}, текстуры {}, масштаб {}%", s.shadows, s.effects, s.draw_distance, s.water, s.textures, s.render_scale));
+        let s = settings.as_deref().map_or_else(String::new, |s| format!("тени {}, эффекты {}, дальность {}, вода {}, текстуры {}, масштаб {}%", s.shadows, s.effects, s.draw_distance, s.water, s.textures, crate::settings::render_scale(s)));
         out += &format!("=== Замер FPS — {s}\n");
     }
     if !acc.dumped && time.elapsed_secs() > 60.0 {

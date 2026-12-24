@@ -769,7 +769,7 @@ fn boot(
             } else {
                 *quiet = 0.0;
             }
-            let own_ui = settings.render_scale < 100 && !other_ui.is_empty();
+            let own_ui = crate::settings::render_scale(&settings) != 100 && !other_ui.is_empty();
             if *quiet > 1.5 || t - *since > 120.0 || own_ui {
                 for (e, _) in &boot_cam {
                     commands.entity(e).despawn();

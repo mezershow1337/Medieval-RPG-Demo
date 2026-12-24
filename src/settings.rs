@@ -539,7 +539,14 @@ pub fn sky_radius(settings: &Settings) -> f32 {
     settings.draw_distance * SKY_SHARE
 }
 
-/// Картинка, в которую рисуется 3D-сцена при масштабе рендера меньше 100 %.
+/// Масштаб рендера, %: из настроек или, для замеров, из `MRPG_RENDER_SCALE` — со 150 окно 1280×720
+/// стоит видеокарте столько же, сколько весь экран 1920×1080, и при этом его не закрывает.
+pub fn render_scale(settings: &Settings) -> u32 {
+    static BENCH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    BENCH.get_or_init(|| std::env::var("MRPG_RENDER_SCALE").ok()?.trim().parse().ok().filter(|v| (40..=200).contains(v))).unwrap_or(settings.render_scale)
+}
+
+/// Картинка, в которую рисуется 3D-сцена, когда масштаб рендера не 100 %.
 #[derive(Resource, Default)]
 pub struct SceneTarget {
     image: Option<Handle<Image>>,
@@ -567,11 +574,12 @@ fn apply_render_scale(
     ui_cam: Query<Entity, With<UiCamera>>,
 ) {
     let full = window.physical_size();
-    let scale = settings.render_scale as f32 / 100.0;
+    let percents = render_scale(&settings);
+    let scale = percents as f32 / 100.0;
     // При 100 % интерфейс рисует сама 3D-камера (как раньше), отдельная камера интерфейса
-    // выключена. Когда 3D-сцена рисуется в картинку меньшего размера, окно целиком —
+    // выключена. Когда 3D-сцена рисуется в картинку другого размера, окно целиком —
     // за камерой интерфейса: она очищает его, кладёт картинку сцены и рисует интерфейс.
-    let scaled = settings.render_scale < 100;
+    let scaled = percents != 100;
     // Камера интерфейса существует только в этом режиме: иначе Bevy отдал бы интерфейс ей,
     // даже выключенной, и интерфейс пропал бы.
     match (scaled, ui_cam.iter().next()) {
@@ -587,7 +595,7 @@ fn apply_render_scale(
         (false, Some(e)) => commands.entity(e).despawn(),
         _ => {}
     }
-    if settings.render_scale >= 100 || full.x == 0 || full.y == 0 {
+    if !scaled || full.x == 0 || full.y == 0 {
         // Полное разрешение: камеры рисуют прямо в окно.
         if let Some(node) = target.node.take() {
             commands.entity(node).despawn();
