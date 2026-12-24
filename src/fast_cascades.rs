@@ -32,6 +32,7 @@ use bevy::math::{Affine3A, Vec3A, Vec4};
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::utils::Parallel;
+use crate::cascade_turns::Turns;
 use crate::far_terrain::FarChunk;
 use crate::fast_views::{in_range, RangeCheck};
 use crate::shadow_reach::{self, SunReach};
@@ -52,7 +53,7 @@ impl Plugin for FastCascadesPlugin {
         match app.remove_systems_in_set(PostUpdate, bevy::light::check_dir_light_mesh_visibility, ScheduleCleanupPolicy::RemoveSystemsOnly) {
             Ok(n) if n > 0 => {
                 // Порядок — как у системы Bevy.
-                app.add_systems(
+                app.init_resource::<MarkVisible>().add_systems(
                     PostUpdate,
                     check_cascades
                         .in_set(SimulationLightSystems::CheckLightVisibility)
@@ -66,6 +67,17 @@ impl Plugin for FastCascadesPlugin {
             }
             other => warn!("Тени солнца: проверку каскадов Bevy не заменить ({other:?}), остаётся она"),
         }
+    }
+}
+
+/// Запрос, которым отмечается видимое для тени. Готовый: собрать его заново — перебрать все виды
+/// сущностей мира, и Bevy делает это каждый кадр (до 5 % главного потока).
+#[derive(Resource)]
+struct MarkVisible(QueryState<&'static mut ViewVisibility>);
+
+impl FromWorld for MarkVisible {
+    fn from_world(world: &mut World) -> Self {
+        MarkVisible(world.query())
     }
 }
 
@@ -106,17 +118,26 @@ fn outside(planes: &[Vec4; 5], aabb: &Aabb, affine: &Affine3A) -> bool {
 }
 
 /// Куски кадра, на которые ложатся тени каждого каскада: точка кадра берёт каскад по глубине, а у
-/// дальнего края своего каскада — ещё и следующий.
-fn cascade_reach(frustum: &Frustum, camera: &GlobalTransform, sun: &GlobalTransform, config: &CascadeShadowConfig, cascades: &[bevy::light::cascade::Cascade]) -> Vec<SunReach> {
+/// дальнего края своего каскада — ещё и следующий. `margin` — запас каскада, который прослужит два
+/// кадра (`cascade_turns`).
+fn cascade_reach(
+    frustum: &Frustum,
+    camera: &GlobalTransform,
+    sun: &GlobalTransform,
+    config: &CascadeShadowConfig,
+    cascades: &[bevy::light::cascade::Cascade],
+    margin: impl Fn(usize) -> f32,
+) -> Vec<SunReach> {
     let to = Vec3A::from(*sun.forward());
     let mut near = 0.0;
     config
         .bounds
         .iter()
         .zip(cascades)
-        .map(|(&far, cascade)| {
+        .enumerate()
+        .map(|(i, (&far, cascade))| {
             // Карта читается рядом с точкой: сдвиг по нормали и размытие края — несколько точек карты.
-            let reach = SunReach::new(frustum, camera, (near, far), to, 0.3 + 8.0 * cascade.texel_size);
+            let reach = SunReach::new(frustum, camera, (near, far), to, 0.3 + 8.0 * cascade.texel_size + margin(i));
             near = far * (1.0 - config.overlap_proportion);
             reach
         })
@@ -127,9 +148,10 @@ fn cascade_reach(frustum: &Frustum, camera: &GlobalTransform, sun: &GlobalTransf
 fn check_cascades(
     mut commands: Commands,
     mut lights: Query<
-        (&DirectionalLight, &CascadesFrusta, &mut CascadesVisibleEntities, Option<&RenderLayers>, &ViewVisibility, &GlobalTransform, &CascadeShadowConfig, &Cascades),
+        (Entity, &DirectionalLight, &CascadesFrusta, &mut CascadesVisibleEntities, Option<&RenderLayers>, &ViewVisibility, &GlobalTransform, &CascadeShadowConfig, &Cascades),
         Without<SpotLight>,
     >,
+    turns: Res<Turns>,
     casters: Query<
         (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
@@ -153,7 +175,7 @@ fn check_cascades(
     let table = table.as_deref().filter(|_| check.is_some());
     let wrong_ranges = AtomicUsize::new(0);
     let wrong = AtomicUsize::new(0);
-    for (light, frusta, mut visible, light_mask, light_visible, sun, config, matrices) in &mut lights {
+    for (light_entity, light, frusta, mut visible, light_mask, light_visible, sun, config, matrices) in &mut lights {
         // Списки по камерам — как у Bevy: лишние камеры долой, новые — пустыми списками.
         let mut gone = Vec::new();
         for (view, lists) in &mut visible.entities {
@@ -186,7 +208,9 @@ fn check_cascades(
             let at = camera.translation_vec3a();
             let outer = outer_planes(cascades);
             let reach = match matrices.cascades.get(view) {
-                Some(m) if shadow_reach::enabled() && m.len() == cascades.len() && config.bounds.len() == cascades.len() => cascade_reach(camera_frustum, camera, sun, config, m),
+                Some(m) if shadow_reach::enabled() && m.len() == cascades.len() && config.bounds.len() == cascades.len() => {
+                    cascade_reach(camera_frustum, camera, sun, config, m, |i| turns.margin(light_entity, *view, i))
+                }
                 _ => vec![SunReach::default(); cascades.len()],
             };
             for q in view_queue.iter_mut() {
@@ -297,12 +321,13 @@ fn check_cascades(
     // Видимость для тени — отложенно, как у Bevy (параллельно с проверкой точечных светов).
     let mut defer = std::mem::take(defer_queue.deref_mut());
     commands.queue(move |world: &mut World| {
-        let mut query = world.query::<&mut ViewVisibility>();
-        for entities in defer.iter_mut() {
-            let mut iter = query.iter_many_mut(world, entities.iter()).matched();
-            while let Some(mut view_visibility) = iter.fetch_next() {
-                view_visibility.set_visible();
+        world.resource_scope(|world, mut query: Mut<MarkVisible>| {
+            for entities in defer.iter_mut() {
+                let mut iter = query.0.iter_many_mut(world, entities.iter()).matched();
+                while let Some(mut view_visibility) = iter.fetch_next() {
+                    view_visibility.set_visible();
+                }
             }
-        }
+        });
     });
 }

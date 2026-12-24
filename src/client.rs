@@ -203,7 +203,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
         .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
-        .add_plugins((crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin))
+        .add_plugins((crate::cascade_turns::CascadeTurnsPlugin, crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin))
         .add_plugins((crate::bevy_shaders::BevyShadersPlugin, crate::shader_override::ShaderOverridePlugin))
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
@@ -385,8 +385,9 @@ fn shot_tour(
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
-    // Упрощённые копии людей и вещей или участки дальней земли ещё строятся — снимать и мерить рано.
-    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() {
+    // Упрощённые копии людей и вещей или участки дальней земли ещё строятся или ждут выгрузки в
+    // видеокарту — снимать и мерить рано.
+    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() || crate::gpu_upload::uploads_pending() > 0 {
         *n = 0;
         return;
     }
@@ -394,22 +395,35 @@ fn shot_tour(
     let changed = *i > 0 && at.is_some() && views[*i - 1].1 != *at;
     let next: u32 = std::env::var("MRPG_TOUR_NEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди с исходными мешами,
-    // без упрощённых копий. Время мира с первого снимка стоит: люди на обоих снимках в тех же
-    // позах, и разница снимков — только от копий.
+    // без упрощённых копий. `far` — то же про дальние горы (красят себя сами, а не лист во весь
+    // экран) и дальние тени (в каждом кадре). Время мира с первого снимка стоит: люди на обоих
+    // снимках в тех же позах, и разница снимков — только от этого.
+    let far = std::env::var("MRPG_TOUR_AB").is_ok_and(|v| v.trim() == "far");
+    let set_base = |off: bool| {
+        if far {
+            crate::far_terrain::set_screen_off(off);
+            crate::cascade_turns::set_off(off);
+        } else {
+            crate::person_lod::set_off(off);
+        }
+    };
     if *base {
         // Кадр первого снимка уже нарисован — теперь можно менять меши.
         if *n == 1 {
-            crate::person_lod::set_off(true);
+            set_base(true);
         }
         if *n >= next {
             info!("обход: снимок {name}_base");
             commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}_base.png")));
-            crate::person_lod::set_off(false);
             *base = false;
             *i += 1;
             *n = 0;
         }
         return;
+    }
+    // То же про второй снимок: возвращаем всё как было кадром позже.
+    if *n == 1 && std::env::var_os("MRPG_TOUR_AB").is_some() {
+        set_base(false);
     }
     if *n >= if *i == 0 { first } else if changed { next.max(16) } else { next } {
         info!("обход: снимок {name}");

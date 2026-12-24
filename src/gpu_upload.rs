@@ -8,10 +8,14 @@
 //! гигабайтам в видеопамяти добавлялись ещё гигабайты в общей памяти разом. На 8 ГБ
 //! видеопамяти игра падала уже на первом кадре.
 //!
-//! Здесь новые крупные меши и картинки сначала прячутся от видеокарты (без `RENDER_WORLD`
-//! их не извлекают в мир отрисовки), а потом отпускаются по очереди в пределах бюджета кадра.
-//! Данные всё это время лежат в основном мире, как и раньше до выгрузки. Экран загрузки ждёт,
-//! пока очередь не опустеет (см. `textures::mips_pending`).
+//! Здесь новые крупные меши и картинки, которым не хватило бюджета кадра, прячутся от видеокарты
+//! (без `RENDER_WORLD` их не извлекают в мир отрисовки), а потом отпускаются по очереди в пределах
+//! бюджета. Данные всё это время лежат в основном мире, как и раньше до выгрузки. Экран загрузки
+//! ждёт, пока очередь не опустеет (см. `textures::mips_pending`).
+//!
+//! Кому бюджета хватило, того не задерживаем: спрятанный меш попадает на экран только через два
+//! кадра, а то, чему он на смену (участок дальних гор, копия детали), к этому времени уже убрано, —
+//! на его месте мигала дыра.
 
 use bevy::asset::{AssetEvent, AssetEventSystems, RenderAssetUsages};
 use bevy::prelude::*;
@@ -112,8 +116,7 @@ fn release<A: Asset>(queue: &mut VecDeque<(AssetId<A>, RenderAssetUsages, u64)>,
 
 fn pace_meshes(mut events: MessageReader<AssetEvent<Mesh>>, mut meshes: ResMut<Assets<Mesh>>, mut queue: ResMut<UploadQueue>) {
     // Сначала отпускаем отложенные в прошлых кадрах: событие «изменён» уйдёт в следующем
-    // кадре, и тогда меш извлекут. Новые этого кадра — только в очередь: если отпустить их
-    // сразу, извлечение этого же кадра увидит событие «добавлен» и настоящий `asset_usage`.
+    // кадре, и тогда меш извлекут.
     for (id, usage) in release(&mut queue.meshes, &mut try_spend) {
         if let Some(mut m) = meshes.get_mut(id) {
             m.asset_usage = usage;
@@ -126,7 +129,7 @@ fn pace_meshes(mut events: MessageReader<AssetEvent<Mesh>>, mut meshes: ResMut<A
             continue;
         }
         let Some(bytes) = mesh_upload_bytes(m) else { continue };
-        if bytes < SMALL_MESH {
+        if bytes < SMALL_MESH || (queue.meshes.is_empty() && try_spend(bytes)) {
             continue;
         }
         let usage = m.asset_usage;
@@ -153,7 +156,7 @@ fn pace_images(mut events: MessageReader<AssetEvent<Image>>, mut images: ResMut<
             continue;
         }
         let bytes = img.data.as_ref().map_or(0, |d| d.len() as u64);
-        if bytes < SMALL_IMAGE {
+        if bytes < SMALL_IMAGE || (queue.images.is_empty() && try_spend(bytes)) {
             continue;
         }
         let usage = img.asset_usage;
@@ -216,40 +219,55 @@ mod tests {
         assert_eq!(queue.len(), 2);
     }
 
-    /// Меш и картинка, спрятанные в кадре добавления, не попадают в видеокарту в этом кадре
-    /// и отпускаются в следующем.
+    /// Меш и картинка, которым хватило бюджета, уходят в видеокарту в кадре добавления; которым не
+    /// хватило — прячутся и отпускаются в следующем.
     #[test]
-    fn deferred_assets_reach_render_world_next_frame() {
+    fn assets_wait_only_when_budget_is_spent() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
         app.init_asset::<Mesh>().init_asset::<Image>();
         app.add_plugins(GpuUploadPlugin);
-        let big = Sphere::new(1.0).mesh().uv(256, 256);
-        assert!(mesh_upload_bytes(&big).unwrap() > SMALL_MESH);
+        #[derive(Resource, Default)]
+        struct Greedy(bool);
+        app.init_resource::<Greedy>().add_systems(Update, |greedy: Res<Greedy>| {
+            if greedy.0 {
+                assert!(try_spend(BYTES_PER_FRAME));
+            }
+        });
         // Ручки держим: без них ассет удаляется.
-        let mesh_handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(big);
-        let mesh = mesh_handle.id();
-        let pic = Image::new_fill(
-            bevy::render::render_resource::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
-            bevy::render::render_resource::TextureDimension::D2,
-            &[128, 128, 128, 255],
-            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        let image_handle = app.world_mut().resource_mut::<Assets<Image>>().add(pic);
-        let image = image_handle.id();
-        let mesh_usage = |app: &App| app.world().resource::<Assets<Mesh>>().get(mesh).unwrap().asset_usage;
-        let image_usage = |app: &App| app.world().resource::<Assets<Image>>().get(image).unwrap().asset_usage;
-        // Кадр добавления: спрятаны — извлечение этого кадра их пропустит.
+        let add = |app: &mut App| {
+            let big = Sphere::new(1.0).mesh().uv(256, 256);
+            assert!(mesh_upload_bytes(&big).unwrap() > SMALL_MESH);
+            let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(big);
+            let pic = Image::new_fill(
+                bevy::render::render_resource::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+                bevy::render::render_resource::TextureDimension::D2,
+                &[128, 128, 128, 255],
+                bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            (mesh, app.world_mut().resource_mut::<Assets<Image>>().add(pic))
+        };
+        let usage = |app: &App, (mesh, image): &(Handle<Mesh>, Handle<Image>)| {
+            let world = app.world();
+            (world.resource::<Assets<Mesh>>().get(mesh).unwrap().asset_usage, world.resource::<Assets<Image>>().get(image).unwrap().asset_usage)
+        };
+        let ready = (RenderAssetUsages::default(), RenderAssetUsages::RENDER_WORLD);
+        // Бюджет свободен: извлечение этого же кадра их увидит.
+        let first = add(&mut app);
         app.update();
-        assert_eq!(mesh_usage(&app), RenderAssetUsages::MAIN_WORLD);
-        assert_eq!(image_usage(&app), RenderAssetUsages::MAIN_WORLD);
+        assert_eq!(usage(&app, &first), ready);
+        assert_eq!(uploads_pending(), 0);
+        // Бюджет потрачен: спрятаны.
+        app.world_mut().resource_mut::<Greedy>().0 = true;
+        let second = add(&mut app);
+        app.update();
+        assert_eq!(usage(&app, &second), (RenderAssetUsages::MAIN_WORLD, RenderAssetUsages::MAIN_WORLD));
         assert_eq!(uploads_pending(), 2);
         // Следующий кадр: отпущены с отметкой «изменён» и уйдут в видеокарту.
+        app.world_mut().resource_mut::<Greedy>().0 = false;
         app.update();
-        assert!(mesh_usage(&app).contains(RenderAssetUsages::RENDER_WORLD));
-        assert_eq!(image_usage(&app), RenderAssetUsages::RENDER_WORLD);
+        assert_eq!(usage(&app, &second), ready);
         assert_eq!(uploads_pending(), 0);
-        drop((mesh_handle, image_handle));
     }
 }

@@ -142,7 +142,7 @@ fn drive_daylight(
     }
     ambient.color = m.ambient.0;
     ambient.brightness = m.ambient.1;
-    clear.0 = m.fog();
+    clear.0 = crate::graphics::clear_color(&m);
 }
 
 /// Окна: светятся с сумерек до рассвета.

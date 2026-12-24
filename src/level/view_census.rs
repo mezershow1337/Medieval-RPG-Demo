@@ -18,6 +18,8 @@ struct Item {
     hi: Vec3,
     /// Дальняя земля (рисуется и за дальностью прорисовки).
     far: bool,
+    /// Глубина дальней земли у каждой точки своя (far_depth.wesl), а не разложена от вершин.
+    exact: bool,
 }
 
 fn item(name: String, mesh: &Mesh, origin: Vec3, far: bool) -> Option<Item> {
@@ -25,16 +27,16 @@ fn item(name: String, mesh: &Mesh, origin: Vec3, far: bool) -> Option<Item> {
     let pos: Vec<Vec3> = pos.iter().map(|p| Vec3::from(*p) + origin).collect();
     let idx: Vec<usize> = mesh.indices()?.iter().collect();
     let (lo, hi) = pos.iter().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
-    Some(Item { name, tris: idx.chunks_exact(3).map(|t| [pos[t[0]], pos[t[1]], pos[t[2]]]).collect(), lo, hi, far })
+    Some(Item { name, tris: idx.chunks_exact(3).map(|t| [pos[t[0]], pos[t[1]], pos[t[2]]]).collect(), lo, hi, far, exact: false })
 }
 
 /// Участок дальней земли — с той рамкой, что получает видеокарта.
-fn far_item((name, origin, build): crate::far_terrain::ViewChunk) -> Option<Item> {
-    let (mesh, drawn) = build();
-    let i = item(name, &mesh, origin, true)?;
-    let (lo, hi) = (Vec3::from(drawn.min()) + origin, Vec3::from(drawn.max()) + origin);
+fn far_item(c: crate::far_terrain::ViewChunk) -> Option<Item> {
+    let (mesh, drawn) = (c.build)();
+    let i = item(c.name, &mesh, c.at, true)?;
+    let (lo, hi) = (Vec3::from(drawn.min()) + c.at, Vec3::from(drawn.max()) + c.at);
     assert!(i.lo.cmpge(lo - 0.01).all() && i.hi.cmple(hi + 0.01).all(), "{}: рисуется за рамкой: {} … {} вместо {lo} … {hi}", i.name, i.lo, i.hi);
-    Some(Item { lo, hi, ..i })
+    Some(Item { lo, hi, exact: c.by_screen, ..i })
 }
 
 /// Камера замера: обзор 80° по вертикали, 16:9.
@@ -51,6 +53,15 @@ struct Eye {
 const NEAR: f32 = 0.1;
 
 impl Eye {
+    /// Камера у места `place`: сдвиг камеры и точки, куда она смотрит (`v` — шесть чисел, как в
+    /// `MRPG_TOUR`).
+    fn new(place: &str, v: &[f32], far: f32) -> Self {
+        let at = place_pos(place).unwrap();
+        let tf = Transform::from_translation(at + Vec3::new(v[0], v[1], v[2])).looking_at(at + Vec3::new(v[3], v[4], v[5]), Vec3::Y);
+        let ty = 40f32.to_radians().tan();
+        Eye { at: tf.translation, view: tf.compute_affine().inverse(), ty, tx: ty * W as f32 / H as f32, far, dome: far * 0.9 }
+    }
+
     /// Точка в осях камеры: x — вправо, y — вверх, z — вперёд.
     fn to_view(&self, p: Vec3) -> Vec3 {
         let v = self.view.transform_point3(p);
@@ -105,14 +116,23 @@ struct Frame {
     owner: Vec<u32>,
     tri: Vec<u32>,
     drawn: u32,
+    /// Точки, которых нет: по месту в мире.
+    hides: Option<Box<dyn Fn(Vec3) -> bool>>,
+    /// Сдвиг центров точек, как у TAA.
+    jitter: Vec2,
 }
 
 impl Frame {
-    fn triangle(&mut self, eye: &Eye, t: &[Vec3; 3], id: u32, far: bool) {
+    fn new() -> Self {
+        Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H], tri: vec![0; W * H], drawn: 0, hides: None, jitter: Vec2::ZERO }
+    }
+
+    /// `exact` — глубина дальней земли считается у каждой точки, а не раскладывается от вершин.
+    fn triangle(&mut self, eye: &Eye, t: &[Vec3; 3], id: u32, far: bool, exact: bool) {
         // Глубина дальней земли поджата к куполу неба, как в far_land.wesl (`far_clip`).
         let v = t.map(|p| {
             let v = eye.to_view(p);
-            if far { v * (squeezed(v.length(), eye.dome) / v.length()) } else { v }
+            if far && !exact { v * (squeezed(v.length(), eye.dome) / v.length()) } else { v }
         });
         // Отрезаем то, что ближе ближней плоскости.
         let mut poly: Vec<Vec3> = Vec::with_capacity(4);
@@ -140,20 +160,29 @@ impl Frame {
             }
             let (x0, x1) = (a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x));
             let (y0, y1) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
-            let (x0, x1) = ((x0 - 0.5).ceil().max(0.0) as usize, (x1 - 0.5).floor().min(W as f32 - 1.0));
-            let (y0, y1) = ((y0 - 0.5).ceil().max(0.0) as usize, (y1 - 0.5).floor().min(H as f32 - 1.0));
+            let mid = self.jitter + 0.5;
+            let (x0, x1) = ((x0 - mid.x).ceil().max(0.0) as usize, (x1 - mid.x).floor().min(W as f32 - 1.0));
+            let (y0, y1) = ((y0 - mid.y).ceil().max(0.0) as usize, (y1 - mid.y).floor().min(H as f32 - 1.0));
             if x1 < x0 as f32 || y1 < y0 as f32 {
                 continue;
             }
             for y in y0..=y1 as usize {
                 for x in x0..=x1 as usize {
-                    let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let p = Vec2::new(x as f32, y as f32) + mid;
                     let e = |u: Vec3, w: Vec3| ((w.x - u.x) * (p.y - u.y) - (p.x - u.x) * (w.y - u.y)) / area;
                     let (wc, wa, wb) = (e(a, b), e(b, c), e(c, a));
                     if wa < 0.0 || wb < 0.0 || wc < 0.0 {
                         continue;
                     }
-                    let z = wa * a.z + wb * b.z + wc * c.z;
+                    let mut z = wa * a.z + wb * b.z + wc * c.z;
+                    let ray = Vec3::new((p.x / W as f32 * 2.0 - 1.0) * eye.tx, (1.0 - p.y / H as f32 * 2.0) * eye.ty, 1.0);
+                    if self.hides.as_ref().is_some_and(|f| f(eye.view.inverse().transform_point3(Vec3::new(ray.x, ray.y, -1.0) / z))) {
+                        continue;
+                    }
+                    if far && exact {
+                        // На сколько расстояние до точки длиннее её глубины.
+                        z = ray.length() / squeezed(ray.length() / z, eye.dome);
+                    }
                     let at = y * W + x;
                     if z > self.depth[at] && z > limit {
                         self.depth[at] = z;
@@ -244,7 +273,7 @@ fn hidden(pyr: &[(usize, usize, Vec<f32>)], (a, b, z): (Vec2, Vec2, f32), n: usi
 /// `mrpg_hidden`.
 fn far_hidden(pyr: &[(usize, usize, Vec<f32>)], eye: &Eye, i: &Item, (a, b, _): (Vec2, Vec2, f32), n: usize) -> bool {
     let near = ((eye.at - (i.lo + i.hi) * 0.5).abs() - (i.hi - i.lo) * 0.5).max(Vec3::ZERO).length();
-    let d = squeezed(near, eye.dome) * 0.998 - 0.05;
+    let d = squeezed(near * 0.95 - 1.0, eye.dome);
     let (l, p, q) = cells(pyr, a, b, n);
     let (w, h, m) = &pyr[l];
     (p[1]..=q[1]).all(|y| {
@@ -298,10 +327,7 @@ fn view_census() {
     for view in spec.split(';') {
         let t: Vec<&str> = view.split(',').collect();
         let v: Vec<f32> = t[1..].iter().map(|x| x.trim().parse().unwrap()).collect();
-        let at = place_pos(t[0]).unwrap();
-        let tf = Transform::from_translation(at + Vec3::new(v[0], v[1], v[2])).looking_at(at + Vec3::new(v[3], v[4], v[5]), Vec3::Y);
-        let ty = 40f32.to_radians().tan();
-        let eye = Eye { at: tf.translation, view: tf.compute_affine().inverse(), ty, tx: ty * W as f32 / H as f32, far, dome: far * 0.9 };
+        let eye = Eye::new(t[0], &v, far);
         let mut items: Vec<Item> = par_map(parts.iter().collect(), |p| {
             let d = ((eye.at - p.origin).abs() - p.half).max(Vec3::ZERO).length();
             let mesh = match p.lods.iter().take_while(|(e, _)| d >= e / (0.5 * px)).last() {
@@ -314,16 +340,16 @@ fn view_census() {
         .into_iter()
         .flatten()
         .collect();
-        let chunks = crate::far_terrain::view_chunks(eye.at, eye.dome);
+        let chunks = crate::far_terrain::view_chunks(eye.at, eye.dome, true, true);
         let n_chunks = chunks.len();
         items.extend(par_map(chunks, |c| far_item(c).filter(|i| eye.sees(i))).into_iter().flatten());
-        let mut frame = Frame { depth: vec![0.0; W * H], owner: vec![u32::MAX; W * H], tri: vec![0; W * H], drawn: 0 };
+        let mut frame = Frame::new();
         for (id, i) in items.iter().enumerate() {
             for t in &i.tris {
                 if i.far && t.iter().all(|p| crate::far_terrain::sunk(*p, eye.at, eye.dome)) {
                     continue;
                 }
-                frame.triangle(&eye, t, id as u32, i.far);
+                frame.triangle(&eye, t, id as u32, i.far, i.exact);
             }
         }
         let mut pixels = vec![0u32; items.len()];
@@ -363,6 +389,54 @@ fn view_census() {
         for (k, i) in items.iter().enumerate().filter(|(k, _)| pixels[*k] > 0) {
             assert!(!culled(&pyr, &eye, i), "{} отсеян, а виден {} пикселями", i.name, pixels[k]);
         }
+    }
+}
+
+/// Упрощённая дальняя земля стоит на экране там же, где полная сетка: в горах нет ни дыр, ни
+/// выросших скал. Сдвиг на точку экрана не в счёт: на гребне и на земле под острым углом за ней уже
+/// совсем другая даль, а полоска склона толщиной в точку из-за него пропадает или появляется.
+#[test]
+fn simplified_far_land_has_no_holes() {
+    for (place, v) in [("port_market", [0.0, 1.7, -14.0, 0.0, 1.5, 10.0]), ("agora", [90.0, 70.0, 90.0, 0.0, 0.0, 0.0]), ("phocas_village", [-8.0, 1.7, 8.0, 8.0, 1.5, -8.0])] {
+        let eye = Eye::new(place, &v, 600.0);
+        // Глубина — настоящая: в поджатом слое дальние горы почти сливаются.
+        let real = Eye { dome: f32::MAX, ..Eye::new(place, &v, 600.0) };
+        let (at, dome) = (eye.at, eye.dome);
+        let draw = |simple: bool| {
+            let items: Vec<Item> = par_map(crate::far_terrain::view_chunks(at, dome, simple, true), |c| far_item(c).filter(|i| eye.sees(i))).into_iter().flatten().collect();
+            // Землю под старой картой ближе купола неба шейдер отбрасывает по точкам.
+            let mut frame = Frame { hides: Some(Box::new(move |p| crate::far_terrain::sunk(p, at, dome - 3.0))), ..Frame::new() };
+            for (id, i) in items.iter().enumerate() {
+                i.tris.iter().for_each(|t| frame.triangle(&real, t, id as u32, false, false));
+            }
+            (frame, items)
+        };
+        let (full, simple) = (draw(false), draw(true));
+        // Пятна 3 × 3 точки в `a`, рядом с которыми в `b` ничего на той же дальности нет.
+        let lost = |(a, items): &(Frame, Vec<Item>), (b, _): &(Frame, Vec<Item>)| {
+            let alone: Vec<bool> = (0..W * H)
+                .map(|at| {
+                    let (x, y, d) = (at % W, at / W, a.depth[at]);
+                    let same = |k: usize| {
+                        let e = b.depth[(y + k / 5).saturating_sub(2).min(H - 1) * W + (x + k % 5).saturating_sub(2).min(W - 1)];
+                        (d - e).abs() <= 0.2 * d.max(e)
+                    };
+                    !(0..25).any(same)
+                })
+                .collect();
+            let mut lost: std::collections::BTreeMap<String, usize> = Default::default();
+            for y in 1..H - 1 {
+                for x in 1..W - 1 {
+                    if (0..9).all(|k| alone[(y + k / 3 - 1) * W + x + k % 3 - 1]) {
+                        let owner = a.owner[y * W + x] as usize;
+                        *lost.entry(items.get(owner).map_or("небо".into(), |i| i.name.clone())).or_default() += 1;
+                    }
+                }
+            }
+            lost
+        };
+        let (gone, extra) = (lost(&full, &simple), lost(&simple, &full));
+        assert!(gone.is_empty() && extra.is_empty(), "{place}: пропало {gone:?}, лишнее {extra:?}");
     }
 }
 

@@ -1,6 +1,6 @@
-// Дальняя земля (far_terrain.rs) в вершинных шейдерах поверхностей и воды: где стоит узел участка
-// и какая у него глубина. Код один для предпрохода и основного прохода: закрытое другими горами
-// видеокарта отбрасывает до расчёта цвета, только если глубина в обоих одна и та же.
+// Дальняя земля (far_terrain.rs) в шейдерах поверхностей и воды: где стоит узел участка и какая у
+// него глубина. Код один для предпрохода и основного прохода: закрытое другими горами видеокарта
+// отбрасывает до расчёта цвета, только если глубина в обоих одна и та же.
 
 import bevy_pbr::render::{mesh_view_bindings::view, view_transformations::position_world_to_clip};
 
@@ -11,8 +11,8 @@ import bevy_pbr::render::{mesh_view_bindings::view, view_transformations::positi
 const LAYER_FROM: f32 = 1.0002;
 const LAYER_TO: f32 = 1.0045;
 
-// Самая длинная сторона треугольника участка, клеток (far_terrain.rs, `MAX_LEG`): катет 4 клетки.
-const FAR_EDGE: f32 = 5.66;
+// Самая длинная сторона треугольника участка, клеток (far_terrain.rs, `MAX_LEG`): катет 2 клетки.
+const FAR_EDGE: f32 = 2.83;
 
 // Узел участка на своём месте.
 struct FarNode {
@@ -39,7 +39,12 @@ fn far_node(p: vec3<f32>, cell: f32, morph: vec2<f32>, far: vec4<f32>, rect: vec
     w.y += morph.x * smoothstep(0.6 * rng, 0.85 * rng, d);
     // Узлы глубоко внутри карты уходят под землю, остаток у края купола режет фрагментный шейдер.
     // Запас — больше стороны треугольника: иначе склон к ушедшему узлу вышел бы за край карты.
-    let sunk = far_hidden(w, d, (FAR_EDGE + 2.0) * cell + 4.0, far, rect);
+    // Где глубина своя у каждой точки (far_depth.wesl), узлы остаются на месте: спрятанное там
+    // отбрасывается по точкам.
+    var sunk = false;
+@if(!FAR_DEPTH) {
+    sunk = far_hidden(w, d, (FAR_EDGE + 2.0) * cell + 4.0, far, rect);
+}
     if sunk {
         w.y -= 400.0;
     } else if far_hidden(w, d, -3.0, far, rect) {
@@ -49,17 +54,35 @@ fn far_node(p: vec3<f32>, cell: f32, morph: vec2<f32>, far: vec4<f32>, rect: vec
     return FarNode(w, d, sunk);
 }
 
-// Место дальней земли на экране и её глубина: от купола до бесконечности глубина ложится в слой
-// (порядок по дальности сохраняется, логарифмически — ближним склонам точнее). Меняется только
-// глубина: место на экране и `w` настоящие, так что положение и карты участка видеокарта
-// раскладывает по треугольнику точно.
+// Где начинается слой: расстояние от глаза, с которого глубина поджата.
+fn far_start(far: vec4<f32>) -> f32 {
+    return far.y * LAYER_FROM;
+}
+
+// Сколько метров слоя приходится на каждый рост расстояния в e раз.
+fn far_step(far: vec4<f32>) -> f32 {
+    return far.y * (LAYER_TO - LAYER_FROM) / log(max(52800.0 / far_start(far), 2.0));
+}
+
+// На каком расстоянии от глаза рисуется точка дальней земли, стоящая на расстоянии `d` (не ближе
+// начала слоя): порядок по дальности сохраняется, логарифмически — ближним склонам точнее.
+fn far_squeezed(d: f32, far: vec4<f32>) -> f32 {
+    return far_start(far) + far_step(far) * log(d / far_start(far));
+}
+
+// Обратно: настоящее расстояние точки, которая нарисована на расстоянии `r`.
+fn far_unsqueezed(r: f32, far: vec4<f32>) -> f32 {
+    return far_start(far) * exp((r - far_start(far)) / far_step(far));
+}
+
+// Место дальней земли на экране и её глубина: от купола до бесконечности глубина ложится в слой.
+// Меняется только глубина: место на экране и `w` настоящие, так что положение и карты участка
+// видеокарта раскладывает по треугольнику точно.
 fn far_clip(w: vec3<f32>, far: vec4<f32>) -> vec4<f32> {
     let clip = position_world_to_clip(w);
     let d = length(w - view.world_position.xyz);
-    let s0 = far.y * LAYER_FROM;
-    if d <= s0 {
+    if d <= far_start(far) {
         return clip;
     }
-    let squeezed = s0 + far.y * (LAYER_TO - LAYER_FROM) * log(d / s0) / log(max(52800.0 / s0, 2.0));
-    return vec4<f32>(clip.xy, clip.z * d / squeezed, clip.w);
+    return vec4<f32>(clip.xy, clip.z * d / far_squeezed(d, far), clip.w);
 }

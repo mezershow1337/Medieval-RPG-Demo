@@ -523,6 +523,24 @@ mod tests {
         assert!(up.z > up.x, "{up}");
     }
 
+    /// Дно, которое шейдер земли не считает (`drowned` в surface.wesl), вода и правда гасит: он
+    /// берёт самый живучий цвет из `sigma` в water.wesl при плотности воды из [`water_material`].
+    #[test]
+    fn skipped_sea_floor_is_hidden_by_water() {
+        let water = include_str!("shaders/water.wesl");
+        let sigma = water.lines().find_map(|l| l.trim().strip_prefix("return vec3<f32>(")?.strip_suffix(") * water.deep.w;")).expect("sigma в water.wesl");
+        let weakest = sigma.split(',').map(|v| v.trim().parse::<f32>().unwrap()).fold(f32::MAX, f32::min);
+        let k = weakest * water_material(&crate::graphics::mood(), None, true).extension.water.deep.w;
+        assert!((k - 0.15).abs() < 1e-6, "свет дна гаснет на {k} за метр");
+        assert!(water.contains("let tr = exp(-sigma() * (len + len * max(v.y, 0.05)));"));
+        // Карта глубин различает 16 м, открытое море начинается у края дальней карты.
+        assert!(water.contains("let depth_map = m.r * 16.0;") && water.contains("const OUTER_HALF: f32 = 3600.0;"));
+        let surface = include_str!("shaders/surface.wesl");
+        for line in ["return 0.15 * along * (1.0 + v.y) > 8.0;", "min(SEA_Y - wp.y, 16.0)", "max(abs(wp.x), abs(wp.z)) > 3600.0"] {
+            assert!(surface.contains(line), "{line}");
+        }
+    }
+
     /// Шейдер воды считает свет полной воды один раз и без теней (water.wesl, ветка
     /// `STANDARD_MATERIAL_SPECULAR_TRANSMISSION`). Это та же картинка, только пока полная вода
     /// пропускает свет целиком и без рассеянного пропускания: тогда у Bevy рассеянный цвет

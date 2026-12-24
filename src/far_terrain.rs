@@ -21,14 +21,21 @@
 //! там, где без них склон сдвинулся бы на экране заметнее полпикселя ([`simplify`]). Всё, от чего
 //! зависит цвет (нормаль, лес, складки, горизонт к низкому солнцу), лежит по узлам полной сетки в
 //! двух общих картинках ([`FarMaps`]): точка берёт те же числа, что и раньше с вершин.
+//!
+//! Красят горы не участки, а лист во весь экран ([`by_screen`]). Вдали треугольник — одна-две точки
+//! экрана, а видеокарта считает цвет четвёрками точек на каждый треугольник, и каждая точка гор
+//! красилась по два-четыре раза. Теперь участок за куполом неба оставляет в предпроходе только
+//! глубину, а цвет считается потом, раз на точку: по глубине — место на земле, по карте клеток —
+//! какой там участок, по его картинкам — всё остальное (`far_point` в surface.wesl). Участки, видные
+//! и ближе купола (игрок у края старой карты и за ним), красят себя сами, как раньше.
 
-use crate::graphics::SurfaceMaterial;
+use crate::graphics::{FarDraw, SurfaceMaterial};
 use crate::level::Mat;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::{Aabb, Frustum};
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
-use bevy::light::NotShadowCaster;
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::math::Vec3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
@@ -56,7 +63,8 @@ pub const FAR_RADIUS: f32 = 44000.0;
 const PHOTO_LEVELS: u8 = 3;
 /// Тени отбрасывают только ближние участки.
 const SHADOW_LEVELS: u8 = 1;
-/// Сколько участков строится одновременно.
+/// Сколько участков строится одновременно (при 60 кадрах в секунду: за долгий кадр их успевает
+/// построиться больше).
 const MAX_TASKS: usize = 6;
 /// Сколько построенных участков держим про запас (вернулся — не строим заново).
 const CACHE: usize = 900;
@@ -68,6 +76,21 @@ const TILE: usize = CELLS + 1;
 const TILES_SIDE: usize = 40;
 /// Сторона картинки, точек.
 const ATLAS: usize = TILE * TILES_SIDE;
+
+/// Клеток мира (по [`LEAF`] м) на сторону карты [`FarMaps::cells`].
+const WORLD_CELLS: u32 = 1 << LEVELS;
+/// Число клетки, где участка нет ([`cell_code`]).
+const CELL_EMPTY: u16 = 0x7fff;
+/// Разряды места участка в картинках — и его уровня за ними.
+const TILE_BITS: u32 = 11;
+/// Участок красит себя сам.
+const CELL_BY_MESH: u16 = 0x8000;
+
+/// Что записано в клетках мира под участком: его место в картинках, уровень и красит ли он себя
+/// сам (читает `far_point` в surface.wesl).
+fn cell_code(tile: usize, level: u8, by_mesh: bool) -> u16 {
+    tile as u16 | (level as u16) << TILE_BITS | if by_mesh { CELL_BY_MESH } else { 0 }
+}
 
 pub struct FarTerrainPlugin;
 
@@ -90,6 +113,8 @@ struct FarMaps {
     normal: Handle<Image>,
     /// Густота леса, затенённость складок, угол горизонта на западе и на востоке ([`horizon_byte`]).
     data: Handle<Image>,
+    /// Какой участок показан в каждой клетке мира ([`cell_code`], младший байт — первый).
+    cells: Handle<Image>,
 }
 
 impl FarMaps {
@@ -107,7 +132,10 @@ impl FarMaps {
             });
             images.add(image)
         };
-        FarMaps { normal: add(TextureFormat::Rg16Float), data: add(TextureFormat::Rgba8Unorm) }
+        let (normal, data) = (add(TextureFormat::Rg16Float), add(TextureFormat::Rgba8Unorm));
+        let size = Extent3d { width: WORLD_CELLS, height: WORLD_CELLS, depth_or_array_layers: 1 };
+        let empty = Image::new_fill(size, TextureDimension::D2, &CELL_EMPTY.to_le_bytes(), TextureFormat::Rg8Unorm, RenderAssetUsages::RENDER_WORLD);
+        FarMaps { normal, data, cells: images.add(empty) }
     }
 }
 
@@ -122,6 +150,8 @@ struct TileMaps {
 struct TileQueue {
     maps: Option<FarMaps>,
     tiles: Vec<(usize, TileMaps)>,
+    /// Что записать в клетки мира под участками, по порядку.
+    cells: Vec<(Key, u16)>,
 }
 
 /// Забирает готовые клетки вместе с их участками (в том же кадре): пока прежний кадр рисуется,
@@ -132,25 +162,33 @@ fn extract_tiles(mut main: ResMut<MainWorld>, mut queue: ResMut<TileQueue>) {
         queue.maps = ready.maps.clone();
     }
     queue.tiles.append(&mut ready.tiles);
+    queue.cells.append(&mut ready.cells);
 }
 
 fn write_tiles(mut queue: ResMut<TileQueue>, images: Res<RenderAssets<GpuImage>>, render_queue: Res<RenderQueue>) {
-    if queue.tiles.is_empty() {
+    if queue.tiles.is_empty() && queue.cells.is_empty() {
         return;
     }
-    let Some((normal, data)) = queue.maps.as_ref().and_then(|m| Some((images.get(&m.normal)?, images.get(&m.data)?))) else {
+    let Some((normal, data, cells)) = queue.maps.as_ref().and_then(|m| Some((images.get(&m.normal)?, images.get(&m.data)?, images.get(&m.cells)?))) else {
         return;
     };
+    // Квадрат картинки со стороной `side` точек от угла `at`.
+    let write = |image: &GpuImage, at: [u32; 2], side: u32, bytes: &[u8]| {
+        render_queue.write_texture(
+            TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: Origin3d { x: at[0], y: at[1], z: 0 }, aspect: TextureAspect::All },
+            bytes,
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes.len() as u32 / side), rows_per_image: None },
+            Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        );
+    };
     for (tile, maps) in std::mem::take(&mut queue.tiles) {
-        let [x, y] = tile_corner(tile).map(|v| v as u32);
-        for (image, bytes) in [(normal, &maps.normal), (data, &maps.data)] {
-            render_queue.write_texture(
-                TexelCopyTextureInfo { texture: &image.texture, mip_level: 0, origin: Origin3d { x, y, z: 0 }, aspect: TextureAspect::All },
-                bytes,
-                TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE as u32 * 4), rows_per_image: None },
-                Extent3d { width: TILE as u32, height: TILE as u32, depth_or_array_layers: 1 },
-            );
-        }
+        let at = tile_corner(tile).map(|v| v as u32);
+        write(normal, at, TILE as u32, &maps.normal);
+        write(data, at, TILE as u32, &maps.data);
+    }
+    for (k, code) in std::mem::take(&mut queue.cells) {
+        let side = 1u32 << k.level;
+        write(cells, [k.ix as u32 * side, k.iz as u32 * side], side, &code.to_le_bytes().repeat((side * side) as usize));
     }
 }
 
@@ -261,6 +299,8 @@ struct Built {
     /// Клетка участка в картинках [`FarMaps`].
     tile: usize,
     entity: Option<Entity>,
+    /// Его красит лист во весь экран (`FarDraw::Depth`), а не он сам.
+    by_screen: bool,
     /// Нижняя и верхняя высота участка (для отсечения за краем кадра).
     span: (f32, f32),
     /// Рамка того, что рисуется (для отсева закрытого на видеокарте).
@@ -278,15 +318,20 @@ struct FarTerrain {
     /// готова замена.
     stale: HashSet<Key>,
     shown: HashSet<Key>,
-    photo: Option<Handle<SurfaceMaterial>>,
-    plain: Option<Handle<SurfaceMaterial>>,
+    materials: Option<FarMaterials>,
+    /// Листы во весь экран и пробные треугольники ([`spawn_screens`]), если горы красят они.
+    screens: Vec<Entity>,
+    /// Что записать в клетки мира ([`TileQueue::cells`]).
+    cells: Vec<(Key, u16)>,
     /// Где была камера при последнем выборе участков.
     eye: Vec3,
     dome: f32,
-    /// С каким SPLIT, куполом неба и точкой экрана (упрощение, `tolerance`) построены участки.
+    /// С каким SPLIT, куполом неба и точкой экрана построены участки и красит ли горы лист во весь
+    /// экран ([`Simple::new`]).
     split: f32,
     mesh_dome: f32,
     mesh_px: f32,
+    mesh_screen: bool,
 }
 
 impl FarTerrain {
@@ -296,6 +341,7 @@ impl FarTerrain {
         let Some(b) = self.built.remove(&k) else { return };
         if let Some(e) = b.entity {
             commands.entity(e).despawn();
+            self.cells.push((k, CELL_EMPTY));
         }
         meshes.remove(&b.mesh);
         self.free.push(b.tile);
@@ -329,25 +375,98 @@ impl FarTerrain {
     }
 }
 
+/// Материалы дальней земли; у каждого вида — вблизи (с фото) и вдали (без фото).
+struct FarMaterials {
+    /// Участки, которые красят себя сами.
+    mesh: [Handle<SurfaceMaterial>; 2],
+    /// Участки, которые оставляют только глубину.
+    depth: Handle<SurfaceMaterial>,
+    /// Листы во весь экран.
+    screen: [Handle<SurfaceMaterial>; 2],
+}
+
+impl FarMaterials {
+    fn new(dome: f32, maps: &FarMaps, mats: &mut Assets<SurfaceMaterial>) -> Self {
+        let mut add = |mode, far_draw| {
+            let mut m = material(mode, dome, maps);
+            m.extension.far_draw = far_draw;
+            mats.add(m)
+        };
+        FarMaterials {
+            mesh: [1.0, 2.0].map(|mode| add(mode, FarDraw::Mesh)),
+            depth: add(1.0, FarDraw::Depth),
+            screen: [1.0, 2.0].map(|mode| add(mode, FarDraw::Screen)),
+        }
+    }
+
+    fn set_dome(&self, dome: f32, mats: &mut Assets<SurfaceMaterial>) {
+        for h in self.mesh.iter().chain([&self.depth]).chain(&self.screen) {
+            if let Some(mut m) = mats.get_mut(h) {
+                m.extension.far.y = dome;
+            }
+        }
+    }
+}
+
+/// Красит ли горы за куполом неба лист во весь экран. Место на земле он узнаёт из глубины
+/// предпрохода, а тот есть со сглаживанием TAA (эффекты от средних). `MRPG_FAR_SCREEN=0` — нет, как
+/// раньше (для замеров «до/после»).
+fn by_screen(settings: &crate::settings::Settings, dome: f32) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("MRPG_FAR_SCREEN").is_ok_and(|v| v.trim() == "0"));
+    !off && !SCREEN_OFF.load(std::sync::atomic::Ordering::Relaxed) && settings.effects >= 1 && dome >= SCREEN_DOME
+}
+
+static SCREEN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Горы красят себя сами, как раньше, — для снимка сравнения (`MRPG_TOUR_AB=far`).
+pub fn set_screen_off(off: bool) {
+    SCREEN_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ближе этого купола неба лист не годится: шейдер у него без того, что видно только вблизи (кочки
+/// и камни луга, `far_alpine` в surface.wesl).
+const SCREEN_DOME: f32 = 170.0;
+
+/// Насколько дальше купола неба должен быть участок, чтобы его красил лист, м: который красит уже — и
+/// прочие.
+const SLACK: [f32; 2] = [6.0, 24.0];
+
+/// Всё, что видно от участка, — за куполом неба: ближе его закрывает своя земля старой карты, или
+/// он весь дальше купола (на `slack` м).
+fn beyond_dome(k: Key, eye: Vec2, dome: f32, slack: f32) -> bool {
+    inside_map(k) || rect_distance(eye, k) > dome + slack
+}
+
+/// Листы во весь экран: с фото и без. И пробные треугольники без площади — с материалами участков,
+/// которые красят себя сами: из города таких не видно, и видеокарта собирала бы их шейдеры, только
+/// когда игрок подойдёт к краю карты, а земля там на это время пропадала бы.
+fn spawn_screens(m: &FarMaterials, meshes: &mut Assets<Mesh>, commands: &mut Commands) -> Vec<Entity> {
+    let triangle = |pos: [[f32; 3]; 3]| {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos.to_vec())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 2.0]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0.0f32; 2]; 3])
+            .with_inserted_indices(Indices::U32(vec![0, 1, 2]))
+    };
+    let sheet = meshes.add(triangle([[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]]));
+    let probe = meshes.add(triangle([[0.0; 3]; 3]).with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0, SPLIT, 0.0, 1.0]; 3]));
+    let sheets = m.screen.iter().map(|h| (&sheet, h, "Дальняя земля: лист во весь экран"));
+    let probes = m.mesh.iter().map(|h| (&probe, h, "Дальняя земля: проба шейдера"));
+    sheets
+        .chain(probes)
+        .map(|(mesh, h, name)| {
+            commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(h.clone()), NoFrustumCulling, NotShadowCaster, NotShadowReceiver, Name::new(name))).id()
+        })
+        .collect()
+}
+
 /// Метка участка дальней земли (для отсечения по направлению взгляда). Краем кадра Bevy его не
 /// режет ни у камеры, ни у света: у камеры это делает [`cull`], а в тенях (`fast_cascades`,
 /// `fast_views`) участок проверяется по рамке, как все.
 #[derive(Component)]
 pub struct FarChunk(Key, (f32, f32));
-
-/// Флаги дальней земли для материала рельефа: x — 1 (вблизи, с фото) или 2 (вдали, без фото),
-/// y — радиус купола неба (ближе внутри старой карты землю рисует карта, дальше глубина поджата),
-/// w — длина пробега света в воздухе (в концах дымки уровня).
-pub fn far_flags(mode: f32, dome: f32) -> Vec4 {
-    Vec4::new(mode, dome, 0.0, haze_path())
-}
-
-/// Длина пробега света в воздухе у моря — во столько раз больше конца дымки уровня (та
-/// идёт по погоде): в ясный день даль прозрачна на десятки километров, в дымку и дождь горы
-/// тонут быстрее.
-fn haze_path() -> f32 {
-    7.0
-}
 
 /// Насколько подробно рисовать: (дальность, делить участок ближе стольких его сторон,
 /// уровней с фото, уровней с тенью).
@@ -357,12 +476,15 @@ fn detail(settings: &crate::settings::Settings) -> (f32, f32, u8, u8) {
     if settings.effects == 0 { (16000.0, 1.4, 1, 0) } else { (FAR_RADIUS, SPLIT, PHOTO_LEVELS, SHADOW_LEVELS + 1) }
 }
 
+/// Материал дальней земли: `mode` — 1 (вблизи, с фото) или 2 (вдали, без фото), `dome` — радиус
+/// купола неба (ближе внутри старой карты землю рисует карта, дальше глубина поджата).
 fn material(mode: f32, dome: f32, maps: &FarMaps) -> SurfaceMaterial {
     let mut m = crate::graphics::surface_material(Mat::Terrain);
-    m.extension.far = far_flags(mode, dome);
+    m.extension.far = Vec4::new(mode, dome, PHOTO_LEVELS as f32, m.extension.far.w);
     m.extension.far_rect = map_rect();
     m.extension.far_normal = Some(maps.normal.clone());
     m.extension.far_data = Some(maps.data.clone());
+    m.extension.far_cells = Some(maps.cells.clone());
     // Дымку дальняя земля кладёт сама (своя воздушная перспектива вместо дымки края прорисовки).
     m.base.fog_enabled = false;
     m
@@ -379,14 +501,20 @@ fn drive(
     eyes: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
     cameras: crate::detail_lod::Cameras,
     settings: Res<crate::settings::Settings>,
+    time: Res<Time<Real>>,
 ) {
     if !far_active() {
         PENDING.store(0, std::sync::atomic::Ordering::Relaxed);
         // Выключили в настройках — убираем показанное (построенное остаётся в запасе).
-        for b in state.built.values_mut() {
+        let state = &mut *state;
+        for (k, b) in &mut state.built {
             if let Some(e) = b.entity.take() {
                 commands.entity(e).despawn();
+                state.cells.push((*k, CELL_EMPTY));
             }
+        }
+        for e in state.screens.drain(..) {
+            commands.entity(e).despawn();
         }
         state.shown.clear();
         state.eye = Vec3::splat(f32::MAX);
@@ -397,20 +525,28 @@ fn drive(
     let px = pixel_step(px);
     let dome = crate::graphics::sky_dome_radius(&settings);
     // Материалы — один раз; радиус купола меняется вместе с настройками.
-    if state.photo.is_none() {
+    if let Some(materials) = &state.materials {
+        if (state.dome - dome).abs() > 0.5 {
+            materials.set_dome(dome, &mut mats);
+            state.eye = Vec3::splat(f32::MAX);
+            state.dome = dome;
+        }
+    } else {
         let maps = queue.maps.get_or_insert_with(|| FarMaps::new(&mut images));
         state.free = (0..TILES_SIDE * TILES_SIDE).rev().collect();
-        state.photo = Some(mats.add(material(1.0, dome, maps)));
-        state.plain = Some(mats.add(material(2.0, dome, maps)));
+        state.materials = Some(FarMaterials::new(dome, maps, &mut mats));
         state.dome = dome;
-    } else if (state.dome - dome).abs() > 0.5 {
-        for (h, mode) in [(state.photo.clone().unwrap(), 1.0), (state.plain.clone().unwrap(), 2.0)] {
-            if let Some(mut m) = mats.get_mut(&h) {
-                m.extension.far = far_flags(mode, dome);
-            }
+    }
+    // Кто красит горы — по настройкам.
+    let screen = by_screen(&settings, dome);
+    if screen == state.screens.is_empty() {
+        for e in state.screens.drain(..) {
+            commands.entity(e).despawn();
+        }
+        if screen {
+            state.screens = spawn_screens(state.materials.as_ref().unwrap(), &mut meshes, &mut commands);
         }
         state.eye = Vec3::splat(f32::MAX);
-        state.dome = dome;
     }
     let (radius, split, photo_levels, shadow_levels) = detail(&settings);
     // Морф участков рассчитан на свой SPLIT: сменился — строим заново.
@@ -424,13 +560,15 @@ fn drive(
         state.split = split;
         state.mesh_dome = dome;
         state.mesh_px = px;
+        state.mesh_screen = screen;
         state.eye = Vec3::splat(f32::MAX);
     }
-    // Упрощение рассчитано на точку экрана, а внутри карты и на купол неба (`tolerance`):
+    // Упрощение рассчитано на точку экрана, на то, кто красит горы, а внутри карты и на купол неба:
     // сменились — участки перестраиваются, а пока стоят прежние.
-    if state.mesh_px != px {
+    if state.mesh_px != px || state.mesh_screen != screen {
         state.outdate(|_| true, &mut meshes, &mut commands);
         state.mesh_px = px;
+        state.mesh_screen = screen;
         state.mesh_dome = dome;
     } else if (state.mesh_dome - dome).abs() > 0.5 {
         state.outdate(inside_map, &mut meshes, &mut commands);
@@ -446,7 +584,7 @@ fn drive(
         let Some((_, tile)) = state.tasks.remove(&k) else { continue };
         let (span, drawn) = (height_span(&chunk.mesh), drawn_box(&chunk.mesh, k.spacing()));
         queue.tiles.push((tile, chunk.maps));
-        state.built.insert(k, Built { mesh: meshes.add(chunk.mesh), tile, entity: None, span, drawn });
+        state.built.insert(k, Built { mesh: meshes.add(chunk.mesh), tile, entity: None, by_screen: false, span, drawn });
     }
 
     // Выбор участков — когда камера сдвинулась или что-то достроилось.
@@ -464,10 +602,11 @@ fn drive(
         want.iter().copied().filter(|k| (!state.built.contains_key(k) || state.stale.contains(k)) && !state.tasks.contains_key(k)).collect();
     missing.sort_by(|a, b| (rect_distance(p, *a) / a.size()).total_cmp(&(rect_distance(p, *b) / b.size())));
     let pool = AsyncComputeTaskPool::get();
-    for k in missing.into_iter().take(MAX_TASKS.saturating_sub(state.tasks.len())) {
+    let tasks = MAX_TASKS * (time.delta_secs() * 60.0).clamp(1.0, 12.0) as usize;
+    for k in missing.into_iter().take(tasks.saturating_sub(state.tasks.len())) {
         // Клеток нет — место освободится ниже, когда из запаса уйдут лишние участки.
         let Some(tile) = state.free.pop() else { break };
-        state.tasks.insert(k, (pool.spawn(async move { chunk(k, tile, split, tolerance(k, split, dome, px)) }), tile));
+        state.tasks.insert(k, (pool.spawn(async move { chunk(k, tile, split, Simple::new(k, split, dome, px, screen)) }), tile));
     }
     // Что показывать: готовые нужные, а вместо ещё не готовых — то, что уже стояло на их месте.
     let mut show: HashSet<Key> = want.iter().copied().filter(|k| state.built.contains_key(k)).collect();
@@ -489,26 +628,38 @@ fn drive(
         show.retain(|k| !want.contains(k) || !kept.iter().any(|o| o.overlaps(*k)));
     }
     // Убираем лишнее, ставим новое.
-    let photo = state.photo.clone().unwrap();
-    let plain = state.plain.clone().unwrap();
     let gone: Vec<Key> = state.shown.difference(&show).copied().collect();
+    let FarTerrain { built, cells, materials, .. } = &mut *state;
+    let materials = materials.as_ref().unwrap();
     for k in gone {
-        if let Some(b) = state.built.get_mut(&k)
+        if let Some(b) = built.get_mut(&k)
             && let Some(e) = b.entity.take()
         {
             commands.entity(e).despawn();
+            cells.push((k, CELL_EMPTY));
         }
     }
     for &k in &show {
-        let Some(b) = state.built.get_mut(&k) else { continue };
-        if b.entity.is_some() {
+        let Some(b) = built.get_mut(&k) else { continue };
+        // Участки выбираются заново не каждый кадр (камера сдвинулась на 3 м): запас — чтобы видное
+        // от участка не оказалось ближе купола раньше, чем он начнёт красить себя сам. А новому и
+        // уже красящему себя запас больше: на границе он не меняется туда-сюда.
+        let on_screen = b.entity.is_some() && b.by_screen;
+        let by_screen = screen && beyond_dome(k, p, dome, SLACK[usize::from(!on_screen)]);
+        if b.entity.is_some() && b.by_screen == by_screen {
+            continue;
+        }
+        b.by_screen = by_screen;
+        cells.push((k, cell_code(b.tile, k.level, !by_screen)));
+        let mat = MeshMaterial3d(if by_screen { &materials.depth } else { &materials.mesh[usize::from(k.level >= photo_levels)] }.clone());
+        if let Some(e) = b.entity {
+            commands.entity(e).insert(mat);
             continue;
         }
         let c = k.center();
-        let mat = if k.level < photo_levels { photo.clone() } else { plain.clone() };
         let mut e = commands.spawn((
             Mesh3d(b.mesh.clone()),
-            MeshMaterial3d(mat),
+            mat,
             Transform::from_xyz(c.x, 0.0, c.y),
             // Краем кадра не режется (`cull`), а закрытое — по рамке и расстоянию (bevy_shaders.rs).
             NoFrustumCulling,
@@ -522,6 +673,7 @@ fn drive(
         b.entity = Some(e.id());
     }
     state.shown = show;
+    queue.cells.append(&mut state.cells);
     // Запас построенных участков не бесконечный: дальние лишние выбрасываем. Нужные сейчас — нет,
     // даже если пока не показаны (ждут, пока достроятся соседи под одним старым участком): иначе
     // их выбрасывало и строило заново по кругу, и на их месте так и стоял старый участок.
@@ -577,21 +729,29 @@ fn chunk_in_view(frustum: &Frustum, k: Key, (lo, hi): (f32, f32)) -> bool {
 #[cfg(test)]
 const PX_720: f32 = 0.002_331;
 
-/// Участок для проверки видимости (`level::view_census`): имя, сдвиг меша и его постройка — меш,
-/// каким его рисует surface_vertex.wesl, и его рамка.
+/// Участок для проверки видимости (`level::view_census`).
 #[cfg(test)]
-pub type ViewChunk = (String, Vec3, Box<dyn Fn() -> (Mesh, Aabb) + Send + Sync>);
+pub struct ViewChunk {
+    pub name: String,
+    /// Сдвиг меша.
+    pub at: Vec3,
+    /// Его красит лист во весь экран: глубина у каждой точки своя (far_depth.wesl).
+    pub by_screen: bool,
+    /// Меш, каким его рисует surface_vertex.wesl, и его рамка.
+    pub build: Box<dyn Fn() -> (Mesh, Aabb) + Send + Sync>,
+}
 
-/// Участки, которые рисовались бы из `eye` (высокие настройки).
+/// Участки, которые рисовались бы из `eye` (высокие настройки); без `simple` — полной сеткой, без
+/// `screen` — каждый красит себя сам.
 #[cfg(test)]
-pub fn view_chunks(eye: Vec3, dome: f32) -> Vec<ViewChunk> {
+pub fn view_chunks(eye: Vec3, dome: f32, simple: bool, screen: bool) -> Vec<ViewChunk> {
     let mut keys = Vec::new();
     select(eye, dome, (FAR_RADIUS, SPLIT), &mut keys);
     let chunk = |k: Key| -> ViewChunk {
         let c = k.center();
         let at = Vec3::new(c.x, 0.0, c.y);
         let build = move || {
-            let mut m = chunk(k, 0, SPLIT, tolerance(k, SPLIT, dome, PX_720)).mesh;
+            let mut m = chunk(k, 0, SPLIT, Simple::new(k, SPLIT, dome, pixel_step(PX_720), screen).filter(|_| simple)).mesh;
             let drawn = drawn_box(&m, k.spacing());
             let Some(VertexAttributeValues::Float32x4(col)) = m.remove_attribute(Mesh::ATTRIBUTE_COLOR) else { panic!("нет сдвига узлов") };
             let Some(VertexAttributeValues::Float32x3(pos)) = m.attribute_mut(Mesh::ATTRIBUTE_POSITION) else { panic!("нет узлов") };
@@ -608,7 +768,8 @@ pub fn view_chunks(eye: Vec3, dome: f32) -> Vec<ViewChunk> {
             }
             (m, drawn)
         };
-        (format!("уровень {}", k.level), at, Box::new(build))
+        let by_screen = screen && beyond_dome(k, Vec2::new(eye.x, eye.z), dome, SLACK[1]);
+        ViewChunk { name: format!("уровень {} ({}, {})", k.level, k.ix, k.iz), at, by_screen, build: Box::new(build) }
     };
     keys.into_iter().map(chunk).collect()
 }
@@ -800,10 +961,9 @@ fn heights(k: Key) -> (Vec<f32>, Heights) {
     (h, Heights { y, shift })
 }
 
-/// Участок: меш и карты; `tile` — его клетка картинок, `tol` — допуск упрощения (`tolerance`),
-/// `None` — полная сетка. По краям меша «юбка» (стенка вниз): на стыке участков разной
-/// подробности не видно щелей.
-fn chunk(k: Key, tile: usize, split: f32, tol: Option<f32>) -> Chunk {
+/// Участок: меш и карты; `tile` — его клетка картинок, `simple` — упрощение, `None` — полная сетка.
+/// По краям меша «юбка» (стенка вниз): на стыке участков разной подробности не видно щелей.
+fn chunk(k: Key, tile: usize, split: f32, simple: Option<Simple>) -> Chunk {
     let n = TILE;
     let s = k.spacing();
     let o = k.min();
@@ -846,8 +1006,8 @@ fn chunk(k: Key, tile: usize, split: f32, tol: Option<f32>) -> Chunk {
     // Вдали сетка через каждую CELLS-ю долю участка у горизонта ложится по нескольку
     // треугольников на точку экрана, и видеокарта красит каждую точку много раз. Остаются только
     // те узлы, без которых склон на экране сдвинулся бы (`simplify`).
-    let mut idx = match tol {
-        Some(e) => simplify(&grid, e),
+    let mut idx = match simple {
+        Some(simple) => simplify(&grid, simple),
         None => grid.full(),
     };
     let mut used = vec![false; n * n];
@@ -936,11 +1096,36 @@ fn horizon_byte(angle: f32) -> u8 {
     unorm((angle + 0.1) / 1.1)
 }
 
-/// Самый длинный катет треугольника участка, клеток. Вдали глубина сжимается по каждой вершине
-/// (`far_clip` в far_land.wesl), и середина большого треугольника выходит к камере (на радиус ×
-/// угол² / 8): с катетом в 4 клетки это не больше 4 % расстояния до неё — меньше, чем от гребня до
-/// земли за ним.
-const MAX_LEG: usize = 4;
+/// Самый длинный катет треугольника участка, который красит себя сам, клеток. Вдали глубина
+/// сжимается по каждой вершине (`far_clip` в far_land.wesl), и середина большого треугольника
+/// выходит к камере (на радиус × угол² / 8). С катетом в 2 клетки это не больше 5 % расстояния до
+/// неё даже у ближнего края уровня — столько запаса у проверки «закрыт ли участок»
+/// (`mrpg_away` в bevy_shaders.rs), и сам себя участок не закроет.
+const MAX_LEG: usize = 2;
+
+/// Упрощение участка ([`simplify`]).
+#[derive(Clone, Copy)]
+struct Simple {
+    /// Насколько сетка может отойти от полной, м ([`tolerance`]).
+    tol: f32,
+    /// Самый длинный катет треугольника, клеток.
+    leg: usize,
+}
+
+impl Simple {
+    /// `screen` — горы красит лист во весь экран. Участок, который всегда красит он, пишет глубину
+    /// каждой точки точно (far_depth.wesl), и его треугольники — любой величины.
+    fn new(k: Key, split: f32, dome: f32, px: f32, screen: bool) -> Option<Self> {
+        let always = inside_map(k) || nearest(k, split) > dome + SLACK[1];
+        tolerance(k, split, dome, px).map(|tol| Simple { tol, leg: if screen && always { CELLS } else { MAX_LEG } })
+    }
+}
+
+/// Ближе камеры к участку не бывает, м: участок уровня выше нулевого делится, когда камера ближе
+/// `split` его сторон (`select`); десятая часть — запас на камеру высоко над землёй.
+fn nearest(k: Key, split: f32) -> f32 {
+    if k.level > 0 { 0.9 * split * k.size() } else { 0.0 }
+}
 
 /// Самый мелкий угол точки экрана (рад), под который упрощаются участки: 4K с обзором 80° — вдвое
 /// крупнее.
@@ -960,10 +1145,7 @@ fn simplify_on() -> bool {
 }
 
 /// Допуск упрощённого участка, м, — полпикселя ([`crate::detail_lod::MAX_PX`]) при точке экрана
-/// `px` с самого близкого расстояния, с которого видна земля участка:
-/// - участок уровня выше нулевого не делится, пока камера не ближе `split` его сторон (`select`);
-///   десятая часть — запас на камеру высоко над землёй;
-/// - внутри старой карты дальняя земля видна только за куполом неба `dome` (ближе её отбрасывает
+/// `px` с самого близкого расстояния, с которого видна земля участка: [`nearest`], а внутри старой карты дальняя земля видна только за куполом неба `dome` (ближе её отбрасывает
 ///   шейдер, `far_hidden` в surface.wesl), так что там упрощается и нулевой уровень.
 ///
 /// `None` — не упрощать: нулевой уровень вне карты (камера бывает над ним вплотную).
@@ -971,8 +1153,7 @@ fn tolerance(k: Key, split: f32, dome: f32, px: f32) -> Option<f32> {
     if !simplify_on() {
         return None;
     }
-    let lod = if k.level > 0 { 0.9 * split * k.size() } else { 0.0 };
-    let near = if inside_map(k) { lod.max(dome - 3.0) } else { lod };
+    let near = if inside_map(k) { nearest(k, split).max(dome - 3.0) } else { nearest(k, split) };
     (near > 0.0).then(|| crate::detail_lod::MAX_PX * px * near)
 }
 
@@ -993,18 +1174,18 @@ fn halves([a, b, c]: Tri) -> [Tri; 2] {
 }
 
 /// Упрощённая сетка участка (номера узлов полной): ни одна точка не отходит от полной сетки больше
-/// чем на `e` м — ни на своём месте, ни сдвинувшись к сетке грубого участка.
+/// чем на допуск — ни на своём месте, ни сдвинувшись к сетке грубого участка.
 ///
-/// Участок делится на прямоугольные треугольники с катетом [`MAX_LEG`], и каждый — пополам, пока
+/// Участок делится на прямоугольные треугольники с самым длинным катетом, и каждый — пополам, пока
 /// не укладывается в допуск. Делятся сразу оба соседа по гипотенузе, поэтому узлов посреди чужой
 /// стороны (щелей) внутри участка нет. Край упрощается сам по себе: расхождение с соседним
 /// участком меньше точки экрана, и его закрывает юбка.
-fn simplify(g: &Heights, e: f32) -> Vec<u32> {
+fn simplify(g: &Heights, Simple { tol, leg }: Simple) -> Vec<u32> {
     let id = |p: IVec2| node(p.x as usize, p.y as usize);
     // Самые крупные треугольники: участок пополам и дальше до нужного катета.
     let s = CELLS as i32;
     let mut levels: Vec<Vec<Tri>> = vec![vec![[IVec2::ZERO, IVec2::splat(s), IVec2::new(s, 0)], [IVec2::splat(s), IVec2::ZERO, IVec2::new(0, s)]]];
-    while levels[0].len() < 2 * (CELLS / MAX_LEG) * (CELLS / MAX_LEG) {
+    while levels[0].len() < 2 * (CELLS / leg) * (CELLS / leg) {
         levels[0] = levels[0].iter().flat_map(|t| halves(*t)).collect();
     }
     // И мельче, до одной клетки.
@@ -1018,7 +1199,7 @@ fn simplify(g: &Heights, e: f32) -> Vec<u32> {
         for &t in tris {
             let m = (t[0] + t[1]) / 2;
             let deeper = !finest && halves(t).iter().any(|h| need[id((h[0] + h[1]) / 2)]);
-            if deeper || !fits(g, t, e) {
+            if deeper || !fits(g, t, tol) {
                 need[id(m)] = true;
             }
         }
@@ -1122,6 +1303,87 @@ mod tests {
         }
     }
 
+    /// Лист во весь экран (surface.wesl, `far_point`) ищет участок по тем же числам, по каким он
+    /// записан, и число клетки у каждого места и уровня своё.
+    #[test]
+    fn screen_finds_chunks() {
+        let src = include_str!("shaders/surface.wesl");
+        let value = |name: &str| {
+            let line = src.lines().find(|l| l.starts_with(&format!("const {name}:"))).unwrap_or_else(|| panic!("{name} в surface.wesl"));
+            line.split('=').nth(1).unwrap().trim().trim_end_matches(';').to_string()
+        };
+        assert_eq!(value("FAR_ORIGIN"), format!("vec2<f32>({:?}, {:?})", ORIGIN.x, ORIGIN.y));
+        assert_eq!(value("FAR_LEAF"), format!("{LEAF:?}"));
+        assert_eq!(value("FAR_CELLS"), format!("{:?}", CELLS as f32));
+        assert_eq!(value("FAR_TILE"), format!("{TILE}u"));
+        assert_eq!(value("FAR_TILES_SIDE"), format!("{TILES_SIDE}u"));
+        assert_eq!(value("FAR_ATLAS"), format!("{:?}", ATLAS as f32));
+        assert_eq!(value("FAR_TILE_BITS"), format!("{TILE_BITS}u"));
+        assert_eq!(value("FAR_BY_MESH"), format!("{CELL_BY_MESH:#x}u"));
+        assert_eq!(value("FAR_EMPTY"), format!("{CELL_EMPTY:#x}u"));
+        let level_bits: u32 = value("FAR_LEVEL_BITS").trim_end_matches('u').parse().unwrap();
+        assert_eq!(TILE_BITS + level_bits, 15);
+        for tile in [0, 1, TILES_SIDE * TILES_SIDE - 1] {
+            for level in 0..=LEVELS {
+                for by_mesh in [false, true] {
+                    let code = cell_code(tile, level, by_mesh);
+                    assert_ne!(code & CELL_EMPTY, CELL_EMPTY);
+                    assert_eq!((code as usize & ((1 << TILE_BITS) - 1), (code >> TILE_BITS) as u8 & 15, code & CELL_BY_MESH != 0), (tile, level, by_mesh));
+                }
+            }
+        }
+        // Клетка мира под любой точкой участка — среди тех, что он записал.
+        for k in [Key { level: 0, ix: 700, iz: 3 }, Key { level: 5, ix: 20, iz: 31 }] {
+            let side = 1 << k.level;
+            for t in [0.01, 0.5, 0.99] {
+                let cell = ((k.min() + Vec2::splat(k.size() * t) - ORIGIN) / LEAF).floor().as_ivec2();
+                assert!((k.ix * side..(k.ix + 1) * side).contains(&cell.x) && (k.iz * side..(k.iz + 1) * side).contains(&cell.y));
+            }
+        }
+    }
+
+    /// Глубины хватает, чтобы найти по ней место на земле: туда (far_depth.wesl) и обратно
+    /// (`far_point`) в тех же числах точка уходит не дальше `FAR_BLUR` расстояния.
+    #[test]
+    fn depth_keeps_place() {
+        let (near, ln) = (0.1f32, |s0: f32| (52800.0 / s0).max(2.0).ln());
+        for dome in [180.0f32, 405.0, 900.0] {
+            let s0 = dome * crate::graphics::FAR_LAYER.0;
+            let step = dome * (crate::graphics::FAR_LAYER.1 - crate::graphics::FAR_LAYER.0) / ln(s0);
+            for i in 0..4000 {
+                let d = s0 * (50000.0 / s0).powf(i as f32 / 4000.0);
+                // Косой луч: длиннее своей глубины вдоль взгляда.
+                let slant = 1.0 + i as f32 % 97.0 / 97.0;
+                let depth = near / (d / slant) * d / (s0 + step * (d / s0).ln());
+                let r = near / depth * slant;
+                let back = s0 * ((r.max(s0) - s0) / step).exp();
+                assert!((back / d - 1.0).abs() < 0.0007, "купол {dome}: {d} м вернулись как {back}");
+            }
+        }
+    }
+
+    /// Участок, который красит лист во весь экран, виден только за куполом неба: ближе лист его не
+    /// закрасит. Ближе купола его точки прячет своя земля карты (`far_hidden` в far_land.wesl).
+    #[test]
+    fn screen_chunks_stay_behind_dome() {
+        let (dome, rect) = (405.0, map_rect());
+        let mut both = [0usize; 2];
+        for eye in [Vec3::new(0.0, 30.0, 0.0), Vec3::new(-870.0, 8.0, 400.0), Vec3::new(880.0, 60.0, 2950.0), Vec3::new(3000.0, 700.0, 6000.0)] {
+            let mut keys = Vec::new();
+            select(eye, dome, (FAR_RADIUS, SPLIT), &mut keys);
+            for k in keys {
+                let by_screen = beyond_dome(k, Vec2::new(eye.x, eye.z), dome, 6.0);
+                both[usize::from(by_screen)] += 1;
+                for v in 0..TILE * TILE * usize::from(by_screen) {
+                    let q = k.min() + Vec2::new((v % TILE) as f32, (v / TILE) as f32) * k.spacing();
+                    let hidden = q.x > rect.x + 3.0 && q.x < rect.y - 3.0 && q.y > rect.z + 3.0 && q.y < rect.w - 3.0;
+                    assert!(hidden || q.distance(Vec2::new(eye.x, eye.z)) > dome + 5.0, "{k:?} из {eye}: {q}");
+                }
+            }
+        }
+        assert!(both[0] > 10 && both[1] > 500, "красят себя сами и листом: {both:?}");
+    }
+
     /// Взгляд вниз с высоты не теряет участков по углам кадра и за спиной.
     #[test]
     fn looking_down_keeps_chunks_behind() {
@@ -1141,7 +1403,7 @@ mod tests {
     #[test]
     fn chunk_is_finite() {
         for k in [Key { level: 0, ix: 512, iz: 520 }, Key { level: 4, ix: 33, iz: 34 }, Key { level: 9, ix: 1, iz: 1 }] {
-            let c = chunk(k, 7, SPLIT, tolerance(k, SPLIT, DOME, PX_720));
+            let c = chunk(k, 7, SPLIT, Simple::new(k, SPLIT, DOME, PX_720, true));
             let Some(VertexAttributeValues::Float32x3(p)) = c.mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
             assert!(p.iter().all(|v| v.iter().all(|c| c.is_finite())));
             assert_eq!((c.maps.normal.len(), c.maps.data.len()), (TILE * TILE * 4, TILE * TILE * 4));
@@ -1268,15 +1530,17 @@ mod tests {
         for (n, k) in keys.into_iter().enumerate() {
             let (_, g) = heights(k);
             assert_eq!(deviation(&g, &g.full()), Some(0.0));
-            for px in [PX_MIN, PX_720] {
-                let e = tolerance(k, SPLIT, DOME, px).unwrap_or_else(|| panic!("{k:?} не упрощается"));
-                let idx = simplify(&g, e);
+            for (px, screen) in [(PX_MIN, false), (PX_720, false), (PX_720, true)] {
+                let simple = Simple::new(k, SPLIT, DOME, px, screen).unwrap_or_else(|| panic!("{k:?} не упрощается"));
+                assert_eq!(simple.leg, if screen { CELLS } else { MAX_LEG });
+                let (e, idx) = (simple.tol, simplify(&g, simple));
                 let worst = deviation(&g, &idx).unwrap_or_else(|| panic!("{k:?}: дыра"));
                 assert!(worst <= e * 1.001 + 1e-3, "{k:?}: отходит на {worst} м при допуске {e}");
                 assert!(no_t_junctions(&idx), "{k:?}: Т-стык");
                 assert!(idx.len() <= CELLS * CELLS * 6);
                 // Открытое море — ровное.
-                assert!(n > 0 || idx.len() / 3 == 2 * (CELLS / MAX_LEG) * (CELLS / MAX_LEG), "{} треугольников", idx.len() / 3);
+                let side = CELLS / simple.leg;
+                assert!(n > 0 || idx.len() / 3 == 2 * side * side, "{} треугольников", idx.len() / 3);
             }
         }
         // Проверка отличает грубую замену от точной: два треугольника на участок со склонами.
@@ -1293,7 +1557,7 @@ mod tests {
     #[test]
     fn skirt_faces_outwards() {
         let k = key_at(3, 2000.0, 9000.0);
-        let m = chunk(k, 0, SPLIT, tolerance(k, SPLIT, DOME, PX_720)).mesh;
+        let m = chunk(k, 0, SPLIT, Simple::new(k, SPLIT, DOME, PX_720, true)).mesh;
         let Some(VertexAttributeValues::Float32x3(p)) = m.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
         let Some(Indices::U32(idx)) = m.indices() else { panic!() };
         let edge = k.size() * 0.5;
@@ -1314,8 +1578,8 @@ mod tests {
         assert!(sides.iter().all(|s| (s / whole - 1.0).abs() < 0.01), "{sides:?} из {whole}");
     }
 
-    /// Сколько треугольников дальней земли в кадре нескольких мест (как в замерах) без упрощения и с
-    /// ним, на экранах 720p и 1080p.
+    /// Сколько треугольников дальней земли в кадре нескольких мест (как в замерах) на экране 720p: без
+    /// упрощения, у участков, которые красят себя сами, и у тех, которые красит лист во весь экран.
     /// `cargo test --release far_overview_stats -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -1335,8 +1599,8 @@ mod tests {
             let frustum = bevy::camera::CameraProjection::compute_frustum(&proj, &GlobalTransform::from(cam));
             let mut keys = Vec::new();
             select(eye, dome, (FAR_RADIUS, SPLIT), &mut keys);
-            let count = |k: Key, tol: Option<f32>| {
-                let m = chunk(k, 0, SPLIT, tol).mesh;
+            let count = |k: Key, simple: Option<Simple>| {
+                let m = chunk(k, 0, SPLIT, simple).mesh;
                 (m.indices().unwrap().len() / 3, height_span(&m))
             };
             let mut shown = 0;
@@ -1349,11 +1613,11 @@ mod tests {
                 shown += 1;
                 let row = &mut by_level[k.level as usize];
                 row[0] += full;
-                row[1] += count(k, tolerance(k, SPLIT, dome, pixel_step(PX_720))).0;
-                row[2] += count(k, tolerance(k, SPLIT, dome, pixel_step(PX_720 / 1.5))).0;
+                row[1] += count(k, Simple::new(k, SPLIT, dome, pixel_step(PX_720), false)).0;
+                row[2] += count(k, Simple::new(k, SPLIT, dome, pixel_step(PX_720), true)).0;
             }
             let sum = by_level.iter().fold([0; 3], |a, r| std::array::from_fn(|i| a[i] + r[i]));
-            println!("{name}, купол {dome}: участков {shown}, треугольников {} → {} (720p), {} (1080p)", sum[0], sum[1], sum[2]);
+            println!("{name}, купол {dome}: участков {shown}, треугольников {} → {}, лист {}", sum[0], sum[1], sum[2]);
             for (l, r) in by_level.iter().enumerate().filter(|(_, r)| r[0] > 0) {
                 println!("  уровень {l}: {} → {}, {}", r[0], r[1], r[2]);
             }
@@ -1364,7 +1628,7 @@ mod tests {
         for simple in [false, true] {
             let t = std::time::Instant::now();
             for &k in &keys {
-                std::hint::black_box(chunk(k, 0, SPLIT, tolerance(k, SPLIT, 405.0, PX_720).filter(|_| simple)));
+                std::hint::black_box(chunk(k, 0, SPLIT, Simple::new(k, SPLIT, 405.0, PX_720, true).filter(|_| simple)));
             }
             println!("постройка {} участков, упрощение {simple}: {:.2} с", keys.len(), t.elapsed().as_secs_f32());
         }

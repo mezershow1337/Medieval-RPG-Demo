@@ -650,7 +650,7 @@ fn apply_smoke(settings: Res<Settings>, mut smoke: Query<&mut Visibility, With<M
 }
 
 /// Море: на простом качестве — только крупные волны и без пены по глубине.
-fn apply_water(settings: Res<Settings>, mut mats: ResMut<Assets<crate::sky::WaterMaterial>>, added: Query<(), Added<MeshMaterial3d<crate::sky::WaterMaterial>>>) {
+fn apply_water(settings: Res<Settings>, mut mats: ResMut<Assets<crate::sky::WaterMaterial>>, mut surfaces: ResMut<Assets<crate::graphics::SurfaceMaterial>>, added: Query<(), Added<MeshMaterial3d<crate::sky::WaterMaterial>>>) {
     if !settings.is_changed() && added.is_empty() {
         return;
     }
@@ -661,6 +661,7 @@ fn apply_water(settings: Res<Settings>, mut mats: ResMut<Assets<crate::sky::Wate
         // Полная вода — с преломлением и отражениями города (копия кадра), простая — прозрачный слой.
         m.base = crate::sky::water_base(!simple);
     }
+    crate::graphics::set_thick_sea(!simple, &mut surfaces);
 }
 
 /// Отмечает меши, которые прошли через [`detail_ranges`]. `small` — мелочь (предметы, утварь,

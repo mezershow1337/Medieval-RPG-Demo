@@ -26,16 +26,19 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::MeshTag;
-use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin, PreparedMaterial};
 use bevy::prelude::*;
-use bevy::render::render_resource::AsBindGroup;
+use bevy::render::erased_render_asset::{ErasedRenderAssets, prepare_erased_assets};
+use bevy::render::render_resource::{AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState};
 use bevy::render::storage::ShaderBuffer;
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use bevy::shader::ShaderRef;
 
-use crate::graphics::{SurfaceExt, SurfaceKey, SurfaceMaterial};
+use crate::graphics::{FarDraw, SurfaceExt, SurfaceKey, SurfaceMaterial};
 
 /// Материал, которым рисуются поверхности одного вида.
 pub type SurfaceDrawMaterial = ExtendedMaterial<StandardMaterial, SurfaceDraw>;
@@ -66,6 +69,8 @@ pub struct SurfaceDraw {
     pub far_normal: Option<Handle<Image>>,
     #[texture(110)]
     pub far_data: Option<Handle<Image>>,
+    #[texture(112)]
+    pub far_cells: Option<Handle<Image>>,
     /// Карта дорог и дальняя земля — как в `SurfaceExt` (`struct SurfaceShared` в шейдерах).
     #[uniform(107)]
     pub road_a: Vec4,
@@ -113,10 +118,33 @@ impl MaterialExtension for SurfaceDraw {
         _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         key: bevy::pbr::MaterialExtensionKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
-        // Только основной проход: в предпроходе и тенях фрагментный шейдер свой, Bevy.
-        if let Some(fragment) = descriptor.fragment.as_mut()
-            && !fragment.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE"))
+        let prepass = descriptor.vertex.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE"));
+        if prepass {
+            // Глубину дальней земли, которую красит лист во весь экран, считает свой шейдер. Без
+            // цели (тени) фрагментного шейдера нет, и она — как у остальных поверхностей.
+            if key.bind_group_data.surface.far_draw == FarDraw::Depth
+                && let (Some(fragment), Some(shaders)) = (descriptor.fragment.as_mut(), FAR_SHADERS.get())
+                && !fragment.targets.is_empty()
+            {
+                fragment.shader = shaders.depth.clone();
+                descriptor.vertex.shader_defs.push("FAR_DEPTH".into());
+            }
+            return Ok(());
+        }
+        // Основной проход: в предпроходе и тенях фрагментный шейдер свой, Bevy.
+        if key.bind_group_data.surface.far_draw == FarDraw::Screen
+            && let Some(shaders) = FAR_SHADERS.get()
         {
+            descriptor.vertex.shader = shaders.screen.clone();
+            descriptor.primitive.cull_mode = None;
+            if let Some(depth) = descriptor.depth_stencil.as_mut() {
+                depth.depth_write_enabled = Some(false);
+            }
+            if let Some(target) = descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()).and_then(|t| t.as_mut()) {
+                target.blend = Some(UNDER);
+            }
+        }
+        if let Some(fragment) = descriptor.fragment.as_mut() {
             fragment.shader_defs.extend(key.bind_group_data.surface.shader_defs());
             if key.bind_group_data.row_base {
                 fragment.shader_defs.push("SURF_ROW_BASE".into());
@@ -129,6 +157,58 @@ impl MaterialExtension for SurfaceDraw {
             }
         }
         Ok(())
+    }
+}
+
+/// Смешивание листа дальней земли: он ложится под то, что уже нарисовано (кадр очищается с нулевой
+/// прозрачностью, `graphics::clear_color`, а всё непрозрачное пишет единицу). У самого купола неба
+/// дом или дерево может стоять на глубине слоя, и по одной глубине лист принял бы их за горы.
+const UNDER: BlendState = BlendState {
+    color: BlendComponent { src_factor: BlendFactor::OneMinusDstAlpha, dst_factor: BlendFactor::DstAlpha, operation: BlendOperation::Add },
+    alpha: BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::Zero, operation: BlendOperation::Add },
+};
+
+/// Шейдеры дальней земли, которую красит лист во весь экран ([`FarDraw`]).
+struct FarShaders {
+    /// Точная глубина участка (far_depth.wesl).
+    depth: Handle<Shader>,
+    /// Вершины листа (far_screen.wesl).
+    screen: Handle<Shader>,
+}
+
+static FAR_SHADERS: OnceLock<FarShaders> = OnceLock::new();
+
+/// Материалы видов, которые рисуются не во всех проходах ([`FarDraw`]).
+#[derive(Resource, Default)]
+struct PartialDraws(Vec<(AssetId<SurfaceDrawMaterial>, FarDraw)>);
+
+fn extract_partial(table: Extract<Res<SurfaceTable>>, mut partial: ResMut<PartialDraws>) {
+    if partial.0.len() != table.partial.len() {
+        partial.0.clone_from(&table.partial);
+    }
+}
+
+/// Участкам, которые оставляют только глубину, основной проход не нужен, а листу — предпроход и
+/// тени: Bevy не ставит меш в проход, для которого у материала нет конвейера.
+fn drop_passes(partial: Res<PartialDraws>, mut prepared: ResMut<ErasedRenderAssets<PreparedMaterial>>) {
+    for (id, far_draw) in &partial.0 {
+        let Some(material) = prepared.get_mut(id.untyped()) else { continue };
+        let done = match far_draw {
+            FarDraw::Mesh => true,
+            FarDraw::Depth => material.properties.base_specialize.is_none(),
+            FarDraw::Screen => !material.properties.prepass_enabled,
+        };
+        if done {
+            continue;
+        }
+        // Материал только что подготовлен, и других ссылок на его свойства ещё нет.
+        let Some(properties) = Arc::get_mut(&mut material.properties) else { continue };
+        if *far_draw == FarDraw::Depth {
+            properties.base_specialize = None;
+        } else {
+            properties.prepass_enabled = false;
+            properties.shadows_enabled = false;
+        }
     }
 }
 
@@ -209,7 +289,7 @@ fn shared_base(m: &SurfaceMaterial) -> StandardMaterial {
 fn group_key(m: &SurfaceMaterial) -> String {
     let e = &m.extension;
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         SurfaceKey::from(e),
         base_in_row(m),
         shared_base(m),
@@ -219,6 +299,7 @@ fn group_key(m: &SurfaceMaterial) -> String {
         e.road_index,
         e.far_normal,
         e.far_data,
+        e.far_cells,
         e.road_a.to_array(),
         e.road_b.to_array(),
         e.far.to_array(),
@@ -239,6 +320,8 @@ pub struct SurfaceTable {
     free: Vec<u32>,
     slots: HashMap<AssetId<SurfaceMaterial>, Slot>,
     groups: HashMap<String, Handle<SurfaceDrawMaterial>>,
+    /// Материалы видов дальней земли, которые рисуются не во всех проходах.
+    partial: Vec<(AssetId<SurfaceDrawMaterial>, FarDraw)>,
     /// Сколько строк в буфере сейчас (кратно [`CHUNK`]).
     capacity: usize,
     dirty: bool,
@@ -249,7 +332,7 @@ pub struct SurfaceTable {
 impl FromWorld for SurfaceTable {
     fn from_world(world: &mut World) -> Self {
         let buffer = world.resource_mut::<Assets<ShaderBuffer>>().add(table_buffer(&[], CHUNK));
-        SurfaceTable { buffer, rows: Vec::new(), free: Vec::new(), slots: HashMap::new(), groups: HashMap::new(), capacity: CHUNK, dirty: false, regroup: false }
+        SurfaceTable { buffer, rows: Vec::new(), free: Vec::new(), slots: HashMap::new(), groups: HashMap::new(), partial: Vec::new(), capacity: CHUNK, dirty: false, regroup: false }
     }
 }
 
@@ -283,6 +366,7 @@ impl SurfaceTable {
                 road_index: e.road_index.clone(),
                 far_normal: e.far_normal.clone(),
                 far_data: e.far_data.clone(),
+                far_cells: e.far_cells.clone(),
                 road_a: e.road_a,
                 road_b: e.road_b,
                 far: e.far,
@@ -291,6 +375,9 @@ impl SurfaceTable {
                 noise,
             },
         });
+        if e.far_draw != FarDraw::Mesh {
+            self.partial.push((draw.id(), e.far_draw));
+        }
         self.groups.insert(key, draw.clone());
         draw
     }
@@ -356,6 +443,13 @@ impl Plugin for SurfaceTablePlugin {
             .add_plugins(MaterialPlugin::<SurfaceDrawMaterial>::default())
             .init_resource::<SurfaceTable>()
             .add_systems(Last, (follow_materials, assign_entities, upload_table).chain());
+        let load = |name: &str| app.world().resource::<AssetServer>().load(format!("embedded://medieval_rpg/shaders/{name}"));
+        let _ = FAR_SHADERS.set(FarShaders { depth: load("far_depth.wesl"), screen: load("far_screen.wesl") });
+        let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
+        render
+            .init_resource::<PartialDraws>()
+            .add_systems(ExtractSchedule, extract_partial)
+            .add_systems(Render, drop_passes.in_set(RenderSystems::PrepareAssets).after(prepare_erased_assets::<MeshMaterial3d<SurfaceDrawMaterial>>));
     }
 
     fn finish(&self, app: &mut App) {
@@ -489,6 +583,8 @@ mod tests {
         assert_eq!(shared, "struct SurfaceShared {\nroad_a: vec4<f32>,\nroad_b: vec4<f32>,\nfar: vec4<f32>,\nfar_rect: vec4<f32>,");
         assert_eq!(shared, body(include_str!("shaders/surface_vertex.wesl"), "SurfaceShared"), "surface_vertex.wesl");
         assert_eq!(shared, body(include_str!("shaders/surface_prepass_vertex.wesl"), "SurfaceShared"), "surface_prepass_vertex.wesl");
+        assert_eq!(shared, body(include_str!("shaders/far_depth.wesl"), "SurfaceShared"), "far_depth.wesl");
+        assert_eq!(shared, body(include_str!("shaders/far_screen.wesl"), "SurfaceShared"), "far_screen.wesl");
     }
 
     /// Материалы, отличающиеся только числами, рисуются одним материалом вида; цвет,

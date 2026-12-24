@@ -31,6 +31,7 @@ mod detail_lod;
 mod gpu;
 mod loading;
 mod far_terrain;
+mod cascade_turns;
 mod fast_cascades;
 mod fast_views;
 mod highland_flora;

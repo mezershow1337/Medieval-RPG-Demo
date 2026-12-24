@@ -23,10 +23,11 @@ var cloud_map_sampler: sampler;
 
 // origin: xyz — откуда снята карта облаков, w — 1, если карта готова (0 — облака плоские);
 // drift: xy — на сколько метров ветер унёс облака с момента снимка, z — 1, если готова
-// панорама гор.
+// панорама гор; wind: xy — ветер, м/с, z — время, для которого посчитан drift.xy.
 struct CloudDome {
     origin: vec4<f32>,
     drift: vec4<f32>,
+    wind: vec4<f32>,
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(3)
 var<uniform> cloud_dome: CloudDome;
@@ -40,6 +41,13 @@ var mountain_map_sampler: sampler;
 // то, что видно с земли).
 const CLOUD_REF_Y: f32 = 1500.0;
 
+// Сколько ветер унёс облака к этому кадру (время шейдеров идёт по кругу в час).
+fn cloud_drift() -> vec3<f32> {
+    let dt = globals.time - cloud_dome.wind.z;
+    let d = cloud_dome.drift.xy + cloud_dome.wind.xy * select(dt, dt + 3600.0, dt < -1800.0);
+    return vec3<f32>(d.x, 0.0, d.y);
+}
+
 // Объёмные кучевые из карты: rgb — свет облаков (уже умноженный на непрозрачность), a —
 // непрозрачность.
 fn volumetric_clouds(dir: vec3<f32>) -> vec4<f32> {
@@ -48,7 +56,7 @@ fn volumetric_clouds(dir: vec3<f32>) -> vec4<f32> {
     }
     let cam = view.world_position;
     let t = (CLOUD_REF_Y - cam.y) / max(dir.y, 0.03);
-    let p = cam + dir * t + vec3<f32>(cloud_dome.drift.x, 0.0, cloud_dome.drift.y);
+    let p = cam + dir * t + cloud_drift();
     let uv = dome_uv(normalize(p - cloud_dome.origin.xyz));
     // Пять отсчётов крестом: мелкое зерно карты (случайный сдвиг шагов луча) сглаживается.
     let px = 0.7 / vec2<f32>(textureDimensions(cloud_map));

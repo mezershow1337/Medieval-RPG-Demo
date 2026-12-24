@@ -17,6 +17,9 @@ use bevy::render::render_resource::AsBindGroup;
 
 /// За сколько секунд панорама перерисовывается целиком (свет на горах меняется медленно).
 const CYCLE_SECS: f32 = 8.0;
+/// Полоска — не уже этой доли панорамы: столбцы копятся несколько кадров. Луч по горам долгий, и
+/// полоска в три столбца держала видеокарту почти столько же (0,45 мс), сколько широкая.
+const STRIP_PART: u32 = 128;
 
 /// Что читает шейдер панорамы.
 #[derive(AsBindGroup, Debug, Clone)]
@@ -54,6 +57,8 @@ pub struct MountainMap {
     size: UVec2,
     /// Сколько столбцов текущего круга уже отдано на отрисовку.
     col: u32,
+    /// Сколько столбцов накопилось с прошлой полоски.
+    due: f32,
     /// Панорама дорисована хотя бы раз.
     ready: bool,
     /// Откуда начат текущий круг (если игрок ушёл далеко — рисуем заново и быстро).
@@ -81,7 +86,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let image = images.add(img);
     let paint = MountainPaint { sky: SkyUniform::default(), view: Vec4::new(size.x as f32, size.y as f32, 0.0, 0.0), eye: MountainView::default() };
     commands.insert_resource(Strip::new(paint, image.clone()));
-    commands.insert_resource(MountainMap { image, size, col: 0, ready: false, from: Vec3::splat(f32::MAX) });
+    commands.insert_resource(MountainMap { image, size, col: 0, due: 0.0, ready: false, from: Vec3::splat(f32::MAX) });
 }
 
 fn drive(
@@ -119,7 +124,18 @@ fn drive(
         // Глаз — каждый кадр (столбцы, нарисованные в разных кадрах, сходятся на шагах игрока).
         strip.map.eye = view_from(eye, &settings);
         // Первую панораму рисуем быстро (небо ждёт), дальше — понемногу.
-        let cols = if map.ready { ((map.size.x as f32 * time.delta_secs() / CYCLE_SECS).ceil() as u32).clamp(1, map.size.x / 64) } else { map.size.x / 16 }.min(map.size.x - map.col);
+        map.due += map.size.x as f32 * time.delta_secs() / CYCLE_SECS;
+        let cols = if !map.ready {
+            map.size.x / 16
+        } else if map.due >= (map.size.x / STRIP_PART) as f32 {
+            (map.due as u32).min(map.size.x / 64)
+        } else {
+            0
+        }
+        .min(map.size.x - map.col);
+        if cols > 0 {
+            map.due = 0.0;
+        }
         strip.area = URect::new(map.col, 0, map.col + cols, map.size.y);
         map.col += cols;
     } else {
