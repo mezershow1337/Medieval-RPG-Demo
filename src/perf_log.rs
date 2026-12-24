@@ -1,7 +1,8 @@
 //! Замер, где теряются кадры: `perf.txt` рядом с exe. Включается флагом `--perf`
 //! («Замер FPS.bat» в папке игры) или `MRPG_PERF=1`. Раз в 5 с пишет строку:
 //!
-//! - FPS и время кадра (среднее и худшее);
+//! - FPS и время кадра (среднее и худшее), сколько кадров выбилось из ровного хода и на что ушёл
+//!   худший из них;
 //! - процессор, основной мир: сколько мс заняли PreUpdate, Update и PostUpdate (видимость,
 //!   трансформы), остальное кадра — выгрузка в мир отрисовки и ожидание;
 //! - процессор, мир отрисовки: подготовка, сортировка, запись команд;
@@ -22,7 +23,8 @@
 //! она и стоит (что бывает — см. `part_of`).
 
 use bevy::app::MainScheduleOrder;
-use bevy::diagnostic::{DiagnosticsStore, EntityCountDiagnosticsPlugin, FrameTimeDiagnosticsPlugin};
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::ecs::entity::Entities;
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
 use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d};
@@ -31,7 +33,7 @@ use bevy::pbr::{Shadow, Transmissive3d};
 use bevy::render::render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases};
 use bevy::render::renderer::{render_system, RenderGraph, RenderGraphSystems};
 use bevy::render::{Render, RenderApp, RenderSystems};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
 /// Включён ли замер.
@@ -51,19 +53,76 @@ struct AfterPostUpdate;
 /// Отметки времени (мкс от запуска) внутри кадра: основной мир и мир отрисовки.
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static MAIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static RENDER: [AtomicU64; RENDER_MARKS] = [const { AtomicU64::new(0) }; RENDER_MARKS];
-const RENDER_MARKS: usize = 6;
-const RENDER_NAMES: [&str; RENDER_MARKS - 1] = ["меши/виды", "очередь", "сортировка+подготовка", "запись команд", "уборка"];
+static RENDER: [AtomicU64; RENDER_PARTS + 1] = [const { AtomicU64::new(0) }; RENDER_PARTS + 1];
+const RENDER_PARTS: usize = 5;
+const RENDER_NAMES: [&str; RENDER_PARTS] = ["меши/виды", "очередь", "сортировка+подготовка", "запись команд", "уборка"];
 /// Главное в «записи команд» — `render_system`: запись проходов всех камер, отправка
 /// (`queue.submit`) и показ кадра (снимки экрана и present). Отметки: начало и конец записи
 /// проходов, конец отправки, конец `render_system`. Отметки выше стоят
 /// внутри наборов, которые в Bevy 0.20 упорядочены слабо, поэтому их границы примерные;
 /// эти — точные: упорядочены строго, но только с `render_system` и внутри него.
-static SUBMIT: [AtomicU64; SUBMIT_MARKS] = [const { AtomicU64::new(0) }; SUBMIT_MARKS];
-const SUBMIT_MARKS: usize = 4;
-const SUBMIT_NAMES: [&str; SUBMIT_MARKS - 1] = ["проходы", "отправка", "показ кадра"];
+static SUBMIT: [AtomicU64; SUBMIT_PARTS + 1] = [const { AtomicU64::new(0) }; SUBMIT_PARTS + 1];
+const SUBMIT_PARTS: usize = 3;
+const SUBMIT_NAMES: [&str; SUBMIT_PARTS] = ["проходы", "отправка", "показ кадра"];
 /// Последняя перепись вызовов рисования (мир отрисовки пишет, отчёт читает).
 static DRAWS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Пора переписать вызовы рисования: сразу после отчёта, пока кадры всё равно не в счёт.
+static WANT_DRAWS: AtomicBool = AtomicBool::new(true);
+
+/// Сколько ещё кадров не в счёт: отчёт и перепись вызовов сами стоят десятков миллисекунд, и
+/// их рывок попадает в кадр отчёта и (мир отрисовки отстаёт на кадр) в два следующих.
+static OWN_FRAMES: AtomicU8 = AtomicU8::new(0);
+
+/// В этом кадре замер делает свою долгую работу (отчёт, перепись мешей или памяти).
+pub fn own_work() {
+    if enabled() {
+        OWN_FRAMES.store(3, Ordering::Relaxed);
+    }
+}
+
+/// Прошлый кадр задержал сам замер — скорость игры по нему не судить.
+pub fn own_frame() -> bool {
+    OWN_FRAMES.load(Ordering::Relaxed) > 0
+}
+
+/// Кадры мира отрисовки за отчёт, мс: части `RENDER_NAMES`, потом `SUBMIT_NAMES`.
+struct RenderFrames {
+    count: u32,
+    sum: [f32; RENDER_PARTS + SUBMIT_PARTS],
+    longest: [f32; RENDER_PARTS + SUBMIT_PARTS],
+}
+
+impl RenderFrames {
+    const NONE: Self = Self { count: 0, sum: [0.0; _], longest: [0.0; _] };
+}
+
+static RENDER_FRAMES: std::sync::Mutex<RenderFrames> = std::sync::Mutex::new(RenderFrames::NONE);
+
+/// Сколько прошло (мс) между соседними отметками кадра.
+fn laps<const N: usize>(marks: &[AtomicU64]) -> [f32; N] {
+    std::array::from_fn(|i| {
+        let [a, b] = [i, i + 1].map(|i| marks[i].load(Ordering::Relaxed));
+        b.saturating_sub(a) as f32 / 1000.0
+    })
+}
+
+/// Конец кадра мира отрисовки: последняя отметка и его части — в отчёт.
+fn end_render() {
+    mark_render(RENDER_PARTS)();
+    if own_frame() {
+        return;
+    }
+    let mut frame = [0.0; RENDER_PARTS + SUBMIT_PARTS];
+    frame[..RENDER_PARTS].copy_from_slice(&laps::<RENDER_PARTS>(&RENDER));
+    frame[RENDER_PARTS..].copy_from_slice(&laps::<SUBMIT_PARTS>(&SUBMIT));
+    let whole = |f: &[f32]| f[..RENDER_PARTS].iter().sum::<f32>();
+    let mut all = RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    all.count += 1;
+    all.sum.iter_mut().zip(frame).for_each(|(s, v)| *s += v);
+    if whole(&frame) > whole(&all.longest) {
+        all.longest = frame;
+    }
+}
 
 /// Метки видеокарты в проходах (`MRPG_PERF_GPU=0` — без них).
 fn gpu_marks() -> bool {
@@ -133,7 +192,6 @@ impl Plugin for PerfLogPlugin {
         if gpu_marks() {
             app.add_plugins(bevy::render::diagnostic::RenderDiagnosticsPlugin);
         }
-        app.add_plugins(EntityCountDiagnosticsPlugin::default());
         app.init_schedule(AfterPreUpdate);
         app.init_schedule(AfterUpdate);
         app.init_schedule(AfterPostUpdate);
@@ -162,7 +220,7 @@ impl Plugin for PerfLogPlugin {
                     mark_render(2).in_set(RenderSystems::PhaseSort),
                     mark_render(3).in_set(RenderSystems::Render),
                     mark_render(4).in_set(RenderSystems::Cleanup),
-                    mark_render(5).in_set(RenderSystems::PostCleanup),
+                    end_render.in_set(RenderSystems::PostCleanup),
                     mark_submit(3).in_set(RenderSystems::Render).after(render_system),
                     count_draws.in_set(RenderSystems::Render).before(render_system),
                 ),
@@ -314,7 +372,7 @@ fn sorted_count<P: bevy::render::render_phase::SortedPhaseItem>(phases: &Option<
     phases.as_ref().map_or((0, 0), |p| (p.0.len(), p.0.values().map(|ph| ph.items.len()).sum()))
 }
 
-/// Раз в 5 с — перепись вызовов рисования (после сортировки, до записи проходов).
+/// Раз за отчёт — перепись вызовов рисования (после сортировки, до записи проходов).
 #[allow(clippy::too_many_arguments)]
 fn count_draws(
     opaque: Option<Res<ViewBinnedRenderPhases<Opaque3d>>>,
@@ -324,14 +382,10 @@ fn count_draws(
     shadow: Option<Res<ViewBinnedRenderPhases<Shadow>>>,
     transmissive: Option<Res<ViewSortedRenderPhases<Transmissive3d>>>,
     transparent: Option<Res<ViewSortedRenderPhases<Transparent3d>>>,
-    mut next: Local<Option<Instant>>,
 ) {
-    // В мире отрисовки нет `Time<Real>`: отсчёт по своим часам.
-    let now = Instant::now();
-    if next.is_some_and(|t| now < t) {
+    if !WANT_DRAWS.swap(false, Ordering::Relaxed) {
         return;
     }
-    *next = Some(now + std::time::Duration::from_secs(5));
     let mut out = String::from("  Вызовы рисования (видов/вызовов):");
     binned_census!(opaque, "основной", out);
     binned_census!(mask, "маска", out);
@@ -396,11 +450,13 @@ impl MaterialCensus<'_, '_> {
 #[derive(Default)]
 struct Acc {
     secs: f32,
-    frames: u32,
-    worst: f32,
+    /// Все кадры, мс.
+    times: Vec<f32>,
     main: [f32; 3],
-    render: [f32; RENDER_MARKS - 1],
-    submit: [f32; SUBMIT_MARKS - 1],
+    /// Части прошлого кадра мира: `delta_secs` — про него, а отметки уже про этот.
+    prev: [f32; 3],
+    /// Худший кадр, мс, и части мира в нём.
+    worst: (f32, [f32; 3]),
     header: bool,
     dumped: bool,
 }
@@ -413,6 +469,7 @@ fn path() -> Option<std::path::PathBuf> {
 fn write_report(
     time: Res<Time<Real>>,
     store: Res<DiagnosticsStore>,
+    all: &Entities,
     settings: Option<Res<crate::settings::Settings>>,
     clock: Option<Res<crate::world_clock::WorldClock>>,
     meshes: Query<&ViewVisibility, With<Mesh3d>>,
@@ -424,31 +481,29 @@ fn write_report(
     parts: PartCensus,
     mut acc: Local<Acc>,
 ) {
-    let dt = time.delta_secs();
-    acc.secs += dt;
-    acc.frames += 1;
-    acc.worst = acc.worst.max(dt);
-    let m: Vec<u64> = MAIN.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    let ms = |a: u64, b: u64| if b >= a { (b - a) as f32 / 1000.0 } else { 0.0 };
-    acc.main[0] += ms(m[0], m[1]);
-    acc.main[1] += ms(m[1], m[2]);
-    acc.main[2] += ms(m[2], m[3]);
-    let r: Vec<u64> = RENDER.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    for i in 0..RENDER_MARKS - 1 {
-        acc.render[i] += ms(r[i], r[i + 1]);
+    let prev = std::mem::replace(&mut acc.prev, laps(&MAIN));
+    if own_frame() {
+        OWN_FRAMES.fetch_sub(1, Ordering::Relaxed);
+        return;
     }
-    let sub: Vec<u64> = SUBMIT.iter().map(|a| a.load(Ordering::Relaxed)).collect();
-    for i in 0..SUBMIT_MARKS - 1 {
-        acc.submit[i] += ms(sub[i], sub[i + 1]);
+    let ms = time.delta_secs() * 1000.0;
+    if ms > acc.worst.0 {
+        acc.worst = (ms, prev);
     }
+    acc.secs += time.delta_secs();
+    acc.times.push(ms);
+    acc.main.iter_mut().zip(prev).for_each(|(s, v)| *s += v);
     if acc.secs < 5.0 {
         return;
     }
-    let n = acc.frames.max(1) as f32;
+    let render = std::mem::replace(&mut *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()), RenderFrames::NONE);
+    let render_mean = render.sum.map(|v| v / render.count.max(1) as f32);
+    acc.times.sort_by(f32::total_cmp);
+    let n = acc.times.len() as f32;
     let mut out = String::new();
     if !acc.header {
         acc.header = true;
-        let s = settings.as_deref().map_or_else(String::new, |s| format!("тени {}, эффекты {}, дальность {}, вода {}, текстуры {}, масштаб {}%", s.shadows, s.effects, s.draw_distance, s.water, s.textures, s.render_scale));
+        let s = settings.as_deref().map_or_else(String::new, |s| format!("тени {}, эффекты {}, дальность {}, вода {}, текстуры {}, масштаб {}%", s.shadows, s.effects, s.draw_distance, s.water, s.textures, crate::settings::render_scale(s)));
         out += &format!("=== Замер FPS — {s}\n");
     }
     if !acc.dumped && time.elapsed_secs() > 60.0 {
@@ -473,7 +528,7 @@ fn write_report(
     let (vis_meshes, all_meshes) = (meshes.iter().filter(|v| v.get()).count(), meshes.iter().count());
     let lit: Vec<_> = lights.iter().filter(|(_, v)| v.get()).collect();
     let shadowed = lit.iter().filter(|(l, _)| l.shadow_maps_enabled).count();
-    let entities = store.get(&EntityCountDiagnosticsPlugin::ENTITY_COUNT).and_then(|d| d.value()).unwrap_or(0.0);
+    let entities = all.count_spawned();
     let hour = clock.map_or(0.0, |c| c.hour());
     let at = crate::graphics::active_camera(&cams).map(|t| t.translation()).unwrap_or_default();
     out += &format!(
@@ -481,23 +536,37 @@ fn write_report(
         time.elapsed_secs(),
         n / acc.secs,
         acc.secs * 1000.0 / n,
-        acc.worst * 1000.0,
+        acc.worst.0,
         hour,
         at.x,
         at.y,
         at.z
     );
+    // Ровность: редкие долгие кадры видны глазу рывком, хотя среднего почти не меняют.
+    let longer = |ms: f32| acc.times.iter().filter(|t| **t > ms).count();
+    out += &format!(
+        "  Ровность: 99 % кадров короче {:.1} мс, дольше 16.7 мс — {}, дольше 33 мс — {} из {n:.0}.",
+        acc.times[((n - 1.0) * 0.99) as usize],
+        longer(16.7),
+        longer(33.4)
+    );
+    let (worst, [a, b, c]) = acc.worst;
+    out += &format!("  Худший кадр {worst:.1} мс: PreUpdate {a:.1}  Update {b:.1}  PostUpdate {c:.1}  остальное {:.1}.  Самый долгий кадр отрисовки:", worst - a - b - c);
+    for (name, v) in RENDER_NAMES.iter().chain(&SUBMIT_NAMES).zip(render.longest) {
+        out += &format!("  {name} {v:.1}");
+    }
+    out += " мс\n";
     out += &format!("  ЦП мир: PreUpdate {:.1}  Update {:.1}  PostUpdate {:.1} мс\n", acc.main[0] / n, acc.main[1] / n, acc.main[2] / n);
     out += "  ЦП отрисовка:";
-    for (name, v) in RENDER_NAMES.iter().zip(acc.render) {
-        out += &format!("  {name} {:.1}", v / n);
+    for (name, v) in RENDER_NAMES.iter().zip(&render_mean) {
+        out += &format!("  {name} {v:.1}");
     }
     out += " мс\n";
     // Долгий показ кадра — процессор ждёт видеокарту (упор в неё); долгие проходы или
     // отправка — работа процессора.
     out += "  Отрисовка по частям:";
-    for (name, v) in SUBMIT_NAMES.iter().zip(acc.submit) {
-        out += &format!("  {name} {:.1}", v / n);
+    for (name, v) in SUBMIT_NAMES.iter().zip(&render_mean[RENDER_PARTS..]) {
+        out += &format!("  {name} {v:.1}");
     }
     out += " мс\n";
     // Проходы видеокарты: верхний уровень (без вложенных), дорогие первыми.
@@ -560,5 +629,7 @@ fn write_report(
     }
     let (header, dumped) = (acc.header, acc.dumped);
     *acc = Acc { header, dumped, ..default() };
+    own_work();
+    WANT_DRAWS.store(true, Ordering::Relaxed);
 }
 

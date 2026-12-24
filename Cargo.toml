@@ -20,6 +20,9 @@ twox-hash = { version = "2", default-features = false, features = ["std", "xxhas
 # Упрощённые копии дальней мелочи уровня (level/geom.rs): схлопывание рёбер по квадрикам
 # (meshoptimizer, собирается из исходников C++ самим крейтом).
 meshopt = "0.7"
+# Распределитель памяти (alloc_stats.rs): игра просит и отдаёт память десятки тысяч раз за кадр из
+# всех потоков сразу, системная куча Windows на этом медленнее.
+mimalloc = { version = "0.1.52", default-features = false }
 
 # Системный буфер обмена (Ctrl+V адреса в меню). Только Windows: в Linux он тянет wayland-библиотеки.
 [features]
@@ -47,7 +50,12 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# Bevy с правкой: группы мешей грузятся в видеокарту, только когда изменились
-# (vendor/README.md). При смене версии Bevy правку надо перенести или убрать.
+# Bevy и wgpu с правками для скорости (vendor/README.md): меньше записей и вызовов для видеокарты,
+# мелкие системы идут без раздачи по потокам, текстуры не проверяются заново при каждом вызове,
+# скелет человека считается один раз на все его части. При смене версии Bevy правки надо перенести
+# или убрать.
 [patch.crates-io]
+bevy_ecs = { path = "vendor/bevy_ecs" }
+bevy_pbr = { path = "vendor/bevy_pbr" }
 bevy_render = { path = "vendor/bevy_render" }
+wgpu-core = { path = "vendor/wgpu-core" }

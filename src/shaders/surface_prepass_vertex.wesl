@@ -126,8 +126,13 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
         // картой и полосы у его края: там основной проход часть точек отбрасывает, и своей глубиной
         // они закрыли бы землю самой карты и горы за ней (на гребне холма светила бы дыра). Такие
         // узлы стоят за куполом неба: точке, которую основной проход красит, они не мешают.
+        // А где глубину считает сам фрагментный шейдер (far_depth.wesl), нужно только место узла.
         let near_hidden = far_hidden(node.world, node.d, -(12.0 * cell + 3.0), surface.far, surface.far_rect);
-        if view.clip_from_view[3][3] != 0.0 {
+        var in_place = view.clip_from_view[3][3] != 0.0;
+@if(FAR_DEPTH) {
+        in_place = true;
+}
+        if in_place {
             out.position = position_world_to_clip(node.world);
         } else if near_hidden {
             out.position = position_world_to_clip(node.world);

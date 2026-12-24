@@ -638,8 +638,7 @@ fn drive_residents(
         let anchor = town.and_then(|t| t.residents.get(i)).map(|x| (x.pos, x.yaw));
         let s = plans
             .as_ref()
-            .and_then(|p| p.people.get(i))
-            .and_then(|plan| fright.state(plan, i, now))
+            .and_then(|plans| fright.state_now(plans, i, now))
             .unwrap_or_else(|| {
                 // План ещё не готов: стоит дома за своим делом, как раньше.
                 let (pos, yaw) = anchor.unwrap_or((tf.translation, gait.yaw));

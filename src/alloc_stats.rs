@@ -1,4 +1,8 @@
-//! Учёт кучи Rust: сколько байт сейчас выделено и какими кусками. Нужен, чтобы по отчёту
+//! Куча игры: память выдаёт mimalloc, а не система. За кадр игра просит и отдаёт память десятки
+//! тысяч раз из всех потоков сразу; у mimalloc у каждого потока свой запас, и потоки друг друга не
+//! ждут.
+//!
+//! И учёт кучи: сколько байт сейчас выделено и какими кусками. Нужен, чтобы по отчёту
 //! (`vram_report.rs`) отличить, чья это оперативная память: если частная память процесса
 //! намного больше живой кучи, её держит не игра, а драйвер видеокарты или система.
 //!
@@ -6,10 +10,13 @@
 //! одну проверку флага на выделение. Счётчики разнесены по потокам (по адресу стека), чтобы
 //! потоки не толкались на одной строке кэша.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use mimalloc::MiMalloc;
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 pub struct CountingAlloc;
+
+const HEAP: MiMalloc = MiMalloc;
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -62,11 +69,11 @@ fn note(size: usize, sign: i64) {
     }
 }
 
-// SAFETY: всё делает системный распределитель, здесь только счётчики.
+// SAFETY: всё делает mimalloc, здесь только счётчики.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: те же требования, что у вызывающего.
-        let p = unsafe { System.alloc(layout) };
+        let p = unsafe { HEAP.alloc(layout) };
         if !p.is_null() {
             note(layout.size(), 1);
         }
@@ -75,7 +82,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: те же требования, что у вызывающего.
-        let p = unsafe { System.alloc_zeroed(layout) };
+        let p = unsafe { HEAP.alloc_zeroed(layout) };
         if !p.is_null() {
             note(layout.size(), 1);
         }
@@ -84,13 +91,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: указатель выделен этим же распределителем с этим `layout`.
-        unsafe { System.dealloc(ptr, layout) };
+        unsafe { HEAP.dealloc(ptr, layout) };
         note(layout.size(), -1);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: те же требования, что у вызывающего.
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
+        let p = unsafe { HEAP.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             note(layout.size(), -1);
             note(new_size, 1);

@@ -17,6 +17,7 @@ use bevy::post_process::effect_stack::Vignette;
 use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
 pub use crate::sky::{SkyMaterial, SkyUniform};
 use bevy::shader::ShaderRef;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Направление на солнце в замке (закатное солнце с запада-юго-запада).
 pub const SUN_DIR: Vec3 = Vec3::new(-0.78, 0.42, 0.40);
@@ -399,6 +400,8 @@ impl Plugin for GraphicsPlugin {
         embedded_asset!(app, "shaders/surface.wesl");
         embedded_asset!(app, "shaders/surface_vertex.wesl");
         embedded_asset!(app, "shaders/surface_prepass_vertex.wesl");
+        embedded_asset!(app, "shaders/far_depth.wesl");
+        embedded_asset!(app, "shaders/far_screen.wesl");
         embedded_asset!(app, "shaders/glass.wesl");
         embedded_asset!(app, "shaders/flame.wesl");
         embedded_asset!(app, "shaders/sky.wesl");
@@ -408,6 +411,7 @@ impl Plugin for GraphicsPlugin {
         bevy::shader::load_shader_library!(app, "shaders/sky_common.wesl");
         // Узлы дальней земли — один код для предпрохода и основного прохода.
         bevy::shader::load_shader_library!(app, "shaders/far_land.wesl");
+        bevy::shader::load_shader_library!(app, "shaders/far_air.wesl");
         app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin));
         app.add_plugins((
             // Поверхности рисуются материалами видов с общей таблицей (`surface_table`).
@@ -491,8 +495,8 @@ pub struct SurfaceExt {
     #[uniform(100)]
     pub variant_inv: Vec4,
     /// Дальняя земля (`far_terrain.rs`): x — 0 обычная поверхность, 1 — вблизи (с фото),
-    /// 2 — вдали (без фото); y — радиус купола неба; z — откуда поджимать глубину; w — докуда
-    /// тянется земля.
+    /// 2 — вдали (без фото); y — радиус купола неба; z — сколько уровней с фото; w (у любой
+    /// земли) — 1, если дно на глубине закрывает вода ([`set_thick_sea`]).
     #[uniform(100)]
     pub far: Vec4,
     /// Прямоугольник старой карты (xmin, xmax, zmin, zmax): там ближе купола землю рисует карта.
@@ -517,11 +521,29 @@ pub struct SurfaceExt {
     pub far_normal: Option<Handle<Image>>,
     #[texture(110)]
     pub far_data: Option<Handle<Image>>,
+    /// Какой участок дальней земли где показан (для [`FarDraw::Screen`]).
+    #[texture(112)]
+    pub far_cells: Option<Handle<Image>>,
+    /// Кто красит дальнюю землю.
+    pub far_draw: FarDraw,
     /// Параметры карты дорог (`level::roads::RoadImages::params`).
     #[uniform(100)]
     pub road_a: Vec4,
     #[uniform(100)]
     pub road_b: Vec4,
+}
+
+/// Кто красит дальнюю землю (`far_terrain.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Reflect)]
+pub enum FarDraw {
+    /// Сам участок, как любой меш.
+    #[default]
+    Mesh,
+    /// Участок оставляет только глубину (в предпроходе), а красит его лист [`FarDraw::Screen`].
+    Depth,
+    /// Лист во весь экран: раз на точку экрана, по глубине и картам участков (`far_point` в
+    /// surface.wesl).
+    Screen,
 }
 
 /// Какая ветка surface.wesl нужна материалу: шейдер собирается отдельным вариантом на каждую
@@ -535,6 +557,8 @@ pub struct SurfaceKey {
     pub kind: SurfaceKind,
     /// Дальняя земля (`far.x` > 0,5): её свет, дымка и обрезка под старой картой.
     pub far: bool,
+    /// Кто её красит.
+    pub far_draw: FarDraw,
 }
 
 /// Узоры по развёртке (`uv_kind` в surface.wesl).
@@ -577,7 +601,7 @@ impl From<&SurfaceExt> for SurfaceKey {
         } else {
             SurfaceKind::FarPlain
         };
-        SurfaceKey { kind, far: far > 0.5 }
+        SurfaceKey { kind, far: far > 0.5, far_draw: m.far_draw }
     }
 }
 
@@ -595,6 +619,9 @@ impl SurfaceKey {
         let mut defs = vec!["SURF_SPLIT".into(), kind.into()];
         if self.far {
             defs.push("SURF_FARX".into());
+        }
+        if self.far_draw == FarDraw::Screen {
+            defs.push("SURF_SCREEN".into());
         }
         // Для замеров: читать и проекции фото с нулевым весом, как раньше (см. `SKIP_ZERO`).
         static ALL_PROJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -777,7 +804,7 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
             photo_mean_b: if mat == Mat::Water { Vec4::new(if mood().day { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0) } else { mean(side).extend(relief) },
             variants: Vec4::new(vt[0] as f32, vt[1] as f32, vs[0] as f32, vs[1] as f32),
             variant_inv: Vec4::new(inv(vt[0]), inv(vt[1]), inv(vs[0]), inv(vs[1])),
-            far: Vec4::ZERO,
+            far: Vec4::W * if mat == Mat::Terrain && THICK_SEA.load(Ordering::Relaxed) { 1.0 } else { 0.0 },
             far_rect: Vec4::ZERO,
             albedo: tex.map(|t| t.0.clone()),
             nrm: tex.map(|t| t.1.clone()),
@@ -785,9 +812,29 @@ pub fn surface_material(mat: Mat) -> SurfaceMaterial {
             road_index: roads.map(|r| r.1.clone()),
             far_normal: None,
             far_data: None,
+            far_cells: None,
+            far_draw: FarDraw::Mesh,
             road_a: roads.map_or(Vec4::new(1.0e6, 1.0e6, 1.0, 1.0), |r| r.2[0]),
             road_b: roads.map_or(Vec4::ONE, |r| r.2[1]),
         },
+    }
+}
+
+/// Гасит ли море свет дна в своей толще: подробная вода — да, простая — прозрачный слой.
+static THICK_SEA: AtomicBool = AtomicBool::new(false);
+
+/// Качество воды сменилось: дно, которого не видно сквозь подробную, шейдер земли не считает
+/// (`drowned` в surface.wesl). `MRPG_SEA_SKIP=0` — считать, как раньше (сравнить картинку и замеры).
+pub fn set_thick_sea(on: bool, mats: &mut Assets<SurfaceMaterial>) {
+    let on = on && !std::env::var("MRPG_SEA_SKIP").is_ok_and(|v| v.trim() == "0");
+    if THICK_SEA.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    let land: Vec<_> = mats.iter().filter(|(_, m)| m.extension.params.x == P_TERRAIN).map(|(id, _)| id).collect();
+    for id in land {
+        if let Some(mut m) = mats.get_mut(id) {
+            m.extension.far.w = if on { 1.0 } else { 0.0 };
+        }
     }
 }
 
@@ -1273,9 +1320,15 @@ fn sky_mesh(radius: f32) -> Mesh {
         .with_inserted_indices(Indices::U32(idx))
 }
 
+/// Чем очищается кадр: дымка. Прозрачность 0 — «здесь ещё ничего не нарисовано»: по ней лист дальней
+/// земли не закрашивает то, что нарисовано раньше него (`surface_table.rs`, [`FarDraw::Screen`]).
+pub fn clear_color(m: &Mood) -> Color {
+    m.fog().with_alpha(0.0)
+}
+
 fn setup_environment(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut skies: ResMut<Assets<SkyMaterial>>, mut images: ResMut<Assets<Image>>) {
     let m = mood();
-    commands.insert_resource(ClearColor(m.fog()));
+    commands.insert_resource(ClearColor(clear_color(&m)));
     // Свет неба: то же небо в кубической карте, отфильтрованной на процессоре один раз.
     let started = std::time::Instant::now();
     let (diffuse, specular) = crate::sky::sky_environment(&m.sky_uniform());
@@ -1492,7 +1545,7 @@ mod tests {
     /// Вариант шейдера выбирается по тем же условиям, что и ветка в surface.wesl.
     #[test]
     fn surface_variant_matches_shader() {
-        use super::{SurfaceExt, SurfaceKey, SurfaceKind};
+        use super::{FarDraw, SurfaceExt, SurfaceKey, SurfaceKind};
         let src = include_str!("shaders/surface.wesl");
         let line = src.lines().map(str::trim).find(|l| l.starts_with("let uv_kind")).expect("uv_kind в surface.wesl");
         let mut kinds: Vec<i32> = line.split("kind ==").skip(1).map(|t| t.trim().trim_end_matches(';').split_whitespace().next().unwrap().parse().unwrap()).collect();
@@ -1505,13 +1558,14 @@ mod tests {
             m.far.x = far;
             SurfaceKey::from(&m)
         };
-        assert_eq!(key(5.0, 3.0, 0.0), SurfaceKey { kind: SurfaceKind::Uv, far: false });
+        let near = SurfaceKey { kind: SurfaceKind::Uv, far: false, far_draw: FarDraw::Mesh };
+        assert_eq!(key(5.0, 3.0, 0.0), near);
         assert_eq!(key(0.0, -1.0, 0.0).kind, SurfaceKind::Procedural);
         assert_eq!(key(0.0, 3.0, 0.0).kind, SurfaceKind::Photo);
         assert_eq!(key(17.0, 3.0, 0.0).kind, SurfaceKind::Procedural);
-        assert_eq!(key(19.0, 0.0, 0.0), SurfaceKey { kind: SurfaceKind::Terrain, far: false });
-        assert_eq!(key(19.0, 0.0, 1.0), SurfaceKey { kind: SurfaceKind::FarNear, far: true });
-        assert_eq!(key(19.0, 0.0, 2.0), SurfaceKey { kind: SurfaceKind::FarPlain, far: true });
+        assert_eq!(key(19.0, 0.0, 0.0), SurfaceKey { kind: SurfaceKind::Terrain, ..near });
+        assert_eq!(key(19.0, 0.0, 1.0), SurfaceKey { kind: SurfaceKind::FarNear, far: true, ..near });
+        assert_eq!(key(19.0, 0.0, 2.0), SurfaceKey { kind: SurfaceKind::FarPlain, far: true, ..near });
         let defs: Vec<String> = key(19.0, 0.0, 2.0).shader_defs().into_iter().map(|d| format!("{d:?}")).collect();
         assert!(defs.iter().any(|d| d.contains("\"SURF_FAR2\"")) && defs.iter().any(|d| d.contains("\"SURF_FARX\"")) && defs.iter().any(|d| d.contains("\"SURF_SPLIT\"")), "{defs:?}");
     }

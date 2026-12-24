@@ -203,7 +203,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
         .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
-        .add_plugins((crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin))
+        .add_plugins((crate::cascade_turns::CascadeTurnsPlugin, crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin))
         .add_plugins((crate::bevy_shaders::BevyShadersPlugin, crate::shader_override::ShaderOverridePlugin))
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
@@ -308,6 +308,8 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
 /// умолчанию 8), потом игра выходит.
 /// Одна загрузка уровня на много снимков: на программном рендере это минуты и гигабайты.
 /// `имя@часы:…` — снимок в другое время суток (`@75.5` — 03:30 четвёртых суток).
+/// Рядом со снимками — `speed.txt`: FPS, средний, 99-й процентиль и худший кадр (мс) каждой точки,
+/// без первой трети стоянки (переезд камеры и подгрузка).
 #[allow(clippy::too_many_arguments)]
 fn shot_tour(
     mut commands: Commands,
@@ -318,6 +320,7 @@ fn shot_tour(
     real: Res<Time<Real>>,
     mut world_time: ResMut<Time<Virtual>>,
     scene: Option<Res<crate::settings::SceneTarget>>,
+    mut speed: Local<SpotSpeed>,
 ) {
     // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
     // собираются минуту-другую, кадры тем временем идут быстро и пустые (чёрные снимки).
@@ -335,84 +338,76 @@ fn shot_tour(
             }
         }
     }
-    let tour = tour_spec();
-    let views: Vec<(&str, Option<f64>, Transform)> = tour
-        .split(';')
-        .filter_map(|v| {
-            let (name, cam) = v.split_once(':')?;
-            let (name, at) = match name.split_once('@') {
-                Some((n, h)) => (n, h.trim().parse::<f64>().ok().map(|h| h * 3600.0)),
-                None => (name, None),
-            };
-            // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
-            if let Some(rest) = cam.strip_prefix('@') {
-                let t: Vec<&str> = rest.split(',').map(str::trim).collect();
-                let p = crate::level::place_pos(t[0])?;
-                let d: Vec<f32> = t[1..].iter().filter_map(|v| v.parse().ok()).collect();
-                if d.len() != 6 {
-                    return None;
-                }
-                let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
-                return Some((name.trim(), at, tf));
-            }
-            let t: Vec<&str> = cam.split(',').map(str::trim).collect();
-            let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
-            if f.len() != 6 {
-                return None;
-            }
-            // Высота `g1.7` — над землёй в этой точке (как в `MRPG_CAM`).
-            for i in [1, 4] {
-                if t[i].starts_with('g') {
-                    f[i] += crate::level::ground_y(f[i - 1], f[i + 1]);
-                }
-            }
-            Some((name.trim(), at, Transform::from_xyz(f[0], f[1], f[2]).looking_at(Vec3::new(f[3], f[4], f[5]), Vec3::Y)))
-        })
-        .collect();
+    static VIEWS: std::sync::OnceLock<Vec<TourView>> = std::sync::OnceLock::new();
+    let views = VIEWS.get_or_init(tour_views);
     let first: u32 = std::env::var("MRPG_TOUR_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
     let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
     let (i, n, base) = &mut *state;
     *n += 1;
-    let Some((name, at, tf)) = views.get(*i) else {
+    let Some(TourView { name, at, tf }) = views.get(*i) else {
         if *n > 12 {
             exit.write(AppExit::Success);
         }
         return;
     };
+    if *n == 1 {
+        speed.0.clear();
+    }
     for mut c in &mut cams {
         *c = *tf;
     }
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
-    // Упрощённые копии людей и вещей или участки дальней земли ещё строятся — снимать и мерить рано.
-    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() {
+    // Упрощённые копии людей и вещей или участки дальней земли ещё строятся или ждут выгрузки в
+    // видеокарту — снимать и мерить рано.
+    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() || crate::gpu_upload::uploads_pending() > 0 {
         *n = 0;
         return;
     }
     // Сменилось время — ждём дольше: свет неба пересчитывается в фоне.
-    let changed = *i > 0 && at.is_some() && views[*i - 1].1 != *at;
+    let changed = *i > 0 && at.is_some() && views[*i - 1].at != *at;
     let next: u32 = std::env::var("MRPG_TOUR_NEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди с исходными мешами,
-    // без упрощённых копий. Время мира с первого снимка стоит: люди на обоих снимках в тех же
-    // позах, и разница снимков — только от копий.
+    // без упрощённых копий. `far` — то же про дальние горы (красят себя сами, а не лист во весь
+    // экран) и дальние тени (в каждом кадре). Между двумя снимками время мира стоит: люди на обоих
+    // снимках в тех же позах, и разница снимков — только от этого.
+    let far = std::env::var("MRPG_TOUR_AB").is_ok_and(|v| v.trim() == "far");
+    let set_base = |off: bool| {
+        if far {
+            crate::far_terrain::set_screen_off(off);
+            crate::cascade_turns::set_off(off);
+        } else {
+            crate::person_lod::set_off(off);
+        }
+    };
     if *base {
         // Кадр первого снимка уже нарисован — теперь можно менять меши.
         if *n == 1 {
-            crate::person_lod::set_off(true);
+            set_base(true);
         }
         if *n >= next {
             info!("обход: снимок {name}_base");
             commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}_base.png")));
-            crate::person_lod::set_off(false);
             *base = false;
             *i += 1;
             *n = 0;
         }
         return;
     }
-    if *n >= if *i == 0 { first } else if changed { next.max(16) } else { next } {
+    // То же про второй снимок: возвращаем всё как было кадром позже. Время снова идёт: без него
+    // на новом месте не вырастут трава и деревья.
+    if *n == 1 && std::env::var_os("MRPG_TOUR_AB").is_some() {
+        set_base(false);
+        world_time.unpause();
+    }
+    let hold = if *i == 0 { first } else if changed { next.max(16) } else { next };
+    if *n > hold / 3 && !crate::perf_log::own_frame() {
+        speed.0.push(real.delta_secs());
+    }
+    if *n >= hold {
         info!("обход: снимок {name}");
+        speed.save(&format!("{dir}/speed.txt"), name);
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
         if std::env::var_os("MRPG_TOUR_AB").is_some() {
             world_time.pause();
@@ -424,18 +419,74 @@ fn shot_tour(
     }
 }
 
+/// Точка обхода: имя, время суток (с; `None` — как идёт) и камера.
+struct TourView {
+    name: String,
+    at: Option<f64>,
+    tf: Transform,
+}
+
 /// Точки обхода: `MRPG_TOUR` или, если там `@файл`, — из файла (по точке на строку или через `;`):
 /// сотни точек в переменную окружения не влезают.
-fn tour_spec() -> String {
-    static SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SPEC.get_or_init(|| {
-        let v = std::env::var("MRPG_TOUR").unwrap_or_default();
-        match v.strip_prefix('@') {
-            Some(path) => std::fs::read_to_string(path.trim()).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.trim_end_matches(';')).collect::<Vec<_>>().join(";"),
-            None => v,
+fn tour_views() -> Vec<TourView> {
+    let v = std::env::var("MRPG_TOUR").unwrap_or_default();
+    let tour = match v.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path.trim()).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.trim_end_matches(';')).collect::<Vec<_>>().join(";"),
+        None => v,
+    };
+    tour.split(';').filter_map(tour_view).collect()
+}
+
+fn tour_view(v: &str) -> Option<TourView> {
+    let (name, cam) = v.split_once(':')?;
+    let (name, at) = match name.split_once('@') {
+        Some((n, h)) => (n, h.trim().parse::<f64>().ok().map(|h| h * 3600.0)),
+        None => (name, None),
+    };
+    let name = name.trim().to_string();
+    // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
+    if let Some(rest) = cam.strip_prefix('@') {
+        let t: Vec<&str> = rest.split(',').map(str::trim).collect();
+        let p = crate::level::place_pos(t[0])?;
+        let d: Vec<f32> = t[1..].iter().filter_map(|v| v.parse().ok()).collect();
+        if d.len() != 6 {
+            return None;
         }
-    })
-    .clone()
+        let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
+        return Some(TourView { name, at, tf });
+    }
+    let t: Vec<&str> = cam.split(',').map(str::trim).collect();
+    let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
+    if f.len() != 6 {
+        return None;
+    }
+    // Высота `g1.7` — над землёй в этой точке (как в `MRPG_CAM`).
+    for i in [1, 4] {
+        if t[i].starts_with('g') {
+            f[i] += crate::level::ground_y(f[i - 1], f[i + 1]);
+        }
+    }
+    let tf = Transform::from_xyz(f[0], f[1], f[2]).looking_at(Vec3::new(f[3], f[4], f[5]), Vec3::Y);
+    Some(TourView { name, at, tf })
+}
+
+/// Кадры (с) на точке обхода.
+#[derive(Default)]
+struct SpotSpeed(Vec<f32>);
+
+impl SpotSpeed {
+    /// Строка в файл: имя, FPS, средний, 99-й процентиль и худший кадр (мс).
+    fn save(&mut self, path: &str, name: &str) {
+        use std::io::Write;
+        self.0.sort_by(f32::total_cmp);
+        let ms = 1000.0 * self.0.iter().sum::<f32>() / self.0.len().max(1) as f32;
+        let at = |share: f32| 1000.0 * self.0.get(((self.0.len() as f32 - 1.0) * share) as usize).copied().unwrap_or(0.0);
+        let line = format!("{name}\t{:.1}\t{ms:.2}\t{:.1}\t{:.1}\n", 1000.0 / ms.max(1e-3), at(0.99), at(1.0));
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        if let Err(e) = file.and_then(|mut f| f.write_all(line.as_bytes())) {
+            warn!("скорость точек не записать в {path}: {e}");
+        }
+    }
 }
 
 fn spawn_waiting_camera(mut commands: Commands) {

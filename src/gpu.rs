@@ -456,6 +456,10 @@ pub fn log_threads() {
 /// свободных. Поэтому основному пулу — все потоки процессора, кроме двух (их занимают сами
 /// главный поток и поток рендера, которые тоже выполняют задачи пула, пока ждут).
 /// `MRPG_THREADS=N` — задать число потоков основного пула (для замеров).
+///
+/// Потоков всех пулов больше, чем у процессора, поэтому фоновым (файлы, сборка шейдеров, копии
+/// мешей, облака) приоритет ниже: иначе Windows отдаёт им ядро главного потока или рендера на
+/// целый квант (~30 мс), и в кадре рывок. `MRPG_PRIO=0` — всем одинаковый (для замеров).
 pub fn task_pool_plugin() -> bevy::app::TaskPoolPlugin {
     use bevy::app::{TaskPoolOptions, TaskPoolThreadAssignmentPolicy as Policy};
     let n = bevy::tasks::available_parallelism().max(1);
@@ -469,7 +473,11 @@ pub fn task_pool_plugin() -> bevy::app::TaskPoolPlugin {
     // Журнала ещё нет (плагины только собираются) — строка уйдёт в него при запуске, см. `log_threads`.
     let _ = THREADS.set(format!("Потоки Bevy: процессор {n}, основной пул {compute} (раньше {before}), ввод-вывод {io}, фоновые {pipelines}"));
     let fixed = |k: usize| Policy { min_threads: k, max_threads: k, percent: 0.0, on_thread_spawn: None, on_thread_destroy: None };
-    let options = TaskPoolOptions { min_total_threads: io + pipelines + compute, io: fixed(io), async_compute: fixed(pipelines), compute: fixed(compute), ..default() };
+    let background = |k: usize| {
+        let lower = std::env::var("MRPG_PRIO").map_or(true, |v| v.trim() != "0");
+        Policy { on_thread_spawn: lower.then(|| std::sync::Arc::new(crate::tex_compress::lower_thread_priority) as _), ..fixed(k) }
+    };
+    let options = TaskPoolOptions { min_total_threads: io + pipelines + compute, io: background(io), async_compute: background(pipelines), compute: fixed(compute), ..default() };
     bevy::app::TaskPoolPlugin { task_pool_options: options }
 }
 
@@ -761,7 +769,7 @@ fn boot(
             } else {
                 *quiet = 0.0;
             }
-            let own_ui = settings.render_scale < 100 && !other_ui.is_empty();
+            let own_ui = crate::settings::render_scale(&settings) != 100 && !other_ui.is_empty();
             if *quiet > 1.5 || t - *since > 120.0 || own_ui {
                 for (e, _) in &boot_cam {
                     commands.entity(e).despawn();

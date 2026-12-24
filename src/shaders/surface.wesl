@@ -20,6 +20,11 @@ import bevy_pbr::{
 
 @if(!SURF_SPLIT || SURF_FARX)
 import medieval_rpg::shaders::far_land::far_hidden;
+// Дальняя земля по точкам экрана (`far_point`).
+@if(SURF_SCREEN)
+import medieval_rpg::shaders::far_land::{far_start, far_unsqueezed};
+@if(SURF_SCREEN)
+import bevy_pbr::render::mesh_view_bindings::depth_prepass_texture;
 
 @if(PREPASS_PIPELINE)
 import bevy_pbr::{
@@ -29,9 +34,11 @@ import bevy_pbr::{
 @else
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
-    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing, apply_fog},
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
     mesh_view_bindings::fog,
 };
+@if(!PREPASS_PIPELINE)
+import medieval_rpg::shaders::far_air::{far_haze, far_sun_low};
 
 /// Уровень моря (`terrain::WATER_Y`): город стоит на обрыве высоко над водой.
 const SEA_Y: f32 = -26.0;
@@ -65,8 +72,8 @@ struct SurfaceShared {
     // плиток по z, плиток в ряду атласа, ширина и высота атласа в пикселях.
     road_b: vec4<f32>,
     // Дальняя земля (far_terrain.rs): x — 0 обычная поверхность, 1 — вблизи (фото), 2 — вдали
-    // (без фото); y — радиус купола неба; z — откуда поджимается глубина; w — длина пробега
-    // света в воздухе у моря в концах дымки уровня: чем больше, тем прозрачнее даль.
+    // (без фото); y — радиус купола неба; z — сколько уровней с фото; w (у любой земли) — 1,
+    // если дно на глубине закрывает вода (`drowned`).
     far: vec4<f32>,
     // Прямоугольник старой карты: xmin, xmax, zmin, zmax.
     far_rect: vec4<f32>,
@@ -105,6 +112,10 @@ var far_data: texture_2d<f32>;
 @if(!SURF_SPLIT || SURF_FARX)
 @group(constants::MATERIAL_BIND_GROUP) @binding(111)
 var far_sampler: sampler;
+// Какой участок дальней земли показан в каждой клетке мира (far_terrain.rs, `cell_code`).
+@if(SURF_SCREEN)
+@group(constants::MATERIAL_BIND_GROUP) @binding(112)
+var far_cells: texture_2d<f32>;
 
 // ---------- карта дорог ----------
 // Дороги нарисованы самой землёй (а не лентами поверх): карта запечена в level/roads.rs
@@ -1114,7 +1125,10 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     a = mix(a, a * vec3<f32>(1.3, 1.12, 0.78), alp * veg);
     // Вблизи на альпийском лугу пучков травы мало (vegetation.rs редеет их выше границы
     // леса): земля — сам дёрн, светлее тёмной подложки под пучками, кочками, с камнями.
-    let near_k = (1.0 - smoothstep(35.0, 75.0, d)) * alp * veg;
+    var near_k = (1.0 - smoothstep(35.0, 75.0, d)) * alp * veg;
+@if(SURF_SCREEN) {
+    near_k = 0.0;
+}
     var tussock = 1.0;
     if near_k > 0.0 {
         tussock = mix(0.8, 1.16, fbm_aa(p * 1.7 + vec2<f32>(2.2, 0.3), xz(1.7))) * mix(0.9, 1.08, fbm_aa(p * 0.35, xz(0.35)));
@@ -1200,16 +1214,6 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
 }
 
 @if(!PREPASS_PIPELINE)
-// Насколько солнце низко (0 — день, 1 — у горизонта; ночью — 0): закат, утро.
-fn far_sun_low() -> f32 {
-    if lights.n_directional_lights == 0u {
-        return 0.0;
-    }
-    let ly = lights.directional_lights[0].direction_to_light.y;
-    return (1.0 - smoothstep(0.08, 0.38, ly)) * smoothstep(-0.12, -0.02, ly);
-}
-
-@if(!PREPASS_PIPELINE)
 // Тень гор на дальней земле: с участком запечён угол горизонта к утреннему и вечернему
 // солнцу (far_terrain.rs, `far_unpack`), и если солнце ниже его — прямого света нет, остаётся небо.
 // Так на закате подножия и восточные склоны уходят в тень раньше вершин.
@@ -1240,40 +1244,6 @@ fn far_light(c: vec4<f32>, N: vec3<f32>, hzv: vec2<f32>, wp: vec3<f32>) -> vec4<
     let day = vec3<f32>(mix(0.8, 1.07, smoothstep(0.05, 0.6, nl) * lit));
     rgb *= mix(vec3<f32>(1.0), mix(day, dusk, low), kd * mix(0.75, 0.9, low));
     return vec4<f32>(rgb, c.a);
-}
-
-@if(!PREPASS_PIPELINE)
-// Воздушная перспектива дальней земли: до купола — та же дымка, что у всего уровня; дальше
-// свет гаснет в воздухе по его плотности (у моря гуще, к вершинам реже): подножия гор тонут
-// в голубоватой дымке, а снежные вершины видны чисто — как на горизонте.
-fn far_haze(c: vec4<f32>, wp: vec3<f32>, frag: vec2<f32>) -> vec4<f32> {
-    var col = c;
-@if(DISTANCE_FOG) {
-    let cam = view.world_position.xyz;
-    let v = wp - cam;
-    let d = max(length(v), 0.001);
-    let d0 = surface.far.y;
-    col = apply_fog(fog, c, cam + v * (min(d, d0) / d), cam, frag);
-    if d > d0 {
-        let hz = apply_fog(fog, vec4<f32>(0.0, 0.0, 0.0, 1.0), cam + v * (1.0e6 / d), cam, frag).rgb;
-        let h = 1500.0;
-        let y0 = max(cam.y + v.y * (d0 / d) - SEA_Y, 0.0);
-        let y1 = max(wp.y - SEA_Y, 0.0);
-        let dy = y1 - y0;
-        var dens = exp(-y0 / h);
-        if abs(dy) > 1.0 {
-            dens = h * (exp(-y0 / h) - exp(-y1 / h)) / dy;
-        }
-        // Пробег света — по концу дымки уровня (она идёт по погоде).
-        // На закате воздух прозрачнее белёсой дневной дымки и темнее: горы не тонут в молоке,
-        // а уходят в сизую тень.
-        let low = far_sun_low();
-        let tau = (d - d0) * dens / (max(fog.be.y, 50.0) * surface.far.w) * mix(1.0, 0.5, low);
-        let hz_c = mix(hz, hz * vec3<f32>(0.62, 0.64, 0.82), low * 0.7);
-        col = vec4<f32>(mix(col.rgb, hz_c, 1.0 - exp(-tau)), col.a);
-    }
-}
-    return col;
 }
 
 // Итог расчёта поверхности — то, что зависит от строки таблицы.
@@ -1335,14 +1305,26 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
     var water = false;
     // Объёмный рельеф: в полную силу вблизи, к 45 м сходит на нет (дальше его не разглядеть).
     let to_cam = view.world_position.xyz - wp;
+@if(SURF_SCREEN) {
+    // Соседние точки экрана тут могут быть домом или другим склоном: шаг по земле — из луча взгляда.
+    far_steps(n, to_cam);
+} @else {
     wp_dx = dpdx(wp);
     wp_dy = dpdy(wp);
+}
     noise_scale(length(to_cam));
     // Тот же вектор, что Bevy уже посчитал для света: своя копия — лишние три регистра.
     pom_view = pbr.V;
+@if(SURF_SCREEN) {
+    // За куполом неба (170 м и дальше) ни объёма, ни мелкой фактуры не видно: видеокарта выбрасывает
+    // их расчёт целиком.
+    pom_k = 0.0;
+    pom_near = 0.0;
+} @else {
     pom_k = 1.0 - smoothstep(18.0, 45.0, length(to_cam));
-    pom_gate = 1.0;
     pom_near = 1.0 - smoothstep(3.5, 14.0, length(to_cam));
+}
+    pom_gate = 1.0;
     pom_sun = vec3<f32>(0.0, -1.0, 0.0);
     // Вариант текстуры постройки: 0..8, у кровли считается остаток от деления на 3, у стен и
     // дерева — частное, так что черепица и кладка меняются независимо.
@@ -1701,7 +1683,10 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 // Вблизи это земля под пучками травы (тёмная, пучки растут поверх — vegetation.rs);
                 // дальше, чем растёт трава, — сам травяной ковёр, светлее и зеленее: иначе вокруг
                 // игрока было бы видно кольцо, где трава кончается.
-                let carpet = smoothstep(35.0, 75.0, dist);
+                var carpet = smoothstep(35.0, 75.0, dist);
+@if(SURF_SCREEN) {
+                carpet = 1.0;
+}
                 // На крутом трава не держится: сначала голая земля с осыпью, круче — скала. Там, где
                 // маска ноль при любом шуме, шум не читаем.
                 var bare = 0.0;
@@ -1716,7 +1701,13 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 // Дороги и тропы — по карте дорог (level/roads.rs), прямо по рельефу: ничего поверх
                 // земли не лежит, поэтому нечему мерцать и нечему проступать сквозь дорогу.
                 let rd = road_at(wp.xz);
-                let raa = max(fwidth(rd.x) * 1.5, 0.05);
+                var road_step = 0.0;
+@if(SURF_SCREEN) {
+                road_step = abs(road_at(wp.xz + wp_dx.xz).x - rd.x) + abs(road_at(wp.xz + wp_dy.xz).x - rd.x);
+} @else {
+                road_step = fwidth(rd.x);
+}
+                let raa = max(road_step * 1.5, 0.05);
                 var on_road = 0.0;
                 var verge = 0.0;
                 // Рвань кромки сдвигает край дороги не больше чем на 0,23 м.
@@ -1813,7 +1804,10 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
 
                 // Мелкие камни разного тона с тёмными щелями между ними: щебень на каменистом грунте и
                 // камни, вросшие в дорогу (вблизи; дальше 45 м они мельче пиксела и только рябят).
-                let peb_far = 1.0 - smoothstep(18.0, 45.0, dist);
+                var peb_far = 1.0 - smoothstep(18.0, 45.0, dist);
+@if(SURF_SCREEN) {
+                peb_far = 0.0;
+}
                 var bare_peb = 0.0;
                 if bare_w > 0.0 && tilt_k > 0.0 && peb_far > 0.0 {
                     bare_peb = peb_far * smoothstep(0.3, 0.6, fbm(wp.xz * 0.8 + vec2<f32>(wp.y, 5.5), 0.8));
@@ -1890,7 +1884,14 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                         // обрыв через бухту был ровной светлой лентой). Сила у каждого пласта своя.
                         let lp = ly * 1.3 + fbm(vec2<f32>(wp.x - wp.z, wp.y) * 0.13, 0.15) * 0.8;
                         let lf = fract(lp);
-                        let ledge_k = far * (1.0 - smoothstep(0.2, 0.5, fwidth(lp))) * mix(0.3, 1.0, smoothstep(0.35, 0.65, fbm(vec2<f32>((wp.x + wp.z) * 0.07, floor(lp) * 1.7), 0.1)));
+                        var ledge_step = 0.0;
+@if(SURF_SCREEN) {
+                        // Пласты почти горизонтальны: шаг точки по ним — её шаг по высоте.
+                        ledge_step = (abs(wp_dx.y) + abs(wp_dy.y)) * 0.65;
+} @else {
+                        ledge_step = fwidth(lp);
+}
+                        let ledge_k = far * (1.0 - smoothstep(0.2, 0.5, ledge_step)) * mix(0.3, 1.0, smoothstep(0.35, 0.65, fbm(vec2<f32>((wp.x + wp.z) * 0.07, floor(lp) * 1.7), 0.1)));
                         let ledge = smoothstep(0.5, 0.97, lf) * ledge_k;
                         crag = crag * (1.0 - 0.42 * ledge);
                         crag_n = normalize(crag_n + vec3<f32>(0.0, (0.42 - lf) * 0.9 * ledge_k, 0.0));
@@ -2003,7 +2004,10 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                     let rdir = normalize(vec2<f32>(0.78, 0.62));
                     let rwarp = (fbm(wp.xz * 0.3 + vec2<f32>(2.2, 0.7), 0.3) - 0.5) * 7.0;
                     let rp = dot(wp.xz, rdir) * 8.5 + rwarp + (fbm(wp.xz * 1.6, 1.6) - 0.5) * 1.8;
-                    let ripple = 1.0 - smoothstep(0.35, 1.4, fwidth(rp));
+                    var ripple = 0.0;
+@if(!SURF_SCREEN) {
+                    ripple = 1.0 - smoothstep(0.35, 1.4, fwidth(rp));
+}
                     if sb.y * sea_soft_w > 0.0 {
                         // Без pow: при отрицательном основании (sin чуть меньше −1) pow даёт NaN.
                         let crest0 = clamp(0.5 + 0.5 * sin(rp), 0.0, 1.0);
@@ -2043,7 +2047,11 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                         // точек): внутри щётки раковины плотно, между ними — тёмные щели. Дальше 34 м
                         // их не видно.
                         var mussel = 0.0;
-                        if dist < 34.0 {
+                        var mussel_near = dist < 34.0;
+@if(SURF_SCREEN) {
+                        mussel_near = false;
+}
+                        if mussel_near {
                             let crack = 1.0 - smoothstep(0.35, 0.7, fbm(wp.xz * 0.55 + vec2<f32>(6.1, wp.y), 0.55));
                             let mat_n = fbm(wp.xz * 1.4 + vec2<f32>(wp.y * 0.7, 2.6), 1.4) + (fbm(wp.xz * 5.0, 5.0) - 0.5) * 0.25;
                             mussel = smoothstep(0.62, 0.7, mat_n + crack * 0.12) * crack * (1.0 - smoothstep(16.0, 34.0, dist));
@@ -2108,20 +2116,6 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 }
 }
                 far_alpine(&ph, wp, n, far_forest, snow_s, rock_s, macro_s);
-                // Дальнее море (дальше сетки воды, 2,5 км от камеры): дно дальней земли там
-                // поднято под самую воду (far_terrain.rs), и рисуем его гладью — тёмной, с
-                // отражением неба и бликом солнца.
-                if wp.y < SEA_Y - 1.0 {
-                    let dd = length(view.world_position.xz - wp.xz);
-                    let sea_k = smoothstep(2200.0, 2450.0, dd);
-                    var ripple = vec3<f32>(0.0);
-                    if sea_k > 0.0 {
-                        ripple = vec3<f32>(fbm_aa(wp.xz * 0.004, xz(0.004)) - 0.47, 0.0, fbm_aa(wp.xz * 0.004 + vec2<f32>(5.3, 1.7), xz(0.004)) - 0.47) * 0.06;
-                    }
-                    ph.albedo = mix(ph.albedo, vec3<f32>(0.012, 0.03, 0.04), sea_k);
-                    ph.n = normalize(mix(ph.n, normalize(vec3<f32>(0.0, 1.0, 0.0) + ripple), sea_k));
-                    ph.rough = mix(ph.rough, 0.12, sea_k);
-                }
             }
 }
             color = ph.albedo;
@@ -2574,13 +2568,13 @@ fn shade(in: VertexOutput, is_front: bool) -> FragmentOutput {
 @if(VERTEX_UVS_B) {
         out.color = far_light(out.color, pbr_input.N, in.uv_b, wp);
 }
-        out.color = far_haze(out.color, wp, in.position.xy);
+        out.color = far_haze(out.color, wp, in.position.xy, fog, surface.far.y);
     }
 }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
 }
-    // Дальняя земля под землёй старой карты (ближе купола) не нужна.
-@if(!SURF_SPLIT || SURF_FARX) {
+    // Дальняя земля под землёй старой карты (ближе купола) не нужна; у листа по экрану её уже нет.
+@if(!SURF_SCREEN && (!SURF_SPLIT || SURF_FARX)) {
     if surface.far.x > 0.5 && far_hidden(wp, length(view.world_position.xyz - wp), 3.0, surface.far, surface.far_rect) {
         discard;
     }
@@ -2602,13 +2596,162 @@ fn far_unpack(p: VertexOutput) -> VertexOutput {
     return o;
 }
 
+// ---------- дальняя земля по точкам экрана (far_terrain.rs, `FarDraw`) ----------
+//
+// Вдали треугольник земли — одна-две точки экрана, а видеокарта считает цвет четвёрками точек на
+// каждый треугольник: точка красилась по два-четыре раза. Здесь цвет считает лист во весь экран,
+// раз на точку: место на земле — из глубины предпрохода, всё остальное — из карт участка.
+
+// Где лежат участки (far_terrain.rs: `ORIGIN`, `LEAF`, `CELLS`, `TILE`, `TILES_SIDE`, `ATLAS`).
+const FAR_ORIGIN: vec2<f32> = vec2<f32>(-65536.0, -57344.0);
+const FAR_LEAF: f32 = 128.0;
+const FAR_CELLS: f32 = 64.0;
+const FAR_TILE: u32 = 65u;
+const FAR_TILES_SIDE: u32 = 40u;
+const FAR_ATLAS: f32 = 2600.0;
+// Число клетки мира (far_terrain.rs, `cell_code`): место участка в картах, его уровень и красит ли
+// он себя сам. Пустая клетка — участка тут нет.
+const FAR_TILE_BITS: u32 = 11u;
+const FAR_LEVEL_BITS: u32 = 4u;
+const FAR_BY_MESH: u32 = 0x8000u;
+const FAR_EMPTY: u32 = 0x7fffu;
+// На какую долю расстояния место на земле, найденное по глубине, расходится с настоящим, — не больше.
+const FAR_BLUR: f32 = 0.001;
+
+// Луч взгляда точки на метр глубины и его сдвиг на точку экрана вправо и вниз (мир).
+var<private> far_ray: vec3<f32>;
+var<private> far_ray_dx: vec3<f32>;
+var<private> far_ray_dy: vec3<f32>;
+
+// Точка дальней земли в точке экрана `frag`: место в мире (w = 1) и место в картах участка. w = 0 —
+// здесь не она (дом, небо, своя земля карты), или её красит другой лист (с фото или без), или сам
+// участок.
+@if(SURF_SCREEN)
+struct FarPoint {
+    world: vec4<f32>,
+    uv_b: vec2<f32>,
+}
+
+@if(SURF_SCREEN)
+fn far_point(frag: vec2<f32>) -> FarPoint {
+    let none = FarPoint(vec4<f32>(0.0), vec2<f32>(0.0));
+    let depth = textureLoad(depth_prepass_texture, vec2<i32>(frag), 0);
+    if depth <= 0.0 {
+        return none;
+    }
+    let size = view.viewport.zw;
+    let ndc = (frag - view.viewport.xy) / size * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let p = view.clip_from_view;
+    let ray = vec3<f32>((ndc.x + p[2][0]) / p[0][0], (ndc.y + p[2][1]) / p[1][1], -1.0);
+    let ray_len = length(ray);
+    // Расстояние, на котором точка нарисована, а по нему — настоящее.
+    let drawn = p[3][2] / depth * ray_len;
+    let start = far_start(surface.far);
+    if drawn < start * 0.99999 || drawn > surface.far.y * 1.005 {
+        return none;
+    }
+    let d = far_unsqueezed(max(drawn, start), surface.far);
+    let axes = mat3x3<f32>(view.world_from_view[0].xyz, view.world_from_view[1].xyz, view.world_from_view[2].xyz);
+    far_ray = axes * ray;
+    far_ray_dx = axes[0] * (2.0 / (size.x * p[0][0]));
+    far_ray_dy = axes[1] * (-2.0 / (size.y * p[1][1]));
+    let world = view.world_position.xyz + far_ray * (d / ray_len);
+
+    let at = world.xz - FAR_ORIGIN;
+    let cell = vec2<i32>(floor(at / FAR_LEAF));
+    let bytes = textureLoad(far_cells, clamp(cell, vec2<i32>(0), vec2<i32>(textureDimensions(far_cells)) - 1), 0).xy;
+    let code = u32(bytes.x * 255.0 + 0.5) | (u32(bytes.y * 255.0 + 0.5) << 8u);
+    let level = (code >> FAR_TILE_BITS) & ((1u << FAR_LEVEL_BITS) - 1u);
+    // Ближние участки — с фото, дальние — по средним цветам (`far.z` — сколько уровней с фото).
+    if code == FAR_EMPTY || (f32(level) < surface.far.z) != (surface.far.x < 1.5) {
+        return none;
+    }
+    let side = FAR_LEAF * f32(1u << level);
+    let node = fract(at / side) * FAR_CELLS;
+    if (code & FAR_BY_MESH) != 0u {
+        // Участок красит себя сам. У самого его края сюда могла округлиться точка соседа: её
+        // красим, а если это всё же он сам — цвет тот же.
+        let edge = min(node, FAR_CELLS - node) * (side / FAR_CELLS);
+        if min(edge.x, edge.y) > d * FAR_BLUR {
+            return none;
+        }
+    }
+    let tile = code & ((1u << FAR_TILE_BITS) - 1u);
+    let corner = vec2<f32>(vec2<u32>(tile % FAR_TILES_SIDE, tile / FAR_TILES_SIDE) * FAR_TILE);
+    return FarPoint(vec4<f32>(world, 1.0), (corner + node + 0.5) / FAR_ATLAS);
+}
+
+// На сколько сдвигается место на земле, если шагнуть на точку экрана вправо и вниз (`wp_dx`,
+// `wp_dy`): луч взгляда упирается в плоскость с нормалью `n` через ту же точку.
+@if(SURF_SCREEN)
+fn far_steps(n: vec3<f32>, to_cam: vec3<f32>) {
+    let ray_len = length(far_ray);
+    let t = length(to_cam) / ray_len;
+    // Гребень может глядеть нормалью и от камеры: наклон к лучу не меньше градуса.
+    let facing = min(dot(n, far_ray), -0.02 * ray_len);
+    wp_dx = (far_ray_dx - far_ray * (dot(n, far_ray_dx) / facing)) * t;
+    wp_dy = (far_ray_dy - far_ray * (dot(n, far_ray_dy) / facing)) * t;
+}
+
+// Дно, которого сквозь воду не видно: её толща по лучу взгляда гасит и самый живучий цвет (зелёный —
+// на 0,15 за метр на пути от дна к глазу и сверху до дна) в три тысячи раз. Море его закроет, и
+// считать его цвет незачем. Толща — не больше той, по которой гасит дно сама вода (water.wesl).
+@if(!PREPASS_PIPELINE && (!SURF_SPLIT || SURF_TERRAIN || SURF_FARX))
+fn drowned(wp: vec3<f32>) -> bool {
+    if surface.far.w < 0.5 || wp.y > SEA_Y - 1.0 || view.world_position.y < SEA_Y + 1.0 {
+        return false;
+    }
+    // Открытое море за картой глубин непрозрачно всё.
+    if max(abs(wp.x), abs(wp.z)) > 3600.0 {
+        return true;
+    }
+    let to_cam = view.world_position.xyz - wp;
+    let v = to_cam / length(to_cam);
+    // Глубже 16 м карта глубин не различает; толщу вода меряет вдоль взгляда камеры.
+    let along = min(SEA_Y - wp.y, 16.0) / v.y * dot(v, view.world_from_view[2].xyz);
+    return 0.15 * along * (1.0 + v.y) > 8.0;
+}
+
+// То же для всей четвёрки точек экрана сразу: шаг фактуры (`fwidth`) остальным точкам нужен и от
+// соседей. Две разности: первая находит соседа рядом, вторая — по диагонали.
+@if(!PREPASS_PIPELINE && !SURF_SCREEN && (!SURF_SPLIT || SURF_TERRAIN || SURF_FARX))
+fn drowned_quad(wp: vec3<f32>) -> bool {
+    var k = select(0.0, 1.0, drowned(wp));
+    k -= abs(dpdxFine(k)) + abs(dpdyFine(k));
+    k -= abs(dpdxFine(k)) + abs(dpdyFine(k));
+    return k > 0.5;
+}
+
 @fragment
 fn fragment(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> FragmentOutput {
     var vin = in;
-@if(VERTEX_UVS_A && (!SURF_SPLIT || SURF_FARX)) {
+@if(SURF_SCREEN) {
+    let point = far_point(in.position.xy);
+    if point.world.w == 0.0 {
+        discard;
+    }
+    vin.world_position = point.world;
+@if(VERTEX_UVS_B)
+    vin.uv_b = point.uv_b;
+}
+@if(!PREPASS_PIPELINE && (!SURF_SPLIT || SURF_TERRAIN || SURF_FARX)) {
+    var skip = false;
+@if(SURF_SCREEN) {
+    skip = drowned(vin.world_position.xyz);
+} @else {
+    skip = drowned_quad(vin.world_position.xyz);
+}
+    if skip {
+        // Тёмное, под стать толще: соседние точки мелководья читают его чуть в стороне от себя.
+        var dark: FragmentOutput;
+        dark.color = vec4<f32>(fog.base_color.rgb * 0.05, 1.0);
+        return dark;
+    }
+}
+@if(VERTEX_UVS_A && !SURF_SCREEN && (!SURF_SPLIT || SURF_FARX)) {
     // Дальняя земля, ушедшая под землю старой карты (surface_vertex.wesl): её закрывает ближняя
     // земля, и считать её незачем — а с `discard` в шейдере видеокарта сначала красит, потом
     // проверяет глубину.

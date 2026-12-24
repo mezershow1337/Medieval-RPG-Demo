@@ -96,7 +96,8 @@ pub fn pool() -> &'static TaskPool {
     })
 }
 
-fn lower_thread_priority() {
+/// Поток, который вызвал, — фоновый: берёт только время процессора, свободное от потоков кадра.
+pub fn lower_thread_priority() {
     #[cfg(windows)]
     // SAFETY: псевдо-дескриптор текущего потока, вызов только меняет его приоритет.
     unsafe {

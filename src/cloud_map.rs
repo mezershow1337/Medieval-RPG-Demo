@@ -6,13 +6,15 @@
 //! десятков строк, вся карта — примерно за секунду. Купол неба (`shaders/sky.wesl`) эту картинку
 //! только читает. Картинок две: одну видно, вторая дорисовывается; готовая становится видимой.
 //! Облака плывут и между обновлениями: купол сдвигает взгляд на путь, пройденный ветром с
-//! момента снимка карты (и на путь самой камеры).
+//! момента снимка карты (и на путь самой камеры). Путь ветра шейдеры считают сами по времени, и
+//! материалы неба и моря правятся, только когда сменилась карта или ветер ([`CloudDome::keep`]).
 
 use crate::graphics::{SkyDome, SkyMaterial};
 use crate::sky::SkyUniform;
 use crate::sky_strips::{self, SkyMap, SkyStripPlugin, Strip};
 use bevy::asset::embedded_asset;
 use bevy::image::ImageSampler;
+use bevy::math::Vec4Swizzles;
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 
@@ -21,6 +23,9 @@ const CYCLE_SECS: f32 = 1.0;
 /// Не больше этой доли карты за кадр (при низкой частоте кадров карта обновляется дольше,
 /// зато кадр не становится ещё тяжелее).
 const MAX_PART: u32 = 24;
+/// Строк в полоске не меньше этого: луч сквозь облака долгий, и тонкая полоска держит видеокарту
+/// почти столько же. Строки копятся кадр-другой.
+const MIN_ROWS: u32 = 24;
 
 /// Как `CloudView` в cloud_map.wesl.
 #[derive(ShaderType, Clone, Copy, Debug, Default)]
@@ -41,6 +46,24 @@ pub struct CloudDome {
     /// xy — на сколько метров ветер унёс облака с момента снимка, z — 1, если готова панорама
     /// гор (её ведёт mountain_map.rs).
     pub drift: Vec4,
+    /// xy — ветер, м/с, z — время шейдеров (`globals.time`), для которого посчитан `drift.xy`.
+    pub wind: Vec4,
+}
+
+impl CloudDome {
+    /// На сколько метров ветер унёс облака к времени шейдеров `now` — как `cloud_drift` в sky.wesl.
+    fn drift_at(&self, now: f32) -> Vec2 {
+        let dt = now - self.wind.z;
+        // Время шейдеров идёт по кругу в час.
+        self.drift.xy() + self.wind.xy() * if dt < -1800.0 { dt + 3600.0 } else { dt }
+    }
+
+    /// Можно ли оставить в материале `self` вместо `want`: карта та же, а облака разошлись меньше
+    /// чем на четверть метра — с земли это тысячная доля градуса. Материал, который правят каждый
+    /// кадр, Bevy каждый кадр готовит заново.
+    fn keep(&self, want: &CloudDome) -> bool {
+        self.origin == want.origin && self.drift_at(want.wind.z).distance(want.drift.xy()) < 0.25
+    }
 }
 
 /// Что читает шейдер карты.
@@ -69,6 +92,8 @@ pub struct CloudMap {
     back: usize,
     /// Сколько её строк уже отдано на отрисовку.
     row: u32,
+    /// Сколько строк накопилось с прошлой полоски.
+    due: f32,
     cycle: u32,
     /// Видимая картинка дорисована хотя бы раз.
     ready: bool,
@@ -131,7 +156,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let pair = [target(&mut images), target(&mut images)];
     let paint = CloudPaint { sky: SkyUniform::default(), noise: images.add(crate::cloud_noise::cloud_noise_image()), view: CloudView::default() };
     commands.insert_resource(Strip::new(paint, pair[0].clone()));
-    commands.insert_resource(CloudMap { images: pair, size, back: 0, row: 0, cycle: 0, ready: false, shots: [(Vec3::ZERO, Vec2::ZERO); 2], wind: Vec2::ZERO });
+    commands.insert_resource(CloudMap { images: pair, size, back: 0, row: 0, due: 0.0, cycle: 0, ready: false, shots: [(Vec3::ZERO, Vec2::ZERO); 2], wind: Vec2::ZERO });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -150,9 +175,8 @@ fn drive(
     let on = q.x > 0.0 && crate::level::active() == crate::level::LevelKind::Chersonesus;
     let sky = crate::graphics::mood().sky_uniform();
     // Облака плывут по ветру погоды (extra.zw — ветер, м/с).
-    if !still() {
-        map.wind += (Vec2::new(8.0, 2.8) + Vec2::new(sky.extra.z, sky.extra.w) * 3.0) * time.delta_secs();
-    }
+    let speed = if still() { Vec2::ZERO } else { Vec2::new(8.0, 2.8) + Vec2::new(sky.extra.z, sky.extra.w) * 3.0 };
+    map.wind += speed * time.delta_secs();
     if !on {
         strip.area = URect::default();
         if map.ready || map.row > 0 {
@@ -190,26 +214,42 @@ fn drive(
         strip.map.view = CloudView { origin: eye.extend(0.0), wind: Vec4::new(map.wind.x, map.wind.y, map.cycle as f32, size as f32), quality: q.extend(0.0).extend(0.0) };
     }
     // Первую карту рисуем быстро (небо ждёт), дальше — понемногу.
-    let rows = if map.ready { ((size as f32 * time.delta_secs() / CYCLE_SECS).ceil() as u32).clamp(1, size.div_ceil(MAX_PART)) } else { size.div_ceil(16) }.min(size - map.row);
+    map.due += size as f32 * time.delta_secs() / CYCLE_SECS;
+    let rows = if !map.ready {
+        size.div_ceil(16)
+    } else if map.due >= MIN_ROWS.min(size - map.row) as f32 {
+        (map.due.ceil() as u32).min(size.div_ceil(MAX_PART))
+    } else {
+        0
+    }
+    .min(size - map.row);
+    if rows > 0 {
+        map.due = 0.0;
+    }
     strip.image = map.images[back].clone();
     strip.area = URect::new(0, map.row, size, map.row + rows);
     map.row += rows;
     let front = 1 - back;
     let (origin, wind) = map.shots[front];
-    let drift = map.wind - wind;
+    let shown = &map.images[front];
+    let mut want = CloudDome { origin: origin.extend(if map.ready { 1.0 } else { 0.0 }), drift: (map.wind - wind).extend(0.0).extend(0.0), wind: speed.extend(time.elapsed_secs_wrapped()).extend(0.0) };
     for h in &dome {
+        if skies.get(&h.0).is_some_and(|mat| mat.clouds == *shown && mat.dome.keep(&want)) {
+            continue;
+        }
         if let Some(mut mat) = skies.get_mut(&h.0) {
-            if mat.clouds != map.images[front] {
-                mat.clouds = map.images[front].clone();
-            }
-            mat.dome = CloudDome { origin: origin.extend(if map.ready { 1.0 } else { 0.0 }), drift: Vec4::new(drift.x, drift.y, mat.dome.drift.z, 0.0) };
+            mat.clouds = shown.clone();
+            want.drift.z = mat.dome.drift.z;
+            mat.dome = want;
         }
     }
     // Те же облака отражаются в воде.
-    for (_, w) in waters.iter_mut() {
-        if w.extension.clouds.as_ref() != Some(&map.images[front]) {
-            w.extension.clouds = Some(map.images[front].clone());
+    let stale: Vec<_> = waters.iter().filter(|(_, w)| w.extension.clouds.as_ref() != Some(shown) || !w.extension.dome.keep(&want)).map(|(id, _)| id).collect();
+    for id in stale {
+        if let Some(mut w) = waters.get_mut(id) {
+            w.extension.clouds = Some(shown.clone());
+            want.drift.z = w.extension.dome.drift.z;
+            w.extension.dome = want;
         }
-        w.extension.dome = CloudDome { origin: origin.extend(if map.ready { 1.0 } else { 0.0 }), drift: Vec4::new(drift.x, drift.y, w.extension.dome.drift.z, 0.0) };
     }
 }

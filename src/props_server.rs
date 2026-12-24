@@ -66,10 +66,11 @@ pub fn tick_props(
 
     clock.acc += dt;
     let mut steps = 0;
+    let mut moves = true;
     while clock.acc >= TICK && steps < 3 {
         clock.acc -= TICK;
         steps += 1;
-        step_world(&mut server, &game, &level, &statics.0, &movers, &mut world, &mut clock.sent);
+        moves = step_world(&mut server, &game, &level, &statics.0, &movers, &mut world, &mut clock.sent);
     }
     if steps == 3 {
         clock.acc = 0.0;
@@ -82,6 +83,7 @@ pub fn tick_props(
         let moving: Vec<PropState> = world
             .ground
             .iter()
+            .take_while(|_| moves)
             .filter(|(_, g)| g.holder.is_some() || (!g.body.asleep && g.body.moved_since_rest()))
             .map(|(id, g)| PropState::new(*id, g.body.pos, g.body.rot, g.body.vel))
             .collect();
@@ -104,8 +106,9 @@ fn wake_cell(p: Vec3) -> (i32, i32) {
     ((p.x / 2.0).floor() as i32, (p.z / 2.0).floor() as i32)
 }
 
+/// Шаг всех вещей; `false` — двигаться нечему.
 #[allow(clippy::too_many_arguments)]
-fn step_world(server: &mut RenetServer, game: &GameWorld, level: &crate::collision::LevelColliders, statics: &[Obb], movers: &[Mover], world: &mut LootWorld, sent: &mut std::collections::HashSet<LootId>) {
+fn step_world(server: &mut RenetServer, game: &GameWorld, level: &crate::collision::LevelColliders, statics: &[Obb], movers: &[Mover], world: &mut LootWorld, sent: &mut std::collections::HashSet<LootId>) -> bool {
     // Руки: куда тянуть каждый предмет.
     let mut holds: HashMap<LootId, Hold> = HashMap::new();
     let mut drop: Vec<(u64, &'static str)> = Vec::new();
@@ -142,8 +145,14 @@ fn step_world(server: &mut RenetServer, game: &GameWorld, level: &crate::collisi
     }
 
     // Люди будят лежащее, на что наступили. Идущих раскладываем по клеткам: спящих вещей
-    // в домах тысячи, а сверять каждую с каждым прохожим дорого.
+    // в домах тысячи, а сверять каждую с каждым прохожим дорого. И клетку в таблице ищем, только
+    // если в ней кто-то может быть (`walked` — по биту на клетку квадрата 256 × 256, по кругу).
     let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut walked = vec![0u64; 256 * 4];
+    let bit = |(x, z): (i32, i32)| {
+        let (x, z) = ((x & 255) as usize, (z & 255) as usize);
+        (z * 4 + x / 64, 1u64 << (x % 64))
+    };
     for (k, m) in movers.iter().enumerate() {
         if m.vel.length() <= 0.3 {
             continue;
@@ -153,34 +162,45 @@ fn step_world(server: &mut RenetServer, game: &GameWorld, level: &crate::collisi
         for x in x0..=x1 {
             for z in z0..=z1 {
                 cells.entry((x, z)).or_default().push(k);
+                let (word, mask) = bit((x, z));
+                walked[word] |= mask;
             }
         }
     }
-    if !cells.is_empty() {
-        for g in world.ground.values_mut() {
-            if !g.body.asleep {
-                continue;
-            }
-            let Some(near) = cells.get(&wake_cell(g.body.pos)) else { continue };
-            let a = g.body.obb().aabb();
-            if near.iter().any(|k| movers[*k].aabb.overlaps(&crate::collision::Aabb::new(a.min - Vec3::splat(0.03), a.max + Vec3::splat(0.03)))) {
-                g.body.wake();
-            }
-        }
-    }
-
-    // Всё спит и никто ничего не держит (обычное дело): шагать нечего. Иначе на каждом шаге
-    // собирали бы списки из тысяч спящих вещей домов.
-    if holds.is_empty() && world.ground.values().all(|g| g.body.asleep) {
-        return;
-    }
-    let env = Env { level, statics, movers };
-    let mut ids = Vec::with_capacity(world.ground.len());
-    let mut list = Vec::with_capacity(world.ground.len());
+    // Кто не спит или в руках. Обычно таких нет вовсе или единицы на тысячи вещей в домах.
+    let mut busy: Vec<Zone> = Vec::new();
     for (id, g) in world.ground.iter_mut() {
+        if g.body.asleep {
+            let cell = wake_cell(g.body.pos);
+            let (word, mask) = bit(cell);
+            if walked[word] & mask != 0
+                && let Some(near) = cells.get(&cell)
+            {
+                let a = g.body.obb().aabb();
+                if near.iter().any(|k| movers[*k].aabb.overlaps(&crate::collision::Aabb::new(a.min - Vec3::splat(0.03), a.max + Vec3::splat(0.03)))) {
+                    g.body.wake();
+                }
+            }
+        }
+        if !g.body.asleep || holds.contains_key(id) {
+            busy.push(g.body.zone(TICK));
+        }
+    }
+    // Всё спит и никто ничего не держит (обычное дело): шагать нечего.
+    if busy.is_empty() {
+        return false;
+    }
+    // Шагают они и те, кого они могут задеть: остальные тысячи вещей не трогаем.
+    let env = Env { level, statics, movers };
+    let mut ids = Vec::new();
+    let mut list = Vec::new();
+    for (id, g) in world.ground.iter_mut() {
+        let zone = g.body.zone(TICK);
+        if g.body.asleep && !busy.iter().any(|b| b.meets(&zone)) {
+            continue;
+        }
         ids.push(*id);
-        let hold = holds.get(id).copied();
-        list.push((&mut g.body, hold));
+        list.push((&mut g.body, holds.get(id).copied()));
     }
     let slept = step_bodies(&mut list, &env, TICK);
     for i in slept {
@@ -196,7 +216,8 @@ fn step_world(server: &mut RenetServer, game: &GameWorld, level: &crate::collisi
     sent.retain(|id| world.ground.contains_key(id));
 
     // Упавшее сквозь мир (не должно быть, но мало ли): кладём обратно на землю. Спящее не двигается.
-    for (id, g) in world.ground.iter_mut() {
+    for id in &ids {
+        let Some(g) = world.ground.get_mut(id) else { continue };
         if !g.body.asleep && (g.body.pos.y < -40.0 || !g.body.pos.is_finite()) {
             let p = if g.body.pos.is_finite() { g.body.pos } else { crate::level::spawn_point(0) };
             let ground = level.ground_height(p.x, p.z);
@@ -204,7 +225,7 @@ fn step_world(server: &mut RenetServer, game: &GameWorld, level: &crate::collisi
             g.body.pos = Vec3::new(p.x, y + 1.0, p.z);
             g.body.vel = Vec3::ZERO;
             g.body.wake();
-            let _ = id;
         }
     }
+    true
 }

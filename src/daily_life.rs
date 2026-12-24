@@ -651,21 +651,30 @@ pub struct NpcState {
 
 impl Plan {
     pub fn state(&self, t: f64) -> Option<NpcState> {
+        self.state_until(t).map(|(s, _)| s)
+    }
+
+    /// Где житель в момент `t` и до какого момента он точно останется там за тем же делом (`t` —
+    /// уже идёт).
+    fn state_until(&self, t: f64) -> Option<(NpcState, f64)> {
         if self.segs.is_empty() {
             return None;
         }
         let i = self.segs.partition_point(|s| s.t0() <= t).saturating_sub(1);
+        let next = self.segs.get(i + 1).map_or(f64::INFINITY, Seg::t0);
         Some(match &self.segs[i] {
             Seg::Stay(s) => {
                 let base = NpcState { pos: s.pos, yaw: s.yaw, act: s.act, walking: false, walked: 0.0, carry: false, patrol: false, partner: s.partner, lie: s.lie };
-                s.rounds.as_ref().and_then(|r| r.state(s, t, &base)).unwrap_or(base)
+                let (away, until) = s.rounds.as_ref().map_or((None, next), |r| r.state(s, t, &base));
+                (away.unwrap_or(base), until.min(next))
             }
             Seg::Walk(w) => {
                 let total = *w.cum.last().unwrap_or(&0.0);
                 let k = ((t - w.t0) / (w.t1 - w.t0).max(1e-3)).clamp(0.0, 1.0) as f32;
                 let d = total * k;
                 let (pos, a, b) = along(&w.pts, &w.cum, d);
-                NpcState { pos, yaw: yaw_to(a, b), act: if w.carry { Act::Carry } else { Act::Idle }, walking: k < 1.0, walked: d, carry: w.carry, patrol: w.patrol, partner: None, lie: None }
+                let state = NpcState { pos, yaw: yaw_to(a, b), act: if w.carry { Act::Carry } else { Act::Idle }, walking: k < 1.0, walked: d, carry: w.carry, patrol: w.patrol, partner: None, lie: None };
+                (state, if state.walking { t } else { next })
             }
         })
     }
@@ -734,43 +743,58 @@ pub struct Rounds {
 }
 
 impl Rounds {
-    fn state(&self, s: &Stay, t: f64, base: &NpcState) -> Option<NpcState> {
-        if self.errands.is_empty() || t < s.t0 {
-            return None;
+    /// Где житель, если отлучился (`None` — за основным делом), и до какого момента это точно не
+    /// изменится (`t` — идёт).
+    fn state(&self, s: &Stay, t: f64, base: &NpcState) -> (Option<NpcState>, f64) {
+        if self.errands.is_empty() {
+            return (None, f64::INFINITY);
+        }
+        if t < s.t0 {
+            return (None, s.t0);
         }
         let real = ((t - s.t0) / TIME_SCALE) as f32;
         let n = (real / self.slot).floor();
+        // Момент, когда от начала пройдёт `real` настоящих секунд, — чуть раньше: время считается
+        // неточно, а обещать лишнего нельзя.
+        let before = |real: f32| s.t0 + (real as f64 - 0.05) * TIME_SCALE;
+        let slot_end = (n + 1.0) * self.slot;
         // Отлучка не должна застать уход дальше по плану: последний неполный отрезок — дома.
-        if s.t0 + ((n + 1.0) * self.slot) as f64 * TIME_SCALE > s.t1 {
-            return None;
+        if s.t0 + slot_end as f64 * TIME_SCALE > s.t1 {
+            return (None, f64::INFINITY);
         }
         let h = hash(self.seed, n as u64);
         // Каждый пятый отрезок — целиком за основным делом.
         if h % 5 == 0 {
-            return None;
+            return (None, before(slot_end));
         }
         let e = &self.errands[((h / 5) % self.errands.len() as u64) as usize];
         let total = e.secs_total();
         let start = self.slot - total;
         let k = real - n * self.slot - start;
-        if start < self.slot * 0.3 || k < 0.0 {
-            return None;
+        if start < self.slot * 0.3 {
+            return (None, before(slot_end));
+        }
+        if k < 0.0 {
+            return (None, before(n * self.slot + start));
         }
         let len = e.len();
         let walk = len / e.speed;
         let mut st = NpcState { partner: None, lie: None, ..*base };
+        let mut until = t;
         if k < walk {
             let d = k * e.speed;
             let (pos, a, b) = along(&e.pts, &e.cum, d);
             st = NpcState { pos, yaw: yaw_to(a, b), act: e.there.act, walking: true, walked: d, carry: e.there.carry, ..st };
         } else if k < walk + e.secs {
-            st = NpcState { pos: *e.pts.last()?, yaw: e.yaw, act: e.act, walking: false, walked: 0.0, carry: false, ..st };
+            let Some(&pos) = e.pts.last() else { return (None, before(slot_end)) };
+            st = NpcState { pos, yaw: e.yaw, act: e.act, walking: false, walked: 0.0, carry: false, ..st };
+            until = before(n * self.slot + start + walk + e.secs);
         } else {
             let back = ((k - walk - e.secs) * e.speed).min(len);
             let (pos, a, b) = along(&e.pts, &e.cum, len - back);
             st = NpcState { pos, yaw: yaw_to(b, a), act: e.back.act, walking: true, walked: len + back, carry: e.back.carry, ..st };
         }
-        Some(st)
+        (Some(st), until)
     }
 }
 
@@ -965,6 +989,7 @@ fn request(town: &'static Town, day: u32) {
         .name("day-plan".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
+            crate::tex_compress::lower_thread_priority();
             let plans = Arc::new(town.plan_day(day));
             if let Ok(mut all) = PLANS.lock() {
                 all.retain(|p| p.day + 1 >= day && p.day <= day + 1);
@@ -2246,6 +2271,16 @@ pub struct Fright {
     /// житель -> на сколько игровых секунд отстаёт от плана
     pub lag: HashMap<usize, f64>,
     pub day: u32,
+    /// Кто сейчас стоит на месте ([`Fright::state_now`]) и по плану какого дня.
+    still: (u32, Vec<Option<Still>>),
+}
+
+/// Житель стоит, спит или работает на одном месте — от одного момента до другого.
+#[derive(Clone, Copy)]
+struct Still {
+    from: f64,
+    until: f64,
+    state: NpcState,
 }
 
 /// Сколько прячутся после удара рядом (настоящие секунды).
@@ -2264,6 +2299,30 @@ impl Fright {
             let e = self.scared.entry(i).or_insert((now, until));
             e.1 = until;
         }
+    }
+
+    /// То же, что [`Fright::state`], но для каждого кадра и шага сервера: почти все жители подолгу
+    /// стоят на месте, и нынешнее дело каждого из сотен незачем каждый раз искать в плане заново.
+    pub fn state_now(&mut self, plans: &DayPlans, i: usize, now: f64) -> Option<NpcState> {
+        let plan = plans.people.get(i)?;
+        if !self.scared.is_empty() || !self.lag.is_empty() {
+            return self.state(plan, i, now);
+        }
+        let now = now.max(0.0);
+        let (day, still) = &mut self.still;
+        if *day != plans.day || still.len() != plans.people.len() {
+            *day = plans.day;
+            still.clear();
+            still.resize(plans.people.len(), None);
+        }
+        if let Some(s) = &still[i]
+            && (s.from..s.until).contains(&now)
+        {
+            return Some(s.state);
+        }
+        let (state, until) = plan.state_until(now)?;
+        still[i] = (until > now).then_some(Still { from: now, until, state });
+        Some(state)
     }
 
     /// Состояние жителя `i` с учётом испуга и отставания.
@@ -2325,13 +2384,13 @@ fn move_residents_server(clock: Res<crate::world_clock::WorldClock>, mut civil: 
         fright.alarm(&plans, at, now);
     }
     fright.settle(day, now);
-    for (i, plan) in plans.people.iter().enumerate() {
+    for i in 0..plans.people.len() {
         let Some(p) = civil.people.get_mut(i) else { break };
         // Схватился за оружие и бегает бойцом (`civil_server::rally`): им правит сервер боя.
         if p.role.is_none() || !p.alive() || p.rallied.is_some() {
             continue;
         }
-        let Some(s) = fright.state(plan, i, now) else { continue };
+        let Some(s) = fright.state_now(&plans, i, now) else { continue };
         p.act = s.act;
         let anchor = town().map_or(p.pos, |t| t.residents[i].pos);
         p.pos = s.pos;
@@ -2431,6 +2490,33 @@ mod tests {
                 assert!(ks.throne_guards.iter().any(|p| p.distance(g.pos) < 0.8), "день {day}: телохранитель не у кресла: {}", g.pos);
             }
             assert_eq!(at(k, 2.0).act, Act::Sleep, "день {day}: ночью комит спит");
+        }
+    }
+
+    /// Кто стоит на месте, стоит там же и по плану: запомненное состояние не расходится с ним ни на миг.
+    #[test]
+    fn still_people_follow_the_plan() {
+        let town = test_town();
+        let plans = town.plan_day(4);
+        let mut fright = Fright { day: 4, ..Default::default() };
+        let (mut asked, mut kept) = (0usize, 0usize);
+        for part in [7.9, 12.0, 19.5] {
+            // Шаг сервера: 1/60 с настоящего времени; несколько шагов подряд и прыжок вперёд.
+            for step in 0..240 {
+                let t = part * 3600.0 + (step as f64 / 60.0 + (step / 20) as f64 * 5.0) * TIME_SCALE;
+                for (i, plan) in plans.people.iter().enumerate() {
+                    asked += 1;
+                    kept += usize::from(fright.still.1.get(i).and_then(|s| s.as_ref()).is_some_and(|s| (s.from..s.until).contains(&t)));
+                    assert_eq!(fright.state_now(&plans, i, t), plan.state(t), "житель {i}, время {t}");
+                }
+            }
+        }
+        println!("из запомненного {:.0} %", 100.0 * kept as f64 / asked as f64);
+        assert!(kept * 2 > asked, "запомнено мало: {kept} из {asked}");
+        // Другой день — другой план.
+        let next = town.plan_day(5);
+        for (i, plan) in next.people.iter().enumerate() {
+            assert_eq!(fright.state_now(&next, i, 9.0 * 3600.0), plan.state(9.0 * 3600.0));
         }
     }
 

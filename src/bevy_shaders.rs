@@ -357,13 +357,16 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32) -> bool {
     let rect = clamp(rect_uv, vec4(0.0), vec4(1.0));
     // Самый мелкий мип, где под рамкой не больше CELLS_MAX клеток.
     let coarsest = i32(textureNumLevels(depth_pyramid)) - 1;
-    let area = (rect.zw - rect.xy) * vec2<f32>(textureDimensions(depth_pyramid, 0));
+    // Размер мипа считаем сами (стороны пирамиды — степени двойки): спрашивать его у текстуры дольше, а lavapipe
+    // отвечает сразу восьми соседним мешам размером мипа первого из них.
+    let full = vec2<i32>(textureDimensions(depth_pyramid, 0));
+    let area = (rect.zw - rect.xy) * vec2<f32>(full);
     var level = clamp(i32(log2(max(area.x * area.y / CELLS_MAX.0, 1.0)) * 0.5), 0, coarsest);
     var size = vec2<i32>(1);
     var first = vec2<i32>(0);
     var last = vec2<i32>(0);
     loop {
-        size = vec2<i32>(textureDimensions(depth_pyramid, level));
+        size = max(full >> vec2(u32(level)), vec2(1));
         first = min(vec2<i32>(rect.xy * vec2<f32>(size)), size - 1);
         last = min(vec2<i32>(rect.zw * vec2<f32>(size)), size - 1);
         if ((last.x - first.x + 1) * (last.y - first.y + 1) <= CELLS_MAX || level >= coarsest) {

@@ -142,7 +142,7 @@ fn drive_daylight(
     }
     ambient.color = m.ambient.0;
     ambient.brightness = m.ambient.1;
-    clear.0 = m.fog();
+    clear.0 = crate::graphics::clear_color(&m);
 }
 
 /// Окна: светятся с сумерек до рассвета.
@@ -235,6 +235,7 @@ fn rebake_environment(
     }
     let (tx, rx) = channel();
     std::thread::spawn(move || {
+        crate::tex_compress::lower_thread_priority();
         let _ = tx.send(crate::sky::sky_environment_sized(&sky, 64, 0.5));
     });
     bake.pending = Some((sky, Mutex::new(rx)));
