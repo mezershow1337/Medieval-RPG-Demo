@@ -392,6 +392,37 @@ fn view_census() {
     }
 }
 
+/// Обход всех мест карты (`places()`), чтобы мерить скорость везде: у каждого места — точка на
+/// высоте глаз, откуда оно видно, и за ним, если можно, весь город (так в кадре больше всего).
+/// Печатает список для `MRPG_TOUR`.
+#[test]
+#[ignore]
+fn world_tour() {
+    let level = colliders(shared());
+    let agora = place_pos("agora").unwrap();
+    for p in places::places() {
+        let at = p.pos + Vec3::Y * 1.5;
+        let to_city = (agora - p.pos).with_y(0.0).normalize_or_zero();
+        let mut dirs: Vec<Vec3> = (0..16).map(|k| k as f32 / 16.0 * std::f32::consts::TAU).map(|a| Vec3::new(a.cos(), 0.0, a.sin())).collect();
+        dirs.sort_by(|a, b| b.dot(to_city).total_cmp(&a.dot(to_city)));
+        let eye = [16.0, 12.0, 9.0, 6.0, 4.0, 2.5].iter().find_map(|d| {
+            dirs.iter().find_map(|dir| {
+                let q = p.pos - *dir * *d;
+                let ground = level.ground_height(q.x, q.z);
+                // Место на втором этаже или в подвале: смотрим с его же пола.
+                let y = if (ground - p.pos.y).abs() < 3.0 { ground } else { p.pos.y };
+                let eye = Vec3::new(q.x, y + 1.7, q.z);
+                (!level.point_solid(eye) && !level.samples_hit_solid(eye, at, 80)).then_some(eye)
+            })
+        });
+        let Some(e) = eye else {
+            println!("# {}: нет свободной точки рядом", p.id);
+            continue;
+        };
+        println!("{}@14:{:.1},{:.1},{:.1},{:.1},{:.1},{:.1}", p.id, e.x, e.y, e.z, at.x, at.y, at.z);
+    }
+}
+
 /// Упрощённая дальняя земля стоит на экране там же, где полная сетка: в горах нет ни дыр, ни
 /// выросших скал. Сдвиг на точку экрана не в счёт: на гребне и на земле под острым углом за ней уже
 /// совсем другая даль, а полоска склона толщиной в точку из-за него пропадает или появляется.
