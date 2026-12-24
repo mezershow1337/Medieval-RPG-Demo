@@ -493,9 +493,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let sq_k = select(0.0, smoothstep(0.65, 0.8, to_dome), water.far.x > 0.5);
     let lean = mix(0.08, 0.004, smoothstep(0.9, 1.0, to_dome));
     ray_len = mix(ray_len, max(ray_len, depth_map / max(v.y, lean)), sq_k);
-    // За краем карты — открытое море: дно дальней земли там поднято под самую воду
-    // (far_terrain.rs, чтобы вдали, за сеткой воды, оно рисовалось гладью), а толщу берём
-    // как в глубоком море.
+    // За краем карты — открытое море: дно дальней земли там ровное и поднято
+    // (far_terrain.rs, `OPEN_SEA_DEPTH`), а толщу берём как в глубоком море.
     let open_o = max(abs(wp.xz) - vec2<f32>(OUTER_HALF - 150.0), vec2<f32>(0.0));
     let open_k = smoothstep(0.0, 140.0, max(open_o.x, open_o.y));
     ray_len = mix(ray_len, max(ray_len, 80.0), open_k);
