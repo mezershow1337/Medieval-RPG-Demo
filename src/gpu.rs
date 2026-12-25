@@ -946,6 +946,31 @@ fn message_later(caption: &str, text: &str) {
 mod tests {
     use super::*;
 
+    /// Система, что спит, пока видеокарта не вернёт картинку экрана, выполняется в потоке своего
+    /// расписания. Из общей очереди её иногда забирал поток игры, и вставал весь кадр
+    /// (`WaitsMarker` в `vendor/bevy_ecs`).
+    #[test]
+    fn waiting_system_stays_on_the_thread_of_its_schedule() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Resource, Default)]
+        struct Elsewhere([AtomicUsize; 2]);
+        fn look<const K: usize>(home: In<std::thread::ThreadId>, out: Res<Elsewhere>) {
+            if std::thread::current().id() != *home {
+                out.0[K].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut world = World::new();
+        world.init_resource::<Elsewhere>();
+        let here = std::thread::current().id();
+        let busy = || std::thread::sleep(std::time::Duration::from_micros(200));
+        let mut schedule = Schedule::default();
+        schedule.add_systems((busy, busy, (move || here).pipe(look::<0>), (move |_: bevy::ecs::system::WaitsMarker| here).pipe(look::<1>)));
+        (0..60).for_each(|_| schedule.run(&mut world));
+        let [free, waiting] = &world.resource::<Elsewhere>().0;
+        assert!(free.load(Ordering::Relaxed) > 0, "обычные системы — в потоках общего пула");
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn flags_are_taken_out() {
         let rest = take_flags(vec!["host".into(), "--gpu=gl".into(), "5000".into(), "--safe".into(), "--gpu-retry=2".into()]);

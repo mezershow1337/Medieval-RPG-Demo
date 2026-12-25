@@ -289,6 +289,8 @@ mod tests {
             if let Some(uv) = r.read_tex_coords(0) {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv.into_f32().collect::<Vec<_>>());
             }
+            // Как в игре: копии строятся из уже переставленной модели.
+            crate::mesh_order::order(&mut mesh);
             out.push(mesh);
         }
         out

@@ -181,6 +181,7 @@ mod tex_stream;
 mod mem_stats;
 mod alloc_stats;
 mod mesh_bounds;
+mod mesh_order;
 mod torch_server;
 
 use protocol::DEFAULT_PORT;

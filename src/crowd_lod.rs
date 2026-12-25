@@ -40,7 +40,7 @@ pub const FINE_FAR: f32 = 30.0;
 pub const SHADOW_FAR: f32 = 45.0;
 /// Ступень тела, от которого видна только тень (своё тело от первого лица): отличие до 4 мм
 /// (`person_lod::ERRORS`) — меньше половины точки карты теней (~1 см у ног на высоких).
-const SHADOW_LEVEL: u8 = 2;
+const SHADOW_LEVEL: u8 = crate::person_lod::level_of(0.004);
 /// Запас на границах: деталь пропадает на `X + HYST`, а возвращается на `X − HYST`.
 const HYST: f32 = 1.5;
 

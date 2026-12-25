@@ -8,7 +8,7 @@ use crate::{
 };
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use bevy_ecs::system::RunSystemOnce;
+use bevy_ecs::system::{RunSystemOnce, WaitsMarker};
 use bevy_log::{debug, info, warn};
 use bevy_utils::default;
 use bevy_window::{
@@ -260,6 +260,9 @@ pub fn prepare_windows(
     render_device: Res<RenderDevice>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
+    // Medieval RPG patch: this system sleeps until the GPU gives the next screen image back. It does
+    // so on the render thread, not on a thread that the main world may be waiting for.
+    _waits: WaitsMarker,
 ) {
     for (main_entity, mut window, maybe_surface_data) in &mut windows {
         // Skip acquiring a swap-chain texture for windows that no camera

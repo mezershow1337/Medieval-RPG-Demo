@@ -28,6 +28,8 @@ bitflags! {
         const NON_SEND       = 1 << 0;
         /// Set if system has deferred buffers.
         const DEFERRED       = 1 << 2;
+        /// Medieval RPG patch: set if system may sleep for long (see `WaitsMarker`).
+        const WAITS          = 1 << 3;
     }
 }
 /// An ECS system that can be added to a [`Schedule`](crate::schedule::Schedule)
@@ -69,6 +71,12 @@ pub trait System: Send + Sync + 'static {
     #[inline]
     fn has_deferred(&self) -> bool {
         self.flags().intersects(SystemStateFlags::DEFERRED)
+    }
+
+    /// Medieval RPG patch: returns true if system may sleep for long (see `WaitsMarker`).
+    #[inline]
+    fn waits(&self) -> bool {
+        self.flags().intersects(SystemStateFlags::WAITS)
     }
 
     /// Runs the system with the given input in the world. Unlike [`System::run`], this function

@@ -121,6 +121,12 @@ impl SystemMeta {
     pub fn set_has_deferred(&mut self) {
         self.flags |= SystemStateFlags::DEFERRED;
     }
+
+    /// Medieval RPG patch: marks the system as one that may sleep for long (see `WaitsMarker`).
+    #[inline]
+    pub fn set_waits(&mut self) {
+        self.flags |= SystemStateFlags::WAITS;
+    }
 }
 
 // TODO: Actually use this in FunctionSystem. We should probably only do this once Systems are constructed using a World reference

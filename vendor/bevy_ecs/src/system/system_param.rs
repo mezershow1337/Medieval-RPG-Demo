@@ -1312,6 +1312,46 @@ unsafe impl SystemParam for NonSendMarker {
 // SAFETY: Does not read any world state
 unsafe impl ReadOnlySystemParam for NonSendMarker {}
 
+/// Medieval RPG patch: a dummy parameter of a system that may sleep for long, waiting for the GPU.
+///
+/// The tasks of all schedules lie in one queue, and a thread that waits for its own parallel loop
+/// (`par_iter`) takes whatever comes next from there. With pipelined rendering a system of the main
+/// world could pick up the wait for the next screen image this way, and the whole main world stood
+/// still until the GPU was done. A system with this marker runs on the thread that runs its schedule:
+/// that thread has nothing to do but to wait for its systems.
+pub struct WaitsMarker;
+
+// SAFETY: No world access.
+unsafe impl SystemParam for WaitsMarker {
+    type State = ();
+    type Item<'w, 's> = Self;
+
+    #[inline]
+    fn init_state(_world: &mut World) -> Self::State {}
+
+    fn init_access(
+        _state: &Self::State,
+        system_meta: &mut SystemMeta,
+        _system_access: &mut SystemAccess,
+        _world: &mut World,
+    ) {
+        system_meta.set_waits();
+    }
+
+    #[inline]
+    unsafe fn get_param<'world, 'state>(
+        _state: &'state mut Self::State,
+        _system_meta: &SystemMeta,
+        _world: UnsafeWorldCell<'world>,
+        _change_tick: Tick,
+    ) -> Result<Self::Item<'world, 'state>, SystemParamValidationError> {
+        Ok(Self)
+    }
+}
+
+// SAFETY: Does not read any world state
+unsafe impl ReadOnlySystemParam for WaitsMarker {}
+
 // SAFETY: Only reads a single World non-send resource
 unsafe impl<'w, T> ReadOnlySystemParam for NonSend<'w, T> {}
 
