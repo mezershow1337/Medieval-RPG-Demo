@@ -13,7 +13,6 @@ use crate::graphics::{SkyDome, SkyMaterial};
 use crate::sky::SkyUniform;
 use crate::sky_strips::{self, SkyMap, SkyStripPlugin, Strip};
 use bevy::asset::embedded_asset;
-use bevy::image::ImageSampler;
 use bevy::math::Vec4Swizzles;
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
@@ -151,12 +150,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     // Сторона карты: на высоких эффектах точка карты — около 0,09° неба.
     // `MRPG_CLOUD_MAP=512` — меньше (для снимков на программном рендере).
     let size = std::env::var("MRPG_CLOUD_MAP").ok().and_then(|s| s.parse().ok()).unwrap_or(if crate::settings::startup().effects >= 2 { 2048u32 } else { 1024 }).clamp(256, 4096);
-    let target = |images: &mut Assets<Image>| {
-        let mut img = Image::new_target_texture(size, size, sky_strips::FORMAT, None);
-        img.sampler = ImageSampler::linear();
-        images.add(img)
-    };
-    let pair = [target(&mut images), target(&mut images)];
+    let pair = [(); 2].map(|_| images.add(sky_strips::map_image::<CloudPaint>(UVec2::splat(size))));
     let paint = CloudPaint { sky: SkyUniform::default(), noise: images.add(crate::cloud_noise::cloud_noise_image()), view: CloudView::default() };
     commands.insert_resource(Strip::new(paint, pair[0].clone()));
     commands.insert_resource(CloudMap { images: pair, size, back: 0, row: 0, due: 0.0, cycle: 0, ready: false, shots: [(Vec3::ZERO, Vec2::ZERO); 2], wind: Vec2::ZERO });
@@ -221,13 +215,14 @@ fn drive(
     let rows = if !map.ready {
         size.div_ceil(16)
     } else if map.due >= MIN_ROWS.min(size - map.row) as f32 {
-        (map.due.ceil() as u32).min(size.div_ceil(MAX_PART))
+        (map.due.ceil() as u32).min(size.div_ceil(MAX_PART)).next_multiple_of(sky_strips::GROUP)
     } else {
         0
     }
     .min(size - map.row);
     if rows > 0 {
-        map.due = 0.0;
+        // Полоска округлена до целых рабочих групп: лишнее вычитается из следующей.
+        map.due = if map.ready { (map.due - rows as f32).min(0.0) } else { 0.0 };
     }
     strip.image = map.images[back].clone();
     strip.area = URect::new(0, map.row, size, map.row + rows);

@@ -8,9 +8,8 @@
 //! Объёмные облака и горы вода кладёт поверх из их собственных карт, как и прежде.
 
 use crate::sky::{SkyUniform, WaterMaterial};
-use crate::sky_strips::{SkyMap, SkyStripPlugin, Strip};
+use crate::sky_strips::{self, SkyMap, SkyStripPlugin, Strip};
 use bevy::asset::embedded_asset;
-use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, TextureFormat};
 
@@ -58,9 +57,7 @@ impl Plugin for WaterSkyPlugin {
 }
 
 fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
-    let mut img = Image::new_target_texture(SIZE, SIZE, WaterSkyPaint::FORMAT, None);
-    img.sampler = ImageSampler::linear();
-    let image = images.add(img);
+    let image = images.add(sky_strips::map_image::<WaterSkyPaint>(UVec2::splat(SIZE)));
     commands.insert_resource(Strip::new(WaterSkyPaint { sky: SkyUniform::default(), paint: Vec4::ZERO }, image.clone()));
     commands.insert_resource(WaterSky { image, row: 0, painted: None });
 }

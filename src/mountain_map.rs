@@ -11,7 +11,6 @@ use crate::graphics::{SkyDome, SkyMaterial};
 use crate::sky::SkyUniform;
 use crate::sky_strips::{self, SkyMap, SkyStripPlugin, Strip};
 use bevy::asset::embedded_asset;
-use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 
@@ -87,9 +86,7 @@ fn size_for(far: bool) -> UVec2 {
 }
 
 fn target(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
-    let mut img = Image::new_target_texture(size.x, size.y, sky_strips::FORMAT, None);
-    img.sampler = ImageSampler::linear();
-    images.add(img)
+    images.add(sky_strips::map_image::<MountainPaint>(size))
 }
 
 fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
@@ -149,13 +146,14 @@ fn drive(
         let cols = if !map.ready {
             map.size.x / 16
         } else if map.due >= (map.size.x / STRIP_PART) as f32 {
-            (map.due as u32).min(map.size.x / 64)
+            (map.due as u32).min(map.size.x / 64) / sky_strips::GROUP * sky_strips::GROUP
         } else {
             0
         }
         .min(map.size.x - map.col);
         if cols > 0 {
-            map.due = 0.0;
+            // Полоска — из целых рабочих групп, остаток достанется следующей.
+            map.due = (map.due - cols as f32).clamp(0.0, sky_strips::GROUP as f32);
         }
         strip.area = URect::new(map.col, 0, map.col + cols, map.size.y);
         map.col += cols;

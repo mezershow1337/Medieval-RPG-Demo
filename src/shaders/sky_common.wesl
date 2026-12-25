@@ -105,6 +105,12 @@ fn dome_dir(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(cos(e) * h.x, sin(e), cos(e) * h.y, step(r, 1.0));
 }
 
+// Цвет для картинки, которую читают с кодировкой sRGB, а пишут без неё (карты неба, sky_strips.rs).
+fn srgb_stored(c: vec4<f32>) -> vec4<f32> {
+    let curve = 1.055 * pow(c.rgb, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return vec4<f32>(select(curve, c.rgb * 12.92, c.rgb <= vec3<f32>(0.0031308)), c.a);
+}
+
 // Цвет горизонта (и дымки) в направлении `dir`: та же формула, что у тумана Bevy,
 // поэтому дальние стены и море уходят в дымку ровно того цвета, что и небо за ними.
 fn horizon_color(dir: vec3<f32>, s: SkyParams) -> vec3<f32> {

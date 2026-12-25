@@ -6,17 +6,18 @@
 //! [`MeshInputUniform`]s instead and use the GPU to calculate the remaining
 //! derived fields in [`MeshUniform`].
 
+use core::any::TypeId;
 use core::num::{NonZero, NonZeroU64};
 
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, Handle};
 use bevy_core_pipeline::{
-    deferred::node::late_deferred_prepass,
+    deferred::{node::late_deferred_prepass, AlphaMask3dDeferred, Opaque3dDeferred},
     mip_generation::experimental::depth::{early_downsample_depth, ViewDepthPyramid},
     prepass::{
         node::{early_prepass, late_prepass},
-        DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass, PreviousViewData,
-        PreviousViewUniformOffset, PreviousViewUniforms,
+        AlphaMask3dPrepass, DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass,
+        Opaque3dPrepass, PreviousViewData, PreviousViewUniformOffset, PreviousViewUniforms,
     },
     schedule::{Core3d, Core3dSystems},
 };
@@ -60,7 +61,7 @@ use bevy_render::{
         SpecializedComputePipeline, SpecializedComputePipelines, TextureSampleType,
         UninitBufferVec,
     },
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{passes_overlap, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     settings::WgpuFeatures,
     view::{
         ExtractedView, NoIndirectDrawing, RenderVisibilityRanges, RetainedViewEntity, ViewUniform,
@@ -79,7 +80,7 @@ use crate::{
     PreviousMeshInputUniform,
 };
 
-use super::{ShadowView, ViewLightEntities};
+use super::{Shadow, ShadowView, SharedShadowViews, ViewLightEntities};
 
 /// The GPU workgroup size.
 const WORKGROUP_SIZE: usize = 64;
@@ -577,6 +578,22 @@ impl Plugin for GpuMeshPreprocessPlugin {
                         .before(Core3dSystems::MainPass),
                 ),
             );
+
+        // Medieval RPG patch: see `passes_overlap`.
+        if passes_overlap() {
+            render_app.add_systems(
+                Core3d,
+                (
+                    (early_shadow_build_indirect_parameters, prepare_early_draws)
+                        .chain()
+                        .after(early_prepass_build_indirect_parameters)
+                        .before(early_prepass),
+                    prepare_main_draws
+                        .after(main_build_indirect_parameters)
+                        .before(Core3dSystems::MainPass),
+                ),
+            );
+        }
     }
 }
 
@@ -590,6 +607,7 @@ pub fn allocate_uniforms(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
     light_query: Query<&LightEntity>,
+    shared_shadow_views: SharedShadowViews,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
@@ -644,8 +662,12 @@ pub fn allocate_uniforms(
     // Gather up all views.
     let view_entity = current_view.entity();
     let shadow_cascade_views = current_view.into_inner();
-    let all_views =
-        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
+    let all_views = gather_shadow_cascades_for_view(
+        view_entity,
+        shadow_cascade_views,
+        &light_query,
+        &shared_shadow_views,
+    );
 
     // Loop over each view…
     for view_entity in all_views {
@@ -715,6 +737,7 @@ pub fn unpack_bins(
     current_view: ViewQuery<Option<&ViewLightEntities>, Without<SkipGpuPreprocess>>,
     view_query: Query<&ExtractedView, Without<SkipGpuPreprocess>>,
     light_query: Query<&LightEntity>,
+    shared_shadow_views: SharedShadowViews,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
@@ -735,8 +758,12 @@ pub fn unpack_bins(
     // Gather up all views.
     let view_entity = current_view.entity();
     let shadow_cascade_views = current_view.into_inner();
-    let all_views =
-        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
+    let all_views = gather_shadow_cascades_for_view(
+        view_entity,
+        shadow_cascade_views,
+        &light_query,
+        &shared_shadow_views,
+    );
 
     // Don't run if the shaders haven't been compiled yet.
     if let Some(bin_unpacking_pipeline_id) = preprocess_pipelines.bin_unpacking.pipeline_id
@@ -800,6 +827,7 @@ pub fn early_gpu_preprocess(
         Without<SkipGpuPreprocess>,
     >,
     light_query: Query<&LightEntity>,
+    shared_shadow_views: SharedShadowViews,
     batched_instance_buffers: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
@@ -819,8 +847,12 @@ pub fn early_gpu_preprocess(
 
     let view_entity = current_view.entity();
     let shadow_cascade_views = current_view.into_inner();
-    let all_views =
-        gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
+    let all_views = gather_shadow_cascades_for_view(
+        view_entity,
+        shadow_cascade_views,
+        &light_query,
+        &shared_shadow_views,
+    );
 
     // Run the compute passes.
     for view_entity in all_views {
@@ -980,10 +1012,13 @@ pub fn early_gpu_preprocess(
 
 /// A helper function that returns all the shadow cascades that need to be
 /// rendered for the given view, as well as the view itself.
+///
+/// Medieval RPG patch: and the shared shadow maps, if they are drawn with this view.
 fn gather_shadow_cascades_for_view(
     view_entity: Entity,
     shadow_cascade_views: Option<&ViewLightEntities>,
     light_query: &Query<&LightEntity>,
+    shared_shadow_views: &SharedShadowViews,
 ) -> SmallVec<[Entity; 8]> {
     let mut all_views: SmallVec<[_; 8]> = SmallVec::new();
     all_views.push(view_entity);
@@ -1000,6 +1035,7 @@ fn gather_shadow_cascades_for_view(
                 .copied(),
         );
     }
+    all_views.extend(shared_shadow_views.drawn_with(view_entity));
     all_views
 }
 
@@ -1153,12 +1189,13 @@ pub fn early_prepass_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        DrawsOf::View(current_view.into_inner().retained_view_entity),
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
+        DrawnIn::early_prepass(),
         "early_prepass_indirect_parameters_building",
     );
 }
@@ -1169,8 +1206,11 @@ pub fn early_prepass_build_indirect_parameters(
 /// The late prepass is the prepass that draws objects that weren't visible in
 /// the previous frame but became visible this frame (disocclusions). It'll be
 /// skipped if occlusion culling is disabled.
+///
+/// Medieval RPG patch: it wasn't skipped, a view without occlusion culling (a face of a torch shadow
+/// map) got its draws built for the second time, and nothing drew them.
 pub fn late_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<(&ExtractedView, Has<OcclusionCulling>)>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -1178,14 +1218,19 @@ pub fn late_prepass_build_indirect_parameters(
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
     mut ctx: RenderContext,
 ) {
+    let (view, occlusion_culling) = current_view.into_inner();
+    if passes_overlap() && !occlusion_culling {
+        return;
+    }
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        DrawsOf::View(view.retained_view_entity),
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
+        DrawnIn::late_prepass(),
         "late_prepass_indirect_parameters_building",
     );
 }
@@ -1204,26 +1249,192 @@ pub fn main_build_indirect_parameters(
 ) {
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        DrawsOf::View(current_view.into_inner().retained_view_entity),
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
+        DrawnIn::main_pass(),
         "main_indirect_parameters_building",
     );
 }
 
+/// Medieval RPG patch: for which phases of a view to build the draws.
+///
+/// Bevy builds them for all phases before the early prepass, once more before the late one and once
+/// more before the main pass, and every time it starts with a reset of the counters of draws. But
+/// the prepass draws only its own phases, and the main pass the rest, so two thirds of that work
+/// were thrown away. And the counters come from the CPU as zeros every frame, only the late prepass
+/// finds something in them. All of it is small dispatches with a barrier after each, where the GPU
+/// mostly waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrawnIn {
+    /// All phases, as Bevy does (`MRPG_OVERLAP=0`).
+    Any,
+    /// Phases drawn before the main pass: depth of the camera and of the shadow maps.
+    EarlyPrepass,
+    /// The same ones, for the second time in a frame.
+    LatePrepass,
+    /// All the others.
+    MainPass,
+}
+
+/// Medieval RPG patch: whose draws to build.
+#[derive(Clone, Copy)]
+pub(crate) enum DrawsOf {
+    View(RetainedViewEntity),
+    /// All the views that draw shadow maps, in one dispatch.
+    ShadowMaps,
+}
+
+impl DrawnIn {
+    pub(crate) fn early_prepass() -> Self {
+        if passes_overlap() {
+            DrawnIn::EarlyPrepass
+        } else {
+            DrawnIn::Any
+        }
+    }
+
+    pub(crate) fn late_prepass() -> Self {
+        if passes_overlap() {
+            DrawnIn::LatePrepass
+        } else {
+            DrawnIn::Any
+        }
+    }
+
+    pub(crate) fn main_pass() -> Self {
+        if passes_overlap() {
+            DrawnIn::MainPass
+        } else {
+            DrawnIn::Any
+        }
+    }
+
+    fn has(self, phase: &TypeId) -> bool {
+        let before_main = PREPASS_PHASES.contains(phase);
+        match self {
+            DrawnIn::Any => true,
+            DrawnIn::EarlyPrepass | DrawnIn::LatePrepass => before_main,
+            DrawnIn::MainPass => !before_main,
+        }
+    }
+
+    /// Whether the counters have to be reset first.
+    fn counted_before(self) -> bool {
+        matches!(self, DrawnIn::Any | DrawnIn::LatePrepass)
+    }
+}
+
+/// The phases drawn before the main pass.
+const PREPASS_PHASES: [TypeId; 5] = [
+    TypeId::of::<Opaque3dPrepass>(),
+    TypeId::of::<AlphaMask3dPrepass>(),
+    TypeId::of::<Opaque3dDeferred>(),
+    TypeId::of::<AlphaMask3dDeferred>(),
+    TypeId::of::<Shadow>(),
+];
+
+/// Medieval RPG patch: builds the draws of all shadow maps at once, before the first of them is
+/// drawn.
+///
+/// Bevy builds the draws of a shadow map right before drawing it: compute, wait, draw, and so for
+/// every one of them. Then nothing can overlap with the shadow maps, not even they with each other.
+pub fn early_shadow_build_indirect_parameters(
+    view: ViewQuery<&ViewLightEntities>,
+    shared_shadow_views: SharedShadowViews,
+    preprocess_pipelines: Res<PreprocessPipelines>,
+    build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
+    pipeline_cache: Res<PipelineCache>,
+    indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
+    build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
+    mut ctx: RenderContext,
+) {
+    let camera = view.entity();
+    if view.into_inner().lights.is_empty()
+        && shared_shadow_views.drawn_with(camera).next().is_none()
+    {
+        return;
+    }
+    run_build_indirect_parameters(
+        &mut ctx,
+        DrawsOf::ShadowMaps,
+        build_indirect_params_bind_groups.as_deref(),
+        &pipeline_cache,
+        indirect_parameters_buffers.as_deref(),
+        &build_indirect_parameters_uniform_indices,
+        &preprocess_pipelines.early_phase,
+        DrawnIn::EarlyPrepass,
+        "early_view_shadow_indirect_parameters_building",
+    );
+}
+
+/// Medieval RPG patch: one barrier for everything that culling has written for the prepass and the
+/// shadow maps. After it their draws need none, and a compute dispatch recorded before them runs
+/// alongside them.
+pub fn prepare_early_draws(
+    _view: ViewQuery<(), With<ViewLightEntities>>,
+    instances: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
+    indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
+    mut ctx: RenderContext,
+) {
+    prepare_draws(DrawnIn::EarlyPrepass, &instances, indirect_parameters_buffers.as_deref(), &mut ctx);
+}
+
+/// Medieval RPG patch: the same for the main pass. Its transparent part had a barrier of its own,
+/// and the GPU waited there for everything drawn before.
+pub fn prepare_main_draws(
+    _view: ViewQuery<(), (With<ExtractedView>, Without<ShadowView>)>,
+    instances: Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>,
+    indirect_parameters_buffers: Option<Res<IndirectParametersBuffers>>,
+    mut ctx: RenderContext,
+) {
+    prepare_draws(DrawnIn::MainPass, &instances, indirect_parameters_buffers.as_deref(), &mut ctx);
+}
+
+fn prepare_draws(
+    drawn_in: DrawnIn,
+    instances: &BatchedInstanceBuffers<MeshUniform, MeshInputUniform>,
+    indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
+    ctx: &mut RenderContext,
+) {
+    let indirect = indirect_parameters_buffers
+        .iter()
+        .flat_map(|buffers| buffers.iter())
+        .filter(|(phase, _)| drawn_in.has(phase))
+        .flat_map(|(_, phase)| {
+            [
+                phase.indexed.data_buffer(),
+                phase.indexed.batch_sets_buffer(),
+                phase.non_indexed.data_buffer(),
+                phase.non_indexed.batch_sets_buffer(),
+            ]
+        })
+        .flatten();
+    let read = instances
+        .phase_instance_buffers
+        .iter()
+        .filter(|(phase, _)| drawn_in.has(phase))
+        .filter_map(|(_, phase)| phase.data_buffer.buffer());
+    ctx.prepare_for_draws(indirect, read);
+}
+
 /// Shared logic common to all render graph systems that build indirect
 /// parameters for multi-draw indirect calls.
+///
+/// Medieval RPG patch: `drawn_in` leaves out the phases that aren't drawn next, and the reset where
+/// there is nothing to reset yet.
 pub(crate) fn run_build_indirect_parameters(
     ctx: &mut RenderContext,
-    retained_view_entity: RetainedViewEntity,
+    draws_of: DrawsOf,
     build_indirect_params_bind_groups: Option<&BuildIndirectParametersBindGroups>,
     pipeline_cache: &PipelineCache,
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
     build_indirect_parameters_uniform_indices: &BuildIndirectParametersMetadata,
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
+    drawn_in: DrawnIn,
     label: &'static str,
 ) {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
@@ -1232,11 +1443,23 @@ pub(crate) fn run_build_indirect_parameters(
     let Some(indirect_parameters_buffers) = indirect_parameters_buffers else {
         return;
     };
-    let Some(view_build_indirect_parameters_uniform_indices) =
-        build_indirect_parameters_uniform_indices.get(&retained_view_entity)
-    else {
-        return;
+    let jobs = |phase_type_id: &TypeId| match draws_of {
+        DrawsOf::View(view) => build_indirect_parameters_uniform_indices
+            .get(&view)?
+            .get(phase_type_id),
+        DrawsOf::ShadowMaps => (*phase_type_id == TypeId::of::<Shadow>())
+            .then(|| {
+                build_indirect_parameters_uniform_indices
+                    .all_views
+                    .get(phase_type_id)
+            })
+            .flatten(),
     };
+    if let DrawsOf::View(view) = draws_of
+        && !build_indirect_parameters_uniform_indices.contains_key(&view)
+    {
+        return;
+    }
 
     let command_encoder = ctx.command_encoder();
 
@@ -1285,14 +1508,15 @@ pub(crate) fn run_build_indirect_parameters(
     for (phase_type_id, phase_build_indirect_params_bind_groups) in
         build_indirect_params_bind_groups.iter()
     {
+        if !drawn_in.has(phase_type_id) {
+            continue;
+        }
         let Some(phase_indirect_parameters_buffers) =
             indirect_parameters_buffers.get(phase_type_id)
         else {
             continue;
         };
-        let Some(build_indirect_parameters_uniform_index) =
-            view_build_indirect_parameters_uniform_indices.get(phase_type_id)
-        else {
+        let Some(build_indirect_parameters_uniform_index) = jobs(phase_type_id) else {
             continue;
         };
 
@@ -1304,12 +1528,12 @@ pub(crate) fn run_build_indirect_parameters(
             &phase_build_indirect_params_bind_groups.reset_indexed_indirect_batch_sets,
             &phase_build_indirect_params_bind_groups.build_indexed_indirect,
         ) {
-            compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
-            compute_pass.set_bind_group(0, reset_indexed_indirect_batch_sets_bind_group, &[]);
             let workgroup_count = phase_indirect_parameters_buffers
                 .batch_set_count(true)
                 .div_ceil(WORKGROUP_SIZE);
-            if workgroup_count > 0 {
+            if workgroup_count > 0 && drawn_in.counted_before() {
+                compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
+                compute_pass.set_bind_group(0, reset_indexed_indirect_batch_sets_bind_group, &[]);
                 compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
             }
 
@@ -1340,12 +1564,16 @@ pub(crate) fn run_build_indirect_parameters(
             &phase_build_indirect_params_bind_groups.reset_non_indexed_indirect_batch_sets,
             &phase_build_indirect_params_bind_groups.build_non_indexed_indirect,
         ) {
-            compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
-            compute_pass.set_bind_group(0, reset_non_indexed_indirect_batch_sets_bind_group, &[]);
             let workgroup_count = phase_indirect_parameters_buffers
                 .batch_set_count(false)
                 .div_ceil(WORKGROUP_SIZE);
-            if workgroup_count > 0 {
+            if workgroup_count > 0 && drawn_in.counted_before() {
+                compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
+                compute_pass.set_bind_group(
+                    0,
+                    reset_non_indexed_indirect_batch_sets_bind_group,
+                    &[],
+                );
                 compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
             }
 

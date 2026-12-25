@@ -62,7 +62,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::*,
     render_resource::*,
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{passes_overlap, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::*,
     view::ExtractedView,
     Extract,
@@ -72,6 +72,7 @@ use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
 use core::{any::TypeId, hash::Hash, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
+use smallvec::SmallVec;
 #[cfg(feature = "trace")]
 use tracing::info_span;
 use tracing::{error, warn};
@@ -2236,8 +2237,13 @@ fn create_point_shadow_maps(
                 face_index,
             },
             (*light_render_layers).clone(),
-            RootNonCameraView(Core3d.intern()),
         ));
+        // Medieval RPG patch: otherwise see `SharedShadowViews`.
+        if !passes_overlap() {
+            commands
+                .entity(view_light_entity)
+                .insert(RootNonCameraView(Core3d.intern()));
+        }
 
         if !matches!(
             gpu_preprocessing_support_max_supported_mode,
@@ -2329,8 +2335,13 @@ fn create_spot_shadow_map(
             light_entity: *light_entity,
         },
         (*light_render_layers).clone(),
-        RootNonCameraView(Core3d.intern()),
     ));
+    // Medieval RPG patch: otherwise see `SharedShadowViews`.
+    if !passes_overlap() {
+        commands
+            .entity(view_light_entity)
+            .insert(RootNonCameraView(Core3d.intern()));
+    }
 
     if !matches!(
         gpu_preprocessing_support_max_supported_mode,
@@ -2929,15 +2940,82 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 ) {
     let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
         view_light_query.into_inner();
-    view_shadow_pass::<IS_LATE>(
+    if IS_LATE && !occlusion_culling {
+        return;
+    }
+
+    view_shadow_pass(
         view_light_entity,
         view_light,
         extracted_light_view,
-        occlusion_culling,
         world,
         &shadow_render_phases,
         &mut ctx,
     );
+}
+
+/// Medieval RPG patch: the shadow maps that aren't associated with a specific view (those of point
+/// and spot lights), when they are drawn in the schedule of a camera ([`passes_overlap`]).
+///
+/// Bevy runs the whole schedule of a view for every face of every such map: culls its meshes, waits,
+/// builds the draws, waits, draws. Here the first camera with lights takes all of them: they are
+/// culled together with its own meshes, their draws are built together with the ones of the sun, and
+/// [`all_shared_shadow_passes`] draws them next to the depth of the frame without a single wait.
+#[derive(SystemParam)]
+pub struct SharedShadowViews<'w, 's> {
+    sorted_cameras: Res<'w, SortedCameras>,
+    cameras_with_lights:
+        Query<'w, 's, (), (With<ViewLightEntities>, Without<SkipGpuPreprocess>)>,
+    shadow_views: Query<'w, 's, (Entity, &'static LightEntity), With<ShadowView>>,
+}
+
+impl SharedShadowViews<'_, '_> {
+    /// The ones that are drawn in the schedule of `camera`: either all or none.
+    pub fn drawn_with(&self, camera: Entity) -> impl Iterator<Item = Entity> + '_ {
+        let first = self
+            .sorted_cameras
+            .0
+            .iter()
+            .map(|sorted| sorted.entity)
+            .find(|entity| self.cameras_with_lights.contains(*entity));
+        let drawn = passes_overlap() && first == Some(camera);
+        self.shadow_views
+            .iter()
+            .filter(move |(_, light)| {
+                drawn && !matches!(light, LightEntity::Directional { .. })
+            })
+            .map(|(entity, _)| entity)
+    }
+}
+
+/// Medieval RPG patch: takes the place of [`shared_shadow_pass`], see [`SharedShadowViews`].
+pub fn all_shared_shadow_passes(
+    world: &World,
+    camera: ViewQuery<(), With<ViewLightEntities>>,
+    shared_shadow_views: SharedShadowViews,
+    view_light_query: Query<(&ShadowView, &ExtractedView)>,
+    shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    mut ctx: RenderContext,
+) {
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "shared_shadow_pass");
+
+    for view_light_entity in shared_shadow_views.drawn_with(camera.entity()) {
+        let Ok((view_light, extracted_light_view)) = view_light_query.get(view_light_entity) else {
+            continue;
+        };
+        view_shadow_pass(
+            view_light_entity,
+            view_light,
+            extracted_light_view,
+            world,
+            &shadow_render_phases,
+            &mut ctx,
+        );
+    }
+
+    time_span.end(ctx.command_encoder());
 }
 
 /// Renders the shadow maps that are associated with a specific view.
@@ -2945,7 +3023,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
 /// At present, these consist of the directional light shadows.
 pub fn per_view_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view: ViewQuery<&ViewLightEntities>,
+    view: ViewQuery<(&ViewLightEntities, Has<SsaoPipelineId>)>,
     view_light_query: Query<(
         &ShadowView,
         &ExtractedView,
@@ -2962,13 +3040,23 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
     build_indirect_parameters_metadata: Option<Res<BuildIndirectParametersMetadata>>,
     mut ctx: RenderContext,
 ) {
-    let view_lights = view.into_inner();
+    let (view_lights, has_ssao) = view.into_inner();
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
 
-    for view_light_entity in view_lights.lights.iter().copied() {
+    // Medieval RPG patch: a shadow map without occlusion culling is drawn once. If the camera has
+    // ambient occlusion, that is in the late pass, alongside it (`passes_overlap`). Such maps go
+    // first: building the late draws resets the counters of all shadow maps.
+    let whole_maps_in_late = has_ssao && passes_overlap();
+    let (whole, by_parts): (SmallVec<[Entity; 8]>, SmallVec<[Entity; 8]>) = view_lights
+        .lights
+        .iter()
+        .copied()
+        .partition(|light| matches!(view_light_query.get(*light), Ok((_, _, false, ..))));
+
+    for view_light_entity in whole.into_iter().chain(by_parts) {
         let Ok((
             view_light,
             extracted_light_view,
@@ -2981,10 +3069,18 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             continue;
         };
 
+        if !occlusion_culling && IS_LATE != whole_maps_in_late {
+            continue;
+        }
+
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
         // views, and this shadow view isn't a root view.
-        if has_preprocess_bind_groups
+        //
+        // Medieval RPG patch: the early ones have been built for all cascades at once
+        // (`early_shadow_build_indirect_parameters`).
+        if (IS_LATE && occlusion_culling || !passes_overlap())
+            && has_preprocess_bind_groups
             && !has_skip_gpu_preprocess
             && !has_no_indirect_drawing
             && let (Some(preprocess_pipelines), Some(build_indirect_parameters_metadata)) =
@@ -2992,7 +3088,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         {
             run_build_indirect_parameters(
                 &mut ctx,
-                extracted_light_view.retained_view_entity,
+                DrawsOf::View(extracted_light_view.retained_view_entity),
                 build_indirect_params_bind_groups.as_deref(),
                 &pipeline_cache,
                 indirect_parameters_buffers.as_deref(),
@@ -3003,6 +3099,11 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                     &preprocess_pipelines.early_phase
                 },
                 if IS_LATE {
+                    DrawnIn::late_prepass()
+                } else {
+                    DrawnIn::early_prepass()
+                },
+                if IS_LATE {
                     "late_view_shadow_indirect_parameters_building"
                 } else {
                     "early_view_shadow_indirect_parameters_building"
@@ -3011,11 +3112,10 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         }
 
         // Draw the shadow map.
-        view_shadow_pass::<IS_LATE>(
+        view_shadow_pass(
             view_light_entity,
             view_light,
             extracted_light_view,
-            occlusion_culling,
             world,
             &shadow_render_phases,
             &mut ctx,
@@ -3026,19 +3126,14 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 }
 
 /// A common helper function to render a shadow map.
-fn view_shadow_pass<const IS_LATE: bool>(
+fn view_shadow_pass(
     view_light_entity: Entity,
     view_light: &ShadowView,
     extracted_light_view: &ExtractedView,
-    occlusion_culling: bool,
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     ctx: &mut RenderContext,
 ) {
-    if IS_LATE && !occlusion_culling {
-        return;
-    }
-
     let Some(shadow_phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
     else {
         return;

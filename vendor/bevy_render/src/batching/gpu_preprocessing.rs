@@ -1738,9 +1738,13 @@ where
 /// Metadata that describes how to dispatch the indirect parameters building
 /// shader.
 #[derive(Resource, Default, Debug, Deref, DerefMut)]
-pub struct BuildIndirectParametersMetadata(
-    pub HashMap<RetainedViewEntity, ViewBuildIndirectParametersMetadata>,
-);
+pub struct BuildIndirectParametersMetadata {
+    #[deref]
+    pub views: HashMap<RetainedViewEntity, ViewBuildIndirectParametersMetadata>,
+    /// Medieval RPG patch: for each phase, the same work for all of its views
+    /// at once. For the shadow maps, whose draws are all built together.
+    pub all_views: TypeIdHashMap<PhaseBuildIndirectParametersMetadata>,
+}
 
 /// Metadata that describes how to dispatch the indirect parameters building
 /// shader for a single view.
@@ -2718,6 +2722,24 @@ pub fn collect_buffers_for_phase<PI, GFBD>(
     }
 }
 
+/// Medieval RPG patch: puts together the ranges of batches that lie one after
+/// another.
+///
+/// The building shader doesn't care where a batch set ends. A sorted phase
+/// (transparent meshes) has a batch set per item, and there were as many
+/// dispatches, each waiting for the previous one.
+fn join_ranges(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, last| {
+        let adjoining = last.end == next.start;
+        if adjoining {
+            last.end = next.end;
+        }
+        adjoining
+    });
+    ranges
+}
+
 /// A system, part of the render world, that gathers up the batch ranges from
 /// [`IndirectParametersBuffers`] and prepares the
 /// [`BuildIndirectParametersMetadata`] that describes the range of batches that
@@ -2731,6 +2753,13 @@ pub fn prepare_indirect_parameters_build_jobs(
     // for a new frame.
     indirect_parameters_build_jobs.clear();
     build_indirect_parameters_metadata.clear();
+    build_indirect_parameters_metadata.all_views.clear();
+
+    let mut add_job = |range: &Range<u32>| MeshClassBuildIndirectParametersMetadata {
+        uniform_offset: indirect_parameters_build_jobs
+            .push(IndirectParametersBuildJob::new(range.clone())),
+        batch_count: range.end - range.start,
+    };
 
     // Prepare the build jobs for all views.
     for (phase_type_id, phase_indirect_parameters_buffers) in indirect_parameters_buffers.iter() {
@@ -2740,21 +2769,14 @@ pub fn prepare_indirect_parameters_build_jobs(
             .view_to_indirect_parameters_batch_ranges
             .iter()
         {
-            for indirect_parameters_range in indirect_parameters_ranges {
-                let uniform_offset = indirect_parameters_build_jobs.push(
-                    IndirectParametersBuildJob::new(indirect_parameters_range.clone()),
-                );
+            for indirect_parameters_range in join_ranges(indirect_parameters_ranges.clone()) {
                 build_indirect_parameters_metadata
                     .entry(*retained_view_entity)
                     .or_default()
                     .entry(*phase_type_id)
                     .or_default()
                     .indexed
-                    .push(MeshClassBuildIndirectParametersMetadata {
-                        uniform_offset,
-                        batch_count: indirect_parameters_range.end
-                            - indirect_parameters_range.start,
-                    });
+                    .push(add_job(&indirect_parameters_range));
             }
         }
 
@@ -2764,22 +2786,38 @@ pub fn prepare_indirect_parameters_build_jobs(
             .view_to_indirect_parameters_batch_ranges
             .iter()
         {
-            for indirect_parameters_range in indirect_parameters_ranges {
-                let uniform_offset = indirect_parameters_build_jobs.push(
-                    IndirectParametersBuildJob::new(indirect_parameters_range.clone()),
-                );
+            for indirect_parameters_range in join_ranges(indirect_parameters_ranges.clone()) {
                 build_indirect_parameters_metadata
                     .entry(*retained_view_entity)
                     .or_default()
                     .entry(*phase_type_id)
                     .or_default()
                     .non_indexed
-                    .push(MeshClassBuildIndirectParametersMetadata {
-                        uniform_offset,
-                        batch_count: indirect_parameters_range.end
-                            - indirect_parameters_range.start,
-                    });
+                    .push(add_job(&indirect_parameters_range));
             }
+        }
+
+        // Medieval RPG patch.
+        let whole_phase = build_indirect_parameters_metadata
+            .all_views
+            .entry(*phase_type_id)
+            .or_default();
+        for (jobs, views) in [
+            (
+                &mut whole_phase.indexed,
+                &phase_indirect_parameters_buffers
+                    .indexed
+                    .view_to_indirect_parameters_batch_ranges,
+            ),
+            (
+                &mut whole_phase.non_indexed,
+                &phase_indirect_parameters_buffers
+                    .non_indexed
+                    .view_to_indirect_parameters_batch_ranges,
+            ),
+        ] {
+            let ranges = join_ranges(views.values().flatten().cloned().collect());
+            jobs.extend(ranges.iter().map(&mut add_job));
         }
     }
 }
@@ -3349,6 +3387,13 @@ mod tests {
     struct TestData(u32);
 
     impl_atomic_pod!(TestData, TestDataBlob);
+
+    #[test]
+    fn only_adjoining_ranges_are_joined() {
+        let joined = join_ranges(vec![7..9, 0..1, 1..2, 2..5, 9..10, 12..13]);
+        assert_eq!(joined, vec![0..5, 7..10, 12..13]);
+        assert!(join_ranges(vec![]).is_empty());
+    }
 
     #[test]
     fn instance_buffer_correct_behavior() {

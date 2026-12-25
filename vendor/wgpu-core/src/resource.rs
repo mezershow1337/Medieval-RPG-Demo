@@ -1001,39 +1001,22 @@ impl Buffer {
                 let staging_buffer = staging_buffer.flush();
 
                 if let Some(queue) = device.get_queue() {
-                    let region = wgt::BufferSize::new(self.size).map(|size| hal::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
-                        size,
-                    });
-                    let transition_src = hal::BufferBarrier {
-                        buffer: staging_buffer.raw(),
-                        usage: hal::StateTransition {
-                            from: wgt::BufferUses::MAP_WRITE,
-                            to: wgt::BufferUses::COPY_SRC,
-                        },
-                    };
-                    let transition_dst = hal::BufferBarrier::<dyn hal::DynBuffer> {
-                        buffer: raw_buf,
-                        usage: hal::StateTransition {
-                            from: wgt::BufferUses::empty(),
-                            to: wgt::BufferUses::COPY_DST,
-                        },
-                    };
+                    // Medieval RPG patch: recorded later, together with the other uploads.
                     let mut pending_writes = queue.pending_writes.lock();
-                    let encoder = pending_writes.activate();
-                    unsafe {
-                        encoder.transition_buffers(&[transition_src, transition_dst]);
-                        if self.size > 0 {
-                            encoder.copy_buffer_to_buffer(
-                                staging_buffer.raw(),
-                                raw_buf,
-                                region.as_slice(),
-                            );
-                        }
+                    if let Some(size) = wgt::BufferSize::new(self.size) {
+                        pending_writes.put_off_upload(
+                            device,
+                            &snatch_guard,
+                            self,
+                            Some(wgt::BufferUses::empty()),
+                            queue::UploadData::Staging(staging_buffer),
+                            0,
+                            size,
+                        )?;
+                    } else {
+                        pending_writes.consume(staging_buffer);
+                        pending_writes.insert_buffer(self);
                     }
-                    pending_writes.consume(staging_buffer);
-                    pending_writes.insert_buffer(self);
                 }
             }
             BufferMapState::Idle => {
