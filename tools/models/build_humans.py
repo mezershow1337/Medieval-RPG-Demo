@@ -111,7 +111,10 @@ MORPH_SOURCES = {
                (MH_T + "chin/chin-bones-incr.target", 0.7),
                (MH_T + "cheek/l-cheek-bones-incr.target", 0.7), (MH_T + "cheek/r-cheek-bones-incr.target", 0.7),
                (MH_T + "nose/nose-volume-incr.target", 0.4), (MH_T + "nose/nose-width2-incr.target", 0.5),
-               (MH_T + "eyebrows/eyebrows-trans-forward.target", 0.6)],
+               # Надбровье вперёд — чуть-чуть: эта цель MakeHuman двигает его на 1,5 см за единицу
+               # веса. С весом 0,6 (и 1,0 у «brow») оно нависало над глазами козырьком в 2 см, и под
+               # ним лежала сплошная тёмная полоса; у мягких лиц (вес с минусом) брови проваливались.
+               (MH_T + "eyebrows/eyebrows-trans-forward.target", 0.12)],
     "longnose": [(MH_T + "nose/nose-scale-vert-incr.target", 0.6), (MH_T + "nose/nose-hump-incr.target", 0.8),
                  (MH_T + "nose/nose-trans-forward.target", 0.4), (MH_T + "chin/chin-height-incr.target", 0.5),
                  (MH_T + "cheek/l-cheek-volume-decr.target", 0.5), (MH_T + "cheek/r-cheek-volume-decr.target", 0.5)],
@@ -120,7 +123,7 @@ MORPH_SOURCES = {
     "square": [(MH_T + "head/head-square.target", 0.9), (MH_T + "chin/chin-width-incr.target", 0.6),
                (MH_T + "chin/chin-bones-incr.target", 0.8), (MH_T + "chin/chin-height-incr.target", -0.3)],
     # Низкие нависшие брови, глубоко посаженные глаза, покатый лоб.
-    "brow": [(MH_T + "eyebrows/eyebrows-trans-forward.target", 1.0), (MH_T + "eyebrows/eyebrows-trans-down.target", 0.7),
+    "brow": [(MH_T + "eyebrows/eyebrows-trans-forward.target", 0.25), (MH_T + "eyebrows/eyebrows-trans-down.target", 0.7),
              (MH_T + "eyebrows/eyebrows-angle-down.target", 0.5), (MH_T + "forehead/forehead-nubian-incr.target", 0.6),
              (MH_T + "forehead/forehead-trans-forward.target", 0.4)],
     # Старость: впалые щёки и виски, обвисшие черты.
