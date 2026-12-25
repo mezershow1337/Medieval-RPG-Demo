@@ -23,7 +23,7 @@
 //! она и стоит (что бывает — см. `part_of`).
 
 use bevy::app::MainScheduleOrder;
-use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::diagnostic::{Diagnostic, DiagnosticPath, DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::ecs::entity::Entities;
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
@@ -128,6 +128,16 @@ fn end_render() {
 fn gpu_marks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("MRPG_PERF_GPU").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Среднее за кадр. Среднее Bevy — за раз, когда проход шёл, и проход, который идёт не в каждом
+/// кадре (полоски карт неба, дальняя карта теней), выглядел в несколько раз дороже, чем есть.
+/// `frames` — проход, который идёт в каждом кадре: по нему видно, сколько кадров прошло.
+fn per_frame(d: &Diagnostic, frames: Option<&Diagnostic>) -> Option<f64> {
+    let Some(frames) = frames else { return d.average() };
+    let since = frames.measurements().next()?.time;
+    let sum: f64 = d.measurements().filter(|m| m.time >= since).map(|m| m.value).sum();
+    Some(sum / frames.measurements().count() as f64)
 }
 
 /// Чем видеокарта занята между проходами и сколько групп привязок собрано заново, строками
@@ -599,12 +609,13 @@ fn write_report(
     }
     out += " мс\n";
     // Проходы видеокарты: верхний уровень (без вложенных), дорогие первыми.
+    let frames = store.get(&DiagnosticPath::from_components(["render", "main_opaque_pass_3d", "elapsed_gpu"]));
     let mut gpu: Vec<(String, f64)> = store
         .iter()
         .filter_map(|d| {
             let p = d.path().as_str();
             let name = p.strip_prefix("render/")?.strip_suffix("/elapsed_gpu")?;
-            Some((name.to_string(), d.average()?))
+            Some((name.to_string(), per_frame(d, frames)?))
         })
         .collect();
     gpu.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -618,7 +629,7 @@ fn write_report(
     }
     out += "\n";
     // Сколько геометрии и точек экрана прошло через проход: по ним видно, во что он упирается.
-    let stat = |pass: &str, what: &str| store.get(&bevy::diagnostic::DiagnosticPath::from_components(["render", pass, what])).and_then(|d| d.average()).unwrap_or(0.0) / 1000.0;
+    let stat = |pass: &str, what: &str| store.get(&DiagnosticPath::from_components(["render", pass, what])).and_then(|d| per_frame(d, frames)).unwrap_or(0.0) / 1000.0;
     out += "  Вершин / треугольников → после отсечения / точек, тыс.:";
     for (name, _) in &gpu {
         let [v, t, clipped, f] = ["vertex_shader_invocations", "clipper_invocations", "clipper_primitives_out", "fragment_shader_invocations"].map(|what| stat(name, what));
@@ -662,3 +673,25 @@ fn write_report(
     WANT_DRAWS.store(true, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::diagnostic::DiagnosticMeasurement;
+
+    /// Проход раз в четыре кадра по 2 мс — это полмиллисекунды на кадр, а не две.
+    #[test]
+    fn a_pass_that_skips_frames_counts_per_frame() {
+        let start = std::time::Instant::now();
+        let every = |n: u64, value: f64| {
+            let mut d = Diagnostic::new(DiagnosticPath::new("x")).with_max_history_length(40);
+            for k in (0..200u64).filter(|k| k % n == 0) {
+                d.add_measurement(DiagnosticMeasurement { time: start + std::time::Duration::from_millis(k * 16), value });
+            }
+            d
+        };
+        let main = every(1, 5.0);
+        assert_eq!(per_frame(&main, Some(&main)), Some(5.0));
+        assert_eq!(per_frame(&every(4, 2.0), Some(&main)), Some(0.5));
+        assert_eq!(per_frame(&every(4, 2.0), None), Some(2.0));
+    }
+}

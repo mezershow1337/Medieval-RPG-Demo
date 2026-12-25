@@ -16,6 +16,9 @@
 //! Дальность ступеней LOD считается на месте той же формулой, что у Bevy (`fast_views::in_range`),
 //! без таблицы `VisibleEntityRanges`: так её проход можно не делать вовсе (см. `fast_views`).
 //!
+//! Утварь и мебель под крышами в карту теней не попадает: ближе к солнцу крыша. Кто закрыт целиком,
+//! считает в фоне `level::cover`, и такие меши здесь пропускаются.
+//!
 //! У людей тень отбрасывает фигура из трёх ступеней (`person_shadow`): в каждый каскад идёт только
 //! та, что подходит к его точке карты.
 //!
@@ -38,6 +41,7 @@ use bevy::utils::Parallel;
 use crate::cascade_turns::Turns;
 use crate::far_terrain::FarChunk;
 use crate::fast_views::{in_range, RangeCheck};
+use crate::level::cover::{InTown, SunCover};
 use crate::level::shadow_tiles::{self, InShadowTile};
 use crate::person_shadow::{ShadowStep, step_for};
 use crate::shadow_reach::{self, SunReach};
@@ -158,16 +162,17 @@ fn check_cascades(
     >,
     turns: Res<Turns>,
     casters: Query<
-        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>, Option<&ShadowStep>, Has<InShadowTile>),
+        (Entity, &InheritedVisibility, Option<&RenderLayers>, Option<&Aabb>, Option<&GlobalTransform>, Option<&VisibilityRange>, Has<NoFrustumCulling>, Has<FarChunk>, Option<&ShadowStep>, Has<InShadowTile>, Option<&InTown>),
         (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>),
     >,
+    cover: Option<Res<SunCover>>,
     check: Option<Res<RangeCheck>>,
     table: Option<Res<VisibleEntityRanges>>,
     cams3d: Query<(&GlobalTransform, &Frustum), With<Camera3d>>,
     mut defer_queue: Local<Parallel<Vec<Entity>>>,
     mut view_queue: Local<Parallel<Vec<Vec<Entity>>>>,
     mut flags: Local<Option<(bool, bool)>>,
-    mut frame: Local<(u64, [usize; 4])>,
+    mut frame: Local<(u64, [usize; 5])>,
 ) {
     // `MRPG_CASCADE_STATS=1`: раз в 300 кадров — сколько мешей проверено, отброшено общей
     // коробкой, дальностью, и сколько попало хоть в один каскад.
@@ -175,7 +180,7 @@ fn check_cascades(
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
         (on("MRPG_CASCADE_CHECK"), on("MRPG_CASCADE_STATS"))
     });
-    let counts: [AtomicUsize; 4] = Default::default();
+    let counts: [AtomicUsize; 5] = Default::default();
     // `MRPG_VIEWS_CHECK=1`: дальность на месте сверяется с таблицей Bevy.
     let table = table.as_deref().filter(|_| check.is_some());
     let wrong_ranges = AtomicUsize::new(0);
@@ -200,6 +205,7 @@ fn check_cascades(
             continue;
         }
         let view_mask = light_mask.unwrap_or_default();
+        let hidden = cover.as_ref().and_then(|c| c.hidden(*sun.back()));
         for (view, cascades) in &frusta.frusta {
             // Каскады Bevy строит для каждой включённой камеры, и для 2D тоже (полосы облаков,
             // панорама гор, интерфейс), а тени рисует только для 3D (`prepare_lights`). Проверять
@@ -231,7 +237,7 @@ fn check_cascades(
                     lists.resize(cascades.len(), Vec::default());
                     (defer_queue.borrow_local_mut(), lists)
                 },
-                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum, far, step, in_tile)| {
+                |(defer, lists), (entity, inherited, mask, aabb, transform, range, no_frustum, far, step, in_tile, town)| {
                     // Краем кадра дальняя земля не режется только для камеры (`FarChunk`).
                     let no_frustum = no_frustum && !far;
                     if !inherited.get() || !view_mask.intersects(mask.unwrap_or_default()) {
@@ -239,6 +245,14 @@ fn check_cascades(
                     }
                     if stats {
                         counts[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let (Some(hidden), Some(town)) = (hidden, town)
+                        && hidden[town.0 as usize]
+                    {
+                        if stats {
+                            counts[4].fetch_add(1, Ordering::Relaxed);
+                        }
+                        return;
                     }
                     // Общая коробка — раньше дальности: условия независимы, а коробка отбрасывает
                     // больше.
@@ -324,7 +338,7 @@ fn check_cascades(
         }
         if matches!(frame.0, 5 | 20 | 60) || frame.0 % 300 == 0 {
             let n = frame.0 as usize;
-            info!("Тени солнца за кадр: проверено {}, вне общей коробки {}, вне дальности {}, в каскадах {}", frame.1[0] / n, frame.1[1] / n, frame.1[2] / n, frame.1[3] / n);
+            info!("Тени солнца за кадр: проверено {}, закрыто крышами {}, вне общей коробки {}, вне дальности {}, в каскадах {}", frame.1[0] / n, frame.1[4] / n, frame.1[1] / n, frame.1[2] / n, frame.1[3] / n);
         }
     }
     let wrong_ranges = wrong_ranges.into_inner();

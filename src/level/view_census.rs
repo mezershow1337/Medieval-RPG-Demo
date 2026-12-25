@@ -843,3 +843,80 @@ fn shadow_tiles_census() {
         println!("{line}");
     }
 }
+
+/// Сколько в тенях солнца мешей города, закрытых крышами (`cover`), и сколько треугольников без них
+/// остаётся у каждого каскада. `cargo test --release hidden_census -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn hidden_census() {
+    use crate::shadow_reach::SunReach;
+    use bevy::camera::primitives::Aabb;
+    use bevy::camera::{CameraProjection, PerspectiveProjection};
+    use bevy::math::{Affine3A, Vec3A};
+    let t0 = std::time::Instant::now();
+    let parts = level_parts();
+    println!("мешей {}, {:.1} с", parts.len(), t0.elapsed().as_secs_f32());
+    let cover = super::cover::Cover::new(&parts);
+    println!("закрывают тыс. треугольников {}, рамок {}, {:.1} с", cover.size().0 / 1000, cover.size().1, t0.elapsed().as_secs_f32());
+    let count = |m: &Mesh| m.indices().map_or(0, |i| i.len() / 3);
+    let px = 2.0 * 40f32.to_radians().tan() / 1080.0;
+    let shown = |p: &DecorMesh, eye: Vec3| -> usize {
+        let d = ((eye - p.origin).abs() - p.half).max(Vec3::ZERO).length();
+        match p.lods.iter().take_while(|(e, _)| d >= e / (0.5 * px)).last() {
+            Some((_, m)) => m.as_ref().map_or(0, count),
+            None => count(&p.mesh),
+        }
+    };
+    let spec = std::env::var("MRPG_PROBE_VIEWS").unwrap_or_else(|_| "agora,-16,12,16,0,0,0;agora,-8,1.7,6,10,1.5,-6;agora,90,70,90,0,0,0;port_market,0,1.7,-14,0,1.5,10;garrison,-8,1.7,8,8,1.5,-8".into());
+    let views: Vec<(&str, Vec<f32>)> = spec.split(';').map(|v| v.split_once(',').map(|(p, n)| (p, n.split(',').map(|x| x.trim().parse().unwrap()).collect())).unwrap()).collect();
+    for h in [9.0, 14.0] {
+        let sun = crate::world_clock::sun_dir(h * 3600.0);
+        let t = std::time::Instant::now();
+        let hidden = cover.hidden(sun);
+        println!("солнце в {h} ч: закрыто мешей {} ({:.2} с на одном ядре)", hidden.iter().filter(|h| **h).count(), t.elapsed().as_secs_f32());
+        for (place, v) in &views {
+            let p = place_pos(place).unwrap();
+            let tf = Transform::from_translation(p + Vec3::new(v[0], v[1], v[2])).looking_at(p + Vec3::new(v[3], v[4], v[5]), Vec3::Y);
+            let camera = GlobalTransform::from(tf);
+            let projection = PerspectiveProjection { fov: 80f32.to_radians(), aspect_ratio: 16.0 / 9.0, near: 0.1, far: 600.0, ..default() };
+            let frustum = projection.compute_frustum(&camera);
+            let (mut near, mut line) = (0.0, format!("  {place} {v:?}:"));
+            let light = Transform::default().looking_to(-sun, Vec3::Y).rotation.inverse();
+            for (i, (far, texel)) in [(6.0f32, 0.01f32), (17.9, 0.03), (53.5, 0.089), (160.0, 0.265)].into_iter().enumerate() {
+                let reach = SunReach::new(&frustum, &camera, (near, far), Vec3A::from(-sun), 0.3 + 8.0 * texel);
+                // Коробка каскада: круг, в который вписан его кусок кадра (как у Bevy).
+                let h = 40f32.to_radians().tan();
+                let corner = |d: f32, x: f32, y: f32| tf.transform_point(Vec3::new(x * d * h * 16.0 / 9.0, y * d * h, -d));
+                let ends: Vec<Vec3> = [near, far].iter().flat_map(|d| [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| light * corner(*d, x, y))).collect();
+                let (lo, hi) = ends.iter().fold((Vec3::MAX, Vec3::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
+                let (mid, half) = ((lo + hi).truncate() * 0.5, ends[0].distance(ends[6]).max(ends[4].distance(ends[6])) * 0.5);
+                near = far * 0.8;
+                let mut sum = [0usize; 2];
+                // Не закрытые — по ступеням: исходный меш, 2 см, 8 см и грубее.
+                let mut steps = [0usize; 4];
+                let mut finer = 0;
+                for (k, p) in parts.iter().enumerate().filter(|(_, p)| p.cell && !matches!(p.mat, Mat::Water | Mat::Terrain)) {
+                    let aabb = Aabb { center: Vec3A::ZERO, half_extents: p.half.into() };
+                    let (c, m) = (light * p.origin, Mat3::from_quat(light));
+                    let r = m.x_axis.abs() * p.half.x + m.y_axis.abs() * p.half.y + m.z_axis.abs() * p.half.z;
+                    if (c.truncate() - mid).abs().cmpgt(r.truncate() + half).any() || c.z + r.z < lo.z {
+                        continue;
+                    }
+                    if !reach.misses(&aabb, &Affine3A::from_translation(p.origin)) {
+                        let c = shown(p, tf.translation);
+                        sum[0] += c;
+                        if !hidden[k] {
+                            sum[1] += c;
+                            let d = ((tf.translation - p.origin).abs() - p.half).max(Vec3::ZERO).length();
+                            steps[[25.7, 103.0, 257.0].iter().filter(|e| d >= **e).count()] += c;
+                            // Каскаду хватает копии с погрешностью в четверть его точки.
+                            finer += p.lods.iter().take_while(|(e, _)| *e <= 0.25 * texel).last().map_or(count(&p.mesh), |l| l.1.as_ref().map_or(0, count)).min(c);
+                        }
+                    }
+                }
+                line += &format!("  к{i} {} → {} {:?}, по точке каскада {}", sum[0] / 1000, sum[1] / 1000, steps.map(|s| s / 1000), finer / 1000);
+            }
+            println!("{line} тыс. треугольников");
+        }
+    }
+}

@@ -241,7 +241,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(NetState::default())
         .insert_resource(start)
         .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::item_lod::ItemLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
-        .add_plugins((level::LevelCollidersPlugin, level::shadow_tiles::ShadowTilesPlugin))
+        .add_plugins((level::LevelCollidersPlugin, level::shadow_tiles::ShadowTilesPlugin, level::cover::CoverPlugin))
         .insert_resource(RemoteIndex::default())
         .init_resource::<crate::npc_motion::SnapClock>()
         .insert_resource(PlayerNames::default())
@@ -366,6 +366,7 @@ fn shot_tour(
         || crate::item_lod::building()
         || crate::far_terrain::building()
         || level::shadow_tiles::building()
+        || level::cover::building()
         || crate::gpu_upload::uploads_pending() > 0
     {
         *n = 0;
@@ -376,14 +377,16 @@ fn shot_tour(
     let next: u32 = std::env::var("MRPG_TOUR_NEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди с исходными мешами,
     // без упрощённых копий. `far` — то же про дальние горы (красят себя сами, а не лист во весь
-    // экран) и дальние тени (в каждом кадре и от самих мешей, без плиток). Между двумя снимками
-    // время мира стоит: люди на обоих в тех же позах, и разница снимков — только от этого.
+    // экран) и тени солнца (в каждом кадре, от самих мешей без плиток и вместе с тем, что закрыто
+    // крышами). Между двумя снимками время мира стоит: люди на обоих в тех же позах, и разница
+    // снимков — только от этого.
     let far = std::env::var("MRPG_TOUR_AB").is_ok_and(|v| v.trim() == "far");
     let set_base = |off: bool| {
         if far {
             crate::far_terrain::set_screen_off(off);
             crate::cascade_turns::set_off(off);
             level::shadow_tiles::set_off(off);
+            level::cover::set_off(off);
         } else {
             crate::person_lod::set_off(off);
         }

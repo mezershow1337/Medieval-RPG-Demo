@@ -231,7 +231,7 @@ mod tests {
             }
         }
         let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()).with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos).with_inserted_indices(Indices::U32(idx));
-        DecorMesh { mat: Mat::Limestone, origin, mesh, cell: true, lods: Vec::new(), half: Vec3::ONE }
+        DecorMesh { mat: Mat::Limestone, origin, mesh, cell: true, lods: Vec::new(), half: Vec3::ONE, shell: false, things: Vec::new() }
     }
 
     /// Дом и ящик разных мешей одной плитки: углы слиты, рамка на месте, а мелочь тоньше допуска

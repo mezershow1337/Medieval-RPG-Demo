@@ -14,6 +14,7 @@ pub mod audit;
 mod castle;
 mod city;
 mod clusters;
+pub mod cover;
 /// Городская библиотека: план, пюпитры с книгами, служащие (для клиента и распорядка).
 pub(crate) use city::library;
 /// Претория комита: комнаты и места двора (для распорядка и разговоров).
@@ -1838,6 +1839,10 @@ struct DecorMesh {
     lods: Vec<(f32, Option<Mesh>)>,
     /// Докуда от начала координат тянется клетка по осям, м (для выбора ступени, см. `detail_lod`).
     half: Vec3,
+    /// Крупное: стены, крыши и полы (предметы от [`SHELL_MIN`]).
+    shell: bool,
+    /// Рамки вещей в мире, по нескольку вместе (`cover`); пусто — одна общая.
+    things: Vec<(Vec3, Vec3)>,
 }
 
 /// Допуски ступеней упрощения клеток для дали, м: первая — из полной геометрии, каждая следующая —
@@ -1894,8 +1899,17 @@ fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, how: DetailSplit)
     let details = cells.len() - shells;
     let cells = par_map(cells.into_iter().collect(), |((mat, shell, _, _), mb): (CellKey, MeshBuilder)| {
         // Земля — сплошной ковёр, делить нечего.
-        let parts = if how.cluster && mat != Mat::Terrain { mb.split_by(clusters::clusters).into_iter().map(|(_, m)| m).collect() } else { vec![mb] };
-        parts.into_iter().map(|m| level_cell(mat, shell, m, how.lod)).collect::<Vec<_>>()
+        if !how.cluster || mat == Mat::Terrain {
+            return vec![level_cell(mat, shell, mb, how.lod)];
+        }
+        let mut things: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
+        let parts = mb.split_by(|all| {
+            let of = clusters::clusters(all);
+            things.resize_with(of.iter().max().map_or(0, |m| *m as usize + 1), Vec::new);
+            all.iter().zip(&of).for_each(|(t, k)| things[*k as usize].push((t.0, t.1)));
+            of
+        });
+        parts.into_iter().map(|(k, m)| DecorMesh { things: cover::heaps(std::mem::take(&mut things[k as usize])), ..level_cell(mat, shell, m, how.lod) }).collect()
     });
     out.extend(cells.into_iter().flatten());
     let steps: usize = out.iter().map(|m| m.lods.iter().filter(|(_, l)| l.is_some()).count()).sum();
@@ -1937,7 +1951,7 @@ fn level_cell(mat: Mat, shell: bool, mb: MeshBuilder, lod: bool) -> DecorMesh {
         }
     }
     let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, mb.picked(&s).0, origin)))).collect();
-    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb, origin), cell: true, lods, half }
+    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb, origin), cell: true, lods, half, shell, things: Vec::new() }
 }
 
 /// Начало координат меша клетки с рамкой [a, b] — в целых метрах около середины. Тогда сдвиг
@@ -1973,7 +1987,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
 
 /// Неделимый кусок (весь участок), готовый к отправке в видеокарту.
 fn whole_piece(mat: Mat, mb: MeshBuilder) -> DecorMesh {
-    DecorMesh { mat, origin: Vec3::ZERO, mesh: finish_mesh(mat, mb, Vec3::ZERO), cell: false, lods: Vec::new(), half: Vec3::ZERO }
+    DecorMesh { mat, origin: Vec3::ZERO, mesh: finish_mesh(mat, mb, Vec3::ZERO), cell: false, lods: Vec::new(), half: Vec3::ZERO, shell: false, things: Vec::new() }
 }
 
 /// Меш декора из геометрии (в мировых координатах): сдвиг против мерцания, начало координат — в
@@ -2115,7 +2129,11 @@ pub fn spawn_level(
     if let Some(tiles) = tiles {
         commands.insert_resource(tiles);
     }
-    for part in parts {
+    let covered = cover::enabled();
+    if covered {
+        commands.insert_resource(cover::SunCover::new(&parts));
+    }
+    for (id, part) in parts.into_iter().enumerate() {
         let mat = part.mat;
         let in_tile = tiled && shadow_tiles::covers(&part);
         let handle = materials.entry(mat).or_insert_with(|| surfaces.add(crate::graphics::surface_material(mat))).clone();
@@ -2131,6 +2149,9 @@ pub fn spawn_level(
         }
         if in_tile {
             e.insert(shadow_tiles::InShadowTile);
+        }
+        if covered {
+            e.insert(cover::InTown(id as u32));
         }
         if part.cell {
             // Клетка с одной-двумя мелочами сама мала, и `settings::detail_ranges` прятала бы её
