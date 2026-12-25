@@ -878,6 +878,13 @@ fn apply_fog(
     // fog shape that looks a bit fake
     let distance = length(view_to_world);
 
+    // Medieval RPG patch: nearer than its start a linear fog has no share in the color at all (the
+    // clamp in `linear_fog` is exactly 1), so the sun shadow read below for its glow was wasted on
+    // every pixel of the scene that is closer than that.
+    if fog_params.mode == mesh_view_types::FOG_MODE_LINEAR && distance <= fog_params.be.x {
+        return input_color;
+    }
+
     // Calculate view_z for shadow cascade selection
     let view_pos = view_transformations::position_world_to_view(fragment_world_position);
     let view_z = view_pos.z;
@@ -901,8 +908,10 @@ fn apply_fog(
             ) * light.color.rgb * view_bindings::view.exposure;
 
             // Sample shadow map to attenuate inscattering in shadowed areas
+            // Medieval RPG patch: where there is no glow (looking away from the light) there is
+            // nothing to attenuate.
             var shadow: f32 = 1.0;
-            if ((light.flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            if (any(scattering_contribution > vec3<f32>(0.0)) && (light.flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
                 shadow = shadows::fetch_directional_shadow(i, fragment_world_position_vec4, view_direction_normal, view_z, frag_coord_xy);
             }
             scattering += scattering_contribution * shadow;

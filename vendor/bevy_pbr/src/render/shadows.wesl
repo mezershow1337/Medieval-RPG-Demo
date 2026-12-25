@@ -227,34 +227,39 @@ fn fetch_directional_shadow(
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
     let light = &view_bindings::lights.directional_lights[light_id];
-    let cascade_index = get_cascade_index(light_id, view_z);
 
-    if (cascade_index >= (*light).num_cascades) {
-        return 1.0;
-    }
-
-    var shadow = sample_directional_cascade(
-        light_id,
-        cascade_index,
-        frag_position,
-        surface_normal,
-        frag_coord_xy,
-    );
-
-    // Blend with the next cascade, if there is one.
-    let next_cascade_index = cascade_index + 1u;
-    if (next_cascade_index < (*light).num_cascades) {
-        let this_far_bound = (*light).cascades[cascade_index].far_bound;
-        let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
-        if (-view_z >= next_near_bound) {
-            let next_shadow = sample_directional_cascade(
+    // Medieval RPG patch: the cascade is sampled inside the loop that looks for it. There its index
+    // is the same for every pixel of the wave, and the matrix and the bounds are read once for all of
+    // them. After the loop the index differed from pixel to pixel as far as the GPU could tell, and
+    // each pixel made five buffer reads of its own.
+    var shadow = 1.0;
+    for (var i: u32 = 0u; i < (*light).num_cascades; i = i + 1u) {
+        let this_far_bound = (*light).cascades[i].far_bound;
+        if (-view_z < this_far_bound) {
+            shadow = sample_directional_cascade(
                 light_id,
-                next_cascade_index,
+                i,
                 frag_position,
                 surface_normal,
                 frag_coord_xy,
             );
-            shadow = mix(shadow, next_shadow, (-view_z - next_near_bound) / (this_far_bound - next_near_bound));
+
+            // Blend with the next cascade, if there is one.
+            let next_cascade_index = i + 1u;
+            if (next_cascade_index < (*light).num_cascades) {
+                let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
+                if (-view_z >= next_near_bound) {
+                    let next_shadow = sample_directional_cascade(
+                        light_id,
+                        next_cascade_index,
+                        frag_position,
+                        surface_normal,
+                        frag_coord_xy,
+                    );
+                    shadow = mix(shadow, next_shadow, (-view_z - next_near_bound) / (this_far_bound - next_near_bound));
+                }
+            }
+            break;
         }
     }
     return shadow;

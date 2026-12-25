@@ -225,7 +225,8 @@ fn wave_reads(features: wgpu::Features, env: Option<&str>) -> bool {
 /// Сколько vec4 в строке таблицы (`struct Surface` в surface.wesl).
 pub const ROW_VEC4: usize = 10;
 /// Строка таблицы: поля `SurfaceExt` в том же порядке, что в шейдере (без общих для вида —
-/// они в [`SurfaceDraw`]), затем цвет основы (линейный) и x — шероховатость, y — металл основы.
+/// они в [`SurfaceDraw`]), затем цвет основы (линейный) и x — шероховатость, y — металл основы,
+/// z и w — глубина рельефа верхнего и бокового слоя фото ([`relief_depth`]).
 pub type Row = [[f32; 4]; ROW_VEC4];
 /// Таблица растёт кусками, чтобы буфер не пересоздавался на каждый новый материал.
 const CHUNK: usize = 64;
@@ -249,14 +250,36 @@ fn base_in_row(m: &SurfaceMaterial) -> bool {
         && b.occlusion_texture.is_none()
 }
 
+/// Глубина рельефа слоя фото, м (`layer_depth` в surface.wesl — те же числа, их сверяет тест).
+/// Шейдер берёт её из строки готовой: разбор номера слоя в каждой точке — десяток ветвлений.
+fn relief_depth(layer: f32) -> f32 {
+    match (layer + 0.5).floor() as i32 {
+        3 => 0.1,
+        9 => 0.07,
+        1 | 40 => 0.06,
+        10 => 0.045,
+        18 => 0.04,
+        19 => 0.035,
+        0 | 6 | 8 => 0.03,
+        13 => 0.022,
+        7 | 11 => 0.02,
+        4 => 0.018,
+        5 | 41 => 0.012,
+        2 => 0.008,
+        42 => 0.006,
+        _ => 0.0,
+    }
+}
+
 /// Строка таблицы для материала.
 pub fn row(m: &SurfaceMaterial) -> Row {
     let e = &m.extension;
-    let (color, pbr) = if base_in_row(m) {
-        (LinearRgba::from(m.base.base_color).to_f32_array(), [m.base.perceptual_roughness, m.base.metallic, 0.0, 0.0])
+    let (color, rough, metal) = if base_in_row(m) {
+        (LinearRgba::from(m.base.base_color).to_f32_array(), m.base.perceptual_roughness, m.base.metallic)
     } else {
-        ([1.0; 4], [1.0, 1.0, 0.0, 0.0])
+        ([1.0; 4], 1.0, 1.0)
     };
+    let pbr = [rough, metal, relief_depth(e.photo.x), relief_depth(e.photo.z)];
     [
         e.color_b.to_array(),
         e.params.to_array(),
@@ -589,6 +612,23 @@ mod tests {
 
     /// Материалы, отличающиеся только числами, рисуются одним материалом вида; цвет,
     /// шероховатость и металл уходят в строку таблицы.
+    /// Глубины рельефа в строке — те же, что шейдер берёт по номеру слоя.
+    #[test]
+    fn relief_depths_match_the_shader() {
+        let src = include_str!("shaders/surface.wesl");
+        let body = src.split("fn layer_depth(layer: i32) -> f32 {").nth(1).unwrap().split("default {").next().unwrap();
+        let mut known = std::collections::BTreeMap::new();
+        for case in body.lines().filter_map(|l| l.trim().strip_prefix("case ")) {
+            let (layers, value) = case.split_once(" { return ").unwrap();
+            let value: f32 = value.split(';').next().unwrap().parse().unwrap();
+            known.extend(layers.split(',').map(|l| (l.trim().parse::<i32>().unwrap(), value)));
+        }
+        assert!(known.len() > 15, "{known:?}");
+        for layer in -1..crate::surface_layers::LAYERS.len() as i32 + 1 {
+            assert_eq!(super::relief_depth(layer as f32), known.get(&layer).copied().unwrap_or(0.0), "слой {layer}");
+        }
+    }
+
     #[test]
     fn numbers_share_one_draw_material() {
         use crate::graphics::SurfaceMaterial;

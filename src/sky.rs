@@ -507,6 +507,13 @@ mod tests {
         assert_eq!(f32_to_f16(0.0), 0);
     }
 
+    /// Карта неба не повёрнута: шейдер света (`bevy_shaders.rs`) читает её без поворота.
+    #[test]
+    fn sky_map_is_not_rotated() {
+        let env = SkyEnvironment { diffuse: Handle::default(), specular: Handle::default() };
+        assert_eq!(sky_environment_light(&env, &crate::graphics::mood()).rotation, Quat::IDENTITY);
+    }
+
     /// На закате горизонт со стороны солнца ярче и теплее, чем с противоположной,
     /// а зенит — синее горизонта.
     #[test]

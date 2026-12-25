@@ -191,9 +191,14 @@ const LIGHTING_EDITS: &[(&str, &str)] = &[
         let light_id = clustering::get_clusterable_object_id(i);
 
         // MRPG: лампа дальше своего радиуса не светит (`getDistanceAttenuation` там — ровно ноль).
-        // У листвы обратная сторона отстоит на `thickness`: при нуле это та же точка.
+        // У листвы обратная сторона отстоит на `thickness`: при нуле это та же точка. Остальным
+        // толщина не нужна вовсе, и спрашивать её нельзя: ради неё каждая точка читала бы матрицу меша.
+        @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
+        let mrpg_one_point = thickness == 0.0;
+        @else
+        let mrpg_one_point = true;
         let mrpg_to_light = view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz;
-        if (thickness == 0.0 && dot(mrpg_to_light, mrpg_to_light) * view_bindings::clustered_lights.data[light_id].color_inverse_square_range.w >= 1.0) {
+        if (mrpg_one_point && dot(mrpg_to_light, mrpg_to_light) * view_bindings::clustered_lights.data[light_id].color_inverse_square_range.w >= 1.0) {
             continue;
         }
 ",
@@ -299,9 +304,10 @@ fn compute_radiances(
     @if(LIGHTMAP)
     enable_diffuse = enable_diffuse && light_probes.view_environment_map_affects_lightmapped_mesh_diffuse != 0u;
 
-    // Кубические карты левые, поэтому z с обратным знаком.
+    // Карта неба не повёрнута (`sky::sky_environment_light`): поворот на ноль — тридцать лишних команд
+    // на точку. Кубические карты левые, поэтому z с обратным знаком.
     if (enable_diffuse) {
-        var irradiance_sample_dir = quat_rotate(light_probes.view_rotation, input.N);
+        var irradiance_sample_dir = input.N;
         irradiance_sample_dir.z = -irradiance_sample_dir.z;
         radiances.irradiance = textureSampleLevel(
             bindings::diffuse_environment_maps[cubemap],
@@ -310,7 +316,7 @@ fn compute_radiances(
             0.0).rgb * intensity;
     }
 
-    var radiance_sample_dir = quat_rotate(light_probes.view_rotation, radiance_sample_direction(input.N, input.R, input.roughness));
+    var radiance_sample_dir = radiance_sample_direction(input.N, input.R, input.roughness);
     radiance_sample_dir.z = -radiance_sample_dir.z;
     let radiance_level = input.perceptual_roughness * f32(light_probes.smallest_specular_mip_level_for_view);
     radiances.radiance = textureSampleLevel(
@@ -490,9 +496,13 @@ fn mrpg_hidden(rect_uv: vec4<f32>, depth: f32, moved: bool, away: f32, view_from
 mod tests {
     use super::*;
 
-    /// Исходник Bevy (`крейт/путь`) той версии, с которой собирается игра.
+    /// Исходник Bevy (`крейт/путь`), с которым собирается игра: свой из `vendor` или из crates.io.
     fn bevy_source(path: &str) -> Option<String> {
         let (krate, path) = path.split_once('/')?;
+        let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("vendor/{krate}/src")).join(path);
+        if let Ok(src) = std::fs::read_to_string(vendored) {
+            return Some(src);
+        }
         let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).ok()?;
         let version = lock.split(&format!("name = \"{krate}\"\nversion = \"")).nth(1)?.split('"').next()?;
         let cargo = std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from).or_else(|| {

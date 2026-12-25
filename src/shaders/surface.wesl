@@ -59,7 +59,8 @@ struct Surface {
     // 1/м для каждого из четырёх вариантов.
     variant_inv: vec4<f32>,
     // Основа (StandardMaterial): линейный цвет; x — шероховатость, y — металл. Общая основа
-    // материала вида — белая, 1 и 1: шейдер умножает её на эти числа (surface_table.rs).
+    // материала вида — белая, 1 и 1: шейдер умножает её на эти числа (surface_table.rs). z и w —
+    // глубина рельефа верхнего и бокового слоя фото (`relief_depth`).
     base_color: vec4<f32>,
     pbr: vec4<f32>,
 }
@@ -212,6 +213,18 @@ fn layer_depth(layer: i32) -> f32 {
     }
 }
 
+// То же для слоя этой поверхности. Вариантам с фото и развёрткой нужны только два своих слоя, и их
+// глубины лежат готовыми в строке таблицы (surface_table.rs, `relief_depth`). Разбор по номеру — это
+// десяток ветвлений, а слой у соседних точек волны бывает разным, и видеокарта проходила их все, по
+// два раза на каждую проекцию.
+fn relief_depth(layer: i32) -> f32 {
+@if(SURF_SPLIT && (SURF_PHOTO || SURF_UV)) {
+    return select(surfaces[sidx].pbr.w, surfaces[sidx].pbr.z, layer == swap_from_a);
+} @else {
+    return layer_depth(layer);
+}
+}
+
 fn photo_height(uv: vec2<f32>, layer: i32, lod: f32) -> f32 {
     return textureSampleLevel(photo_albedo, photo_sampler, uv, tex_layer(layer), lod).a;
 }
@@ -229,7 +242,8 @@ fn photo_plane_d(layer: i32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, t: ve
     var o: Photo;
     var uv = uv0;
     var shade = 1.0;
-    let depth = layer_depth(layer) * pom_k * pom_gate;
+    let deep = relief_depth(layer);
+    let depth = deep * pom_k * pom_gate;
     // Крупный рисунок скалы (`relief` 0, плитка в десятки метров) — без объёма: сантиметры на ней
     // меньше текселя.
     if depth > 0.004 && relief > 0.0 {
@@ -281,7 +295,7 @@ fn photo_plane_d(layer: i32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, t: ve
     let tex = textureSampleGrad(photo_albedo, photo_sampler, uv, tl, dx, dy);
     // Швы и щели темнее выступов (туда не попадает рассеянный свет): рисунок кладки
     // читается и на ярком солнце, а не только в тени.
-    let cavity = mix(1.0, smoothstep(-0.25, 0.55, tex.a), clamp(layer_depth(layer) * 22.0, 0.0, 0.75) * select(1.0, 0.4, layer == 9));
+    let cavity = mix(1.0, smoothstep(-0.25, 0.55, tex.a), clamp(deep * 22.0, 0.0, 0.75) * select(1.0, 0.4, layer == 9));
     o.albedo = tex.rgb * shade * cavity;
     if layer == 19 {
         // Камыш: убираем «лоскуты» светлых и тёмных пучков (издали они читались подушками),
@@ -295,7 +309,7 @@ fn photo_plane_d(layer: i32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, t: ve
     var xy = (m.xy * 2.0 - 1.0) * relief;
     // Мелкая фактура вблизи: тот же материал в 4,7 раза мельче (у кладки и плит — зерно скалы)
     // добавляет поры, зёрна и волокна, которых в текстуре 1024 при подходе вплотную не хватает.
-    let metal = layer == 14 || layer == 15 || layer == 16 || layer == 17;
+    let metal = layer >= 14 && layer <= 17;
     if pom_near > 0.02 && !metal && layer != 19 {
         let dl = select(layer, 9, layer_has_grid(layer) || layer == 3);
         let duv = uv * 4.7 + vec2<f32>(0.37, 0.11);
@@ -334,8 +348,9 @@ fn photo_unpack(v: vec4<u32>) -> Photo {
 // Слои с правильным рисунком (кладка, плиты, брусчатка, доски, кирпич, ткань): повёрнутая
 // копия поверх них даёт косые «призрачные» швы и камни другого размера, поэтому для них
 // вторую выборку не подмешиваем. Номера — из surface_layers.rs.
+// Здесь они битами: 0, 1, 4, 5, 10, 11, 13, 14 и 41, 42 — вместо десяти сравнений на каждую точку.
 fn layer_has_grid(layer: i32) -> bool {
-    return layer == 0 || layer == 1 || layer == 4 || layer == 5 || layer == 10 || layer == 11 || layer == 13 || layer == 14 || layer == 41 || layer == 42;
+    return ((select(0x6c33u, 0x600u, layer >= 32) >> (u32(layer) & 31u)) & 1u) != 0u;
 }
 
 // Сверху — две выборки: обычная и повёрнутая на ~37° крупнее, смешанные по мягкому шуму,
@@ -360,13 +375,21 @@ fn photo_top(layer: i32, inv: f32, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, 
         let wt = select(1.0 - k, k, second);
         if wt > 0.0 || !SKIP_ZERO {
             pom_gate = gate * wt;
-            let uv1 = vec2<f32>(wp.x, -wp.z) * inv;
-            let dx1 = vec2<f32>(dx.x, -dx.z) * inv;
-            let dy1 = vec2<f32>(dy.x, -dy.z) * inv;
-            let uv = select(uv1, r * uv1 * 0.61 + vec2<f32>(0.37, 0.71), second);
-            let t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(tb.x, 0.0, -tb.y), second);
-            let b = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(bb.x, 0.0, -bb.y), second);
-            let p = photo_plane_d(layer, uv, select(dx1, r * dx1 * 0.61, second), select(dy1, r * dy1 * 0.61, second), t, b, n, relief, select(inv, inv * 0.61, second));
+            var uv = vec2<f32>(wp.x, -wp.z) * inv;
+            var uv_dx = vec2<f32>(dx.x, -dx.z) * inv;
+            var uv_dy = vec2<f32>(dy.x, -dy.z) * inv;
+            var t = vec3<f32>(1.0, 0.0, 0.0);
+            var b = vec3<f32>(0.0, 0.0, 1.0);
+            var sc = inv;
+            if second {
+                uv = r * uv * 0.61 + vec2<f32>(0.37, 0.71);
+                uv_dx = r * uv_dx * 0.61;
+                uv_dy = r * uv_dy * 0.61;
+                t = vec3<f32>(tb.x, 0.0, -tb.y);
+                b = vec3<f32>(bb.x, 0.0, -bb.y);
+                sc = inv * 0.61;
+            }
+            let p = photo_plane_d(layer, uv, uv_dx, uv_dy, t, b, n, relief, sc);
             o.albedo += p.albedo * wt;
             o.n += p.n * wt;
             o.rough += p.rough * wt;
@@ -401,53 +424,66 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
     // v в текстуре растёт вниз, отсюда минус. Рельеф считаем только для проекций, которые
     // здесь действительно видны (вес проекции — в `pom_gate`). Проекции с нулевым весом не
     // читаем вовсе (на стенах и полах по осям видна одна из четырёх): в цвет они не входят.
+    //
+    // Сначала доля проекции, и только у нужной — всё остальное. Развёртка у каждой своя: u и v
+    // зависят от одной-двух координат, и общий для всех расчёт (uv = матрица · wp) был вдвое длиннее.
     var o: Photo;
     for (var i = 0; i < n_four; i++) {
-        // Знаки нормали — внутри цикла: снаружи они занимали бы три регистра на всё его время.
-        let sx = select(-1.0, 1.0, n.x >= 0.0);
-        let sy = select(-1.0, 1.0, n.y >= 0.0);
-        let sz = select(-1.0, 1.0, n.z >= 0.0);
-        var lay = side;
-        // Как uv проекции зависит от мирового положения: uv = m · wp (+ сдвиг).
-        var mu = vec3<f32>(0.0, 0.0, -sx) * inv_side;
-        var mv = vec3<f32>(0.0, -1.0, 0.0) * inv_side;
-        var t = vec3<f32>(0.0, 0.0, -sx);
-        var b = vec3<f32>(0.0, 1.0, 0.0);
-        var sc = inv_side;
-        var wt = w.x;
-        var gate = smoothstep(0.1, 0.4, w.x);
-        var shift = vec2<f32>(0.0);
-        if i == 1 {
-            mu = vec3<f32>(sz, 0.0, 0.0) * inv_side;
-            t = vec3<f32>(sz, 0.0, 0.0);
-            wt = w.z;
-            gate = smoothstep(0.1, 0.4, w.z);
-        } else if i == 2 {
-            lay = layer;
-            mu = vec3<f32>(1.0, 0.0, 0.0) * inv;
-            mv = vec3<f32>(0.0, 0.0, -sy) * inv;
-            t = vec3<f32>(1.0, 0.0, 0.0);
-            b = vec3<f32>(0.0, 0.0, sy);
-            sc = inv;
-            wt = w.y * (1.0 - k);
-            gate = smoothstep(0.1, 0.4, w.y) * (1.0 - k);
-        } else if i == 3 {
-            lay = layer;
-            // r · (x, −z · sy) · inv · 0,61: строки повёрнутой развёртки.
-            mu = vec3<f32>(r[0].x, 0.0, -r[1].x * sy) * inv * 0.61;
-            mv = vec3<f32>(r[0].y, 0.0, -r[1].y * sy) * inv * 0.61;
-            shift = vec2<f32>(0.37, 0.71);
-            t = vec3<f32>(tb.x, 0.0, -tb.y * sy);
-            b = vec3<f32>(bb.x, 0.0, -bb.y * sy);
-            sc = inv * 0.61;
-            wt = w.y * k;
-            gate = smoothstep(0.1, 0.4, w.y) * k;
-        }
+        // Доля грани (по x, по z, сверху) и доля выборки на ней (сверху их две).
+        let face = select(select(w.x, w.z, i == 1), w.y, i > 1);
+        let part = select(1.0, select(1.0 - k, k, i == 3), i > 1);
+        let wt = face * part;
         if wt > 0.0 || !SKIP_ZERO {
-            pom_gate = gate;
-            let uv = vec2<f32>(dot(mu, wp), dot(mv, wp)) * f + shift;
-            let uv_dx = vec2<f32>(dot(mu, dx), dot(mv, dx)) * f;
-            let uv_dy = vec2<f32>(dot(mu, dy), dot(mv, dy)) * f;
+            pom_gate = smoothstep(0.1, 0.4, face) * part;
+            var lay = side;
+            var sc = inv_side;
+            var uv: vec2<f32>;
+            var uv_dx: vec2<f32>;
+            var uv_dy: vec2<f32>;
+            var t: vec3<f32>;
+            var b: vec3<f32>;
+            if i < 2 {
+                // Стена: u — вдоль неё, v — вниз.
+                b = vec3<f32>(0.0, 1.0, 0.0);
+                let v = -inv_side;
+                if i == 0 {
+                    let sx = select(1.0, -1.0, n.x >= 0.0);
+                    t = vec3<f32>(0.0, 0.0, sx);
+                    let u = sx * inv_side;
+                    uv = vec2<f32>(u * wp.z, v * wp.y) * f;
+                    uv_dx = vec2<f32>(u * dx.z, v * dx.y) * f;
+                    uv_dy = vec2<f32>(u * dy.z, v * dy.y) * f;
+                } else {
+                    let sz = select(-1.0, 1.0, n.z >= 0.0);
+                    t = vec3<f32>(sz, 0.0, 0.0);
+                    let u = sz * inv_side;
+                    uv = vec2<f32>(u * wp.x, v * wp.y) * f;
+                    uv_dx = vec2<f32>(u * dx.x, v * dx.y) * f;
+                    uv_dy = vec2<f32>(u * dy.x, v * dy.y) * f;
+                }
+            } else {
+                lay = layer;
+                let sy = select(-1.0, 1.0, n.y >= 0.0);
+                if i == 2 {
+                    sc = inv;
+                    t = vec3<f32>(1.0, 0.0, 0.0);
+                    b = vec3<f32>(0.0, 0.0, sy);
+                    let v = -sy * inv;
+                    uv = vec2<f32>(inv * wp.x, v * wp.z) * f;
+                    uv_dx = vec2<f32>(inv * dx.x, v * dx.z) * f;
+                    uv_dy = vec2<f32>(inv * dy.x, v * dy.z) * f;
+                } else {
+                    // r · (x, −z · sy) · inv · 0,61: строки повёрнутой развёртки.
+                    sc = inv * 0.61;
+                    t = vec3<f32>(tb.x, 0.0, -tb.y * sy);
+                    b = vec3<f32>(bb.x, 0.0, -bb.y * sy);
+                    let mu = vec2<f32>(r[0].x, -r[1].x * sy) * inv * 0.61;
+                    let mv = vec2<f32>(r[0].y, -r[1].y * sy) * inv * 0.61;
+                    uv = vec2<f32>(dot(mu, wp.xz), dot(mv, wp.xz)) * f + vec2<f32>(0.37, 0.71);
+                    uv_dx = vec2<f32>(dot(mu, dx.xz), dot(mv, dx.xz)) * f;
+                    uv_dy = vec2<f32>(dot(mu, dy.xz), dot(mv, dy.xz)) * f;
+                }
+            }
             let p = photo_plane_d(lay, uv, uv_dx, uv_dy, t, b, n, relief, sc);
             o.albedo += p.albedo * wt;
             o.n += p.n * wt;
@@ -1356,8 +1392,19 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
     }
 }
 
+    // В варианте с одной веткой (SURF_SPLIT) она уже выбрана по тем же условиям: проверять нечего.
+@if(!SURF_SPLIT)
     let uv_kind = kind == 5 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 12 || kind == 20 || kind == 21 || kind == 22 || kind == 33;
+@if(!SURF_SPLIT)
     let photo_kind = !uv_kind && surfaces[sidx].photo.x >= 0.0 && kind != 17;
+@if(SURF_SPLIT && SURF_UV)
+    const uv_kind = true;
+@if(SURF_SPLIT && !SURF_UV)
+    const uv_kind = false;
+@if(SURF_SPLIT && (SURF_UV || SURF_PROC))
+    const photo_kind = false;
+@if(SURF_SPLIT && !(SURF_UV || SURF_PROC))
+    const photo_kind = true;
     // Виды поверхностей собираются отдельными вариантами шейдера (SURF_*, см. `SurfaceKey` в
     // graphics.rs): в вариант попадает только своя ветка — узоры по UV, фото, рельеф, дальняя
     // земля или процедурный узор. Без SURF_SPLIT в шейдере все ветки, как раньше.

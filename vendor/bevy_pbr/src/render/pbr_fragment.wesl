@@ -511,6 +511,9 @@ pbr_input.material.uv_transform = uv_transform;
             @else
             diffuse_transmission *= textureSampleBias(texture, sampler_, coords, bias.mip_bias).a;
         }
+        // Medieval RPG patch: the define is set when the material's own value is above zero. Without
+        // it the value is zero (as `pbr_input_new` left it), and the compiler drops what depends on it.
+        @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
         pbr_input.material.diffuse_transmission = diffuse_transmission;
 
         var diffuse_occlusion: vec3<f32> = vec3(1.0);
