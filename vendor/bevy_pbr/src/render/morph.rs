@@ -1,9 +1,11 @@
 use core::{iter, mem};
 
+use bevy_asset::AssetId;
 use bevy_camera::visibility::ViewVisibility;
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::prelude::*;
 use bevy_mesh::morph::{MeshMorphWeights, MorphWeights, MAX_MORPH_WEIGHTS};
+use bevy_mesh::{Mesh, Mesh3d};
 use bevy_platform::collections::hash_map::Entry;
 use bevy_render::mesh::allocator::MeshAllocator;
 use bevy_render::mesh::RenderMesh;
@@ -18,7 +20,7 @@ use bevy_render::{
 };
 use bytemuck::{NoUninit, Pod, Zeroable};
 
-use crate::{skin, RenderMeshInstances};
+use crate::skin;
 
 #[derive(Component)]
 pub struct MorphIndex {
@@ -73,6 +75,9 @@ pub struct MorphWeightsInfo {
     pub(crate) prev_weight_offset: Option<u32>,
     /// The number of morph targets of this mesh instance that are in use.
     weight_count: u32,
+    /// The mesh that is drawn in this frame.
+    // Medieval RPG patch: see `prepare_morph_descriptors`.
+    mesh: Option<AssetId<Mesh>>,
 }
 
 impl FromWorld for MorphIndices {
@@ -249,7 +254,7 @@ fn add_to_alignment<T: NoUninit + Default>(buffer: &mut RawBufferVec<T>) {
 pub fn extract_morphs(
     morph_indices: ResMut<MorphIndices>,
     uniform: ResMut<MorphUniforms>,
-    query: Extract<Query<(Entity, &ViewVisibility, &MeshMorphWeights)>>,
+    query: Extract<Query<(Entity, &ViewVisibility, &MeshMorphWeights, Option<&Mesh3d>)>>,
     weights_query: Extract<Query<&MorphWeights>>,
 ) {
     // Borrow check workaround.
@@ -275,7 +280,7 @@ pub fn extract_morphs(
     uniform.prepare_for_new_frame();
 
     // Loop over each entity with morph targets.
-    for (entity, view_visibility, mesh_weights) in &query {
+    for (entity, view_visibility, mesh_weights, mesh) in &query {
         if !view_visibility.get() {
             continue;
         }
@@ -318,6 +323,7 @@ pub fn extract_morphs(
                         current_weight_offset: start as u32,
                         prev_weight_offset: Some(start as u32),
                         weight_count: ((current_buffer.len() - start) / MORPH_USE) as u32,
+                        mesh: mesh.map(AssetId::from),
                     },
                 );
             }
@@ -389,10 +395,16 @@ fn uses<'a>(
 /// As morph descriptors are only used when the platform supports storage
 /// buffers, if the platform doesn't support storage buffers, this system does
 /// nothing.
+///
+/// Medieval RPG patch: the mesh comes with the weights, not from `RenderMeshInstances`. That
+/// table is filled after this system, so it doesn't have an instance that has just come into view,
+/// and for an instance whose mesh has just been replaced it still has the old one. The first was
+/// left without a descriptor, and as `MeshInputUniform` is only written again when the instance
+/// changes, a figure that stands still kept a neutral face and build for as long as it was in
+/// view. The second read the targets of the other mesh for a frame.
 pub fn prepare_morph_descriptors(
     mut morph_indices: ResMut<MorphIndices>,
     mut morph_uniforms: ResMut<MorphUniforms>,
-    render_mesh_instances: Res<RenderMeshInstances>,
     meshes: Res<RenderAssets<RenderMesh>>,
     mesh_allocator: Res<MeshAllocator>,
 ) {
@@ -410,7 +422,7 @@ pub fn prepare_morph_descriptors(
     };
 
     for (&morph_target_main_entity, morph_target_info) in morph_target_info {
-        let Some(mesh_id) = render_mesh_instances.mesh_asset_id(morph_target_main_entity) else {
+        let Some(mesh_id) = morph_target_info.mesh else {
             continue;
         };
         let Some(mesh) = meshes.get(mesh_id) else {
