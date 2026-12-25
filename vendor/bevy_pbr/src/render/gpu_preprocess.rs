@@ -839,7 +839,9 @@ pub fn early_gpu_preprocess(
     let command_encoder = ctx.command_encoder();
 
     let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some("early_mesh_preprocessing"),
+        // Medieval RPG patch: every view counts its own draws and writes its own instances, though
+        // the buffers are shared. No dispatch has to wait for the previous one.
+        label: Some("early_mesh_preprocessing (independent dispatches)"),
         timestamp_writes: None,
     });
 
@@ -1187,6 +1189,18 @@ pub fn early_prepass_build_indirect_parameters(
     build_indirect_parameters_uniform_indices: Res<BuildIndirectParametersMetadata>,
     mut ctx: RenderContext,
 ) {
+    // Medieval RPG patch: the draws of the shadow maps are built next, one barrier for both.
+    if passes_overlap() {
+        let counted = indirect_parameters_buffers
+            .iter()
+            .flat_map(|buffers| buffers.iter())
+            .filter(|(phase, _)| DrawnIn::EarlyPrepass.has(phase))
+            .flat_map(|(_, phase)| {
+                [phase.indexed.metadata_buffer(), phase.non_indexed.metadata_buffer()]
+            })
+            .flatten();
+        ctx.prepare_for_draws(core::iter::empty(), counted);
+    }
     run_build_indirect_parameters(
         &mut ctx,
         DrawsOf::View(current_view.into_inner().retained_view_entity),
@@ -1196,7 +1210,7 @@ pub fn early_prepass_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
         DrawnIn::early_prepass(),
-        "early_prepass_indirect_parameters_building",
+        "early_prepass_indirect_parameters_building (independent dispatches)",
     );
 }
 
@@ -1231,7 +1245,7 @@ pub fn late_prepass_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
         DrawnIn::late_prepass(),
-        "late_prepass_indirect_parameters_building",
+        "late_prepass_indirect_parameters_building (independent dispatches)",
     );
 }
 
@@ -1256,7 +1270,7 @@ pub fn main_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
         DrawnIn::main_pass(),
-        "main_indirect_parameters_building",
+        "main_indirect_parameters_building (independent dispatches)",
     );
 }
 
@@ -1367,7 +1381,7 @@ pub fn early_shadow_build_indirect_parameters(
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
         DrawnIn::EarlyPrepass,
-        "early_view_shadow_indirect_parameters_building",
+        "early_view_shadow_indirect_parameters_building (independent dispatches)",
     );
 }
 
@@ -1463,11 +1477,6 @@ pub(crate) fn run_build_indirect_parameters(
 
     let command_encoder = ctx.command_encoder();
 
-    let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
-
     // Fetch the pipeline.
     let (
         Some(reset_indirect_batch_sets_pipeline_id),
@@ -1503,95 +1512,115 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
-    // Loop over each phase. As each has as separate set of buffers, we need to
-    // build indirect parameters individually for each phase.
-    for (phase_type_id, phase_build_indirect_params_bind_groups) in
-        build_indirect_params_bind_groups.iter()
-    {
-        if !drawn_in.has(phase_type_id) {
+    // Medieval RPG patch: all the resets go before all the builds, each in a pass of its own, so the
+    // GPU waits for them once and not in every phase.
+    for resetting in [true, false] {
+        if resetting && !drawn_in.counted_before() {
             continue;
         }
-        let Some(phase_indirect_parameters_buffers) =
-            indirect_parameters_buffers.get(phase_type_id)
-        else {
-            continue;
-        };
-        let Some(build_indirect_parameters_uniform_index) = jobs(phase_type_id) else {
-            continue;
-        };
+        let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some(if resetting {
+                "reset_indirect_batch_sets (independent dispatches)"
+            } else {
+                label
+            }),
+            timestamp_writes: None,
+        });
 
-        // Build indexed indirect parameters.
-        if let (
-            Some(reset_indexed_indirect_batch_sets_bind_group),
-            Some(build_indirect_indexed_params_bind_group),
-        ) = (
-            &phase_build_indirect_params_bind_groups.reset_indexed_indirect_batch_sets,
-            &phase_build_indirect_params_bind_groups.build_indexed_indirect,
-        ) {
-            let workgroup_count = phase_indirect_parameters_buffers
-                .batch_set_count(true)
-                .div_ceil(WORKGROUP_SIZE);
-            if workgroup_count > 0 && drawn_in.counted_before() {
-                compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
-                compute_pass.set_bind_group(0, reset_indexed_indirect_batch_sets_bind_group, &[]);
-                compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
+        // Loop over each phase. As each has as separate set of buffers, we need to
+        // build indirect parameters individually for each phase.
+        for (phase_type_id, phase_build_indirect_params_bind_groups) in
+            build_indirect_params_bind_groups.iter()
+        {
+            if !drawn_in.has(phase_type_id) {
+                continue;
             }
+            let Some(phase_indirect_parameters_buffers) =
+                indirect_parameters_buffers.get(phase_type_id)
+            else {
+                continue;
+            };
+            let Some(build_indirect_parameters_uniform_index) = jobs(phase_type_id) else {
+                continue;
+            };
 
-            compute_pass.set_pipeline(build_indexed_indirect_params_pipeline);
+            // Build indexed indirect parameters.
+            if let (
+                Some(reset_indexed_indirect_batch_sets_bind_group),
+                Some(build_indirect_indexed_params_bind_group),
+            ) = (
+                &phase_build_indirect_params_bind_groups.reset_indexed_indirect_batch_sets,
+                &phase_build_indirect_params_bind_groups.build_indexed_indirect,
+            ) {
+                if resetting {
+                    let workgroup_count = phase_indirect_parameters_buffers
+                        .batch_set_count(true)
+                        .div_ceil(WORKGROUP_SIZE);
+                    if workgroup_count > 0 {
+                        compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
+                        compute_pass.set_bind_group(0, reset_indexed_indirect_batch_sets_bind_group, &[]);
+                        compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
+                    }
+                } else {
+                    compute_pass.set_pipeline(build_indexed_indirect_params_pipeline);
 
-            for indexed_build_indirect_parameters_metadata in
-                &build_indirect_parameters_uniform_index.indexed
-            {
-                compute_pass.set_bind_group(
-                    0,
-                    build_indirect_indexed_params_bind_group,
-                    &[indexed_build_indirect_parameters_metadata.uniform_offset],
-                );
-                let workgroup_count = indexed_build_indirect_parameters_metadata
-                    .batch_count
-                    .div_ceil(WORKGROUP_SIZE as u32);
-                if workgroup_count > 0 {
-                    compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
+                    for indexed_build_indirect_parameters_metadata in
+                        &build_indirect_parameters_uniform_index.indexed
+                    {
+                        compute_pass.set_bind_group(
+                            0,
+                            build_indirect_indexed_params_bind_group,
+                            &[indexed_build_indirect_parameters_metadata.uniform_offset],
+                        );
+                        let workgroup_count = indexed_build_indirect_parameters_metadata
+                            .batch_count
+                            .div_ceil(WORKGROUP_SIZE as u32);
+                        if workgroup_count > 0 {
+                            compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
+                        }
+                    }
                 }
             }
-        }
 
-        // Build non-indexed indirect parameters.
-        if let (
-            Some(reset_non_indexed_indirect_batch_sets_bind_group),
-            Some(build_indirect_non_indexed_params_bind_group),
-        ) = (
-            &phase_build_indirect_params_bind_groups.reset_non_indexed_indirect_batch_sets,
-            &phase_build_indirect_params_bind_groups.build_non_indexed_indirect,
-        ) {
-            let workgroup_count = phase_indirect_parameters_buffers
-                .batch_set_count(false)
-                .div_ceil(WORKGROUP_SIZE);
-            if workgroup_count > 0 && drawn_in.counted_before() {
-                compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
-                compute_pass.set_bind_group(
-                    0,
-                    reset_non_indexed_indirect_batch_sets_bind_group,
-                    &[],
-                );
-                compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
-            }
+            // Build non-indexed indirect parameters.
+            if let (
+                Some(reset_non_indexed_indirect_batch_sets_bind_group),
+                Some(build_indirect_non_indexed_params_bind_group),
+            ) = (
+                &phase_build_indirect_params_bind_groups.reset_non_indexed_indirect_batch_sets,
+                &phase_build_indirect_params_bind_groups.build_non_indexed_indirect,
+            ) {
+                if resetting {
+                    let workgroup_count = phase_indirect_parameters_buffers
+                        .batch_set_count(false)
+                        .div_ceil(WORKGROUP_SIZE);
+                    if workgroup_count > 0 {
+                        compute_pass.set_pipeline(reset_indirect_batch_sets_pipeline);
+                        compute_pass.set_bind_group(
+                            0,
+                            reset_non_indexed_indirect_batch_sets_bind_group,
+                            &[],
+                        );
+                        compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
+                    }
+                } else {
+                    compute_pass.set_pipeline(build_non_indexed_indirect_params_pipeline);
 
-            compute_pass.set_pipeline(build_non_indexed_indirect_params_pipeline);
-
-            for non_indexed_build_indirect_parameters_metadata in
-                &build_indirect_parameters_uniform_index.non_indexed
-            {
-                compute_pass.set_bind_group(
-                    0,
-                    build_indirect_non_indexed_params_bind_group,
-                    &[non_indexed_build_indirect_parameters_metadata.uniform_offset],
-                );
-                let workgroup_count = non_indexed_build_indirect_parameters_metadata
-                    .batch_count
-                    .div_ceil(WORKGROUP_SIZE as u32);
-                if workgroup_count > 0 {
-                    compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
+                    for non_indexed_build_indirect_parameters_metadata in
+                        &build_indirect_parameters_uniform_index.non_indexed
+                    {
+                        compute_pass.set_bind_group(
+                            0,
+                            build_indirect_non_indexed_params_bind_group,
+                            &[non_indexed_build_indirect_parameters_metadata.uniform_offset],
+                        );
+                        let workgroup_count = non_indexed_build_indirect_parameters_metadata
+                            .batch_count
+                            .div_ceil(WORKGROUP_SIZE as u32);
+                        if workgroup_count > 0 {
+                            compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
+                        }
+                    }
                 }
             }
         }

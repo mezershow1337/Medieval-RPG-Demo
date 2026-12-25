@@ -32,7 +32,7 @@ pub struct SeaLevel(pub f32);
 
 /// Сетка моря (ходит за камерой).
 #[derive(Component)]
-struct SeaSurface;
+pub struct SeaSurface;
 
 /// Волны Герстнера: направление (x, z), длина волны, м, высота (амплитуда), м.
 /// Те же числа — `WAVES` в water.wesl.

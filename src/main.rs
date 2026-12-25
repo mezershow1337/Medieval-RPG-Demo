@@ -157,6 +157,7 @@ mod ui_cursor;
 mod ui_theme;
 mod vegetation;
 mod sea_life;
+mod sea_pass;
 mod seabed;
 mod swim;
 mod water;

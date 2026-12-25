@@ -73,7 +73,10 @@ pub fn prepare_core_3d_transmission_textures(
         let cached_texture = textures
             .entry(camera.target.clone())
             .or_insert_with(|| {
-                let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
+                // Medieval RPG patch: the game fills the texture with a draw, not only with a copy.
+                let usage = TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_DST
+                    | TextureUsages::RENDER_ATTACHMENT;
 
                 let descriptor = TextureDescriptor {
                     label: Some("view_transmission_texture"),

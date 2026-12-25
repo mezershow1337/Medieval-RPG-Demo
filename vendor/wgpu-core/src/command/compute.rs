@@ -391,6 +391,13 @@ impl<'scope, 'snatch_guard, 'cmd_enc> State<'scope, 'snatch_guard, 'cmd_enc> {
     }
 }
 
+/// Medieval RPG patch: a pass says with its label that none of its dispatches reads what another one
+/// writes. wgpu has no other way to say it, and would put a barrier between any two dispatches that
+/// write to the same buffer, even to different parts of it.
+fn independent_dispatches(label: Option<&str>) -> bool {
+    label.is_some_and(|label| label.ends_with("(independent dispatches)"))
+}
+
 /// Compute pass version of [`command::transition_resources`](crate::command::transition_resources).
 /// See also `State::flush_bindings` for details on the implementation.
 fn transition_resources(
@@ -709,8 +716,14 @@ pub(super) fn encode_compute_pass(
 
         immediate_slots_set: Default::default(),
 
+        // Medieval RPG patch: a storage buffer that several dispatches of such a pass write to
+        // needs no barrier between them.
         intermediate_trackers: Tracker::new(
-            device.ordered_buffer_usages,
+            if independent_dispatches(base.label.as_deref()) {
+                device.ordered_buffer_usages | wgt::BufferUses::STORAGE_READ_WRITE
+            } else {
+                device.ordered_buffer_usages
+            },
             device.ordered_texture_usages,
         ),
     };
