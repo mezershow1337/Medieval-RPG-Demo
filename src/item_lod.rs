@@ -8,6 +8,8 @@
 //! ближней к камере точки вещи меньше полпикселя ([`MAX_PX`]), так что подмены на экране не видно.
 //! Копии строятся в фоне и показываются, только когда они уже в видеокарте.
 //!
+//! Так же упрощаются птицы и морские звери ([`Posed`]): скелет двигает и копию.
+//!
 //! `MRPG_ITEM_LOD=0` — без ступеней (для сравнения FPS).
 
 use bevy::math::Vec3A;
@@ -19,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::detail_lod::{Due, MAX_PX};
-use crate::person_lod::ERRORS;
+use crate::person_lod::{ERRORS, Shape};
 
 /// Модели легче (в треугольниках) не упрощаем.
 const MIN_TRIS: usize = 300;
@@ -34,6 +36,11 @@ struct ItemLod {
     base: Handle<Mesh>,
     shown: AssetId<Mesh>,
 }
+
+/// Вещь со скелетом (птица, дельфин), которой нужны ступени: её крайние позы — матрицы костей, как
+/// их считает скиннинг. В них копия тоже лежит на исходной поверхности.
+#[derive(Component, Clone)]
+pub struct Posed(pub std::sync::Arc<[Vec<Mat4>]>);
 
 /// Ступени одной модели.
 struct Steps {
@@ -66,7 +73,7 @@ struct ItemSteps {
     ready: HashMap<AssetId<Mesh>, Steps>,
     /// Модели, за которые уже брались.
     known: HashSet<AssetId<Mesh>>,
-    queue: VecDeque<Handle<Mesh>>,
+    queue: VecDeque<(Handle<Mesh>, Option<Posed>)>,
     task: Option<Task<Vec<Built>>>,
     /// Копии ушли в видеокарту: (модель, ступени, сколько кадров назад).
     uploading: Vec<(AssetId<Mesh>, Steps, u8)>,
@@ -79,6 +86,15 @@ static BUILDING: AtomicBool = AtomicBool::new(false);
 /// Строятся ли сейчас копии вещей (снимки и замеры ждут).
 pub fn building() -> bool {
     BUILDING.load(Ordering::Relaxed)
+}
+
+/// Все вещи — исходными моделями, пока стоит (обход `MRPG_TOUR_AB`: снимок без копий в том же
+/// кадре мира).
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Показать все вещи исходными моделями (`true`) или вернуть ступени.
+pub fn set_off(off: bool) {
+    OFF.store(off, Ordering::Relaxed);
 }
 
 pub struct ItemLodPlugin;
@@ -103,17 +119,18 @@ fn find_items(
     server: Res<AssetServer>,
     meshes: Res<Assets<Mesh>>,
     mut steps: ResMut<ItemSteps>,
-    mut fresh: Query<(Entity, &Mesh3d, Option<&mut ItemLod>), (Changed<Mesh3d>, With<MeshMaterial3d<StandardMaterial>>, Without<SkinnedMesh>)>,
+    mut fresh: Query<(Entity, &Mesh3d, Option<&mut ItemLod>, Option<&Posed>), (Changed<Mesh3d>, With<MeshMaterial3d<StandardMaterial>>, Or<(Without<SkinnedMesh>, With<Posed>)>)>,
 ) {
-    for (entity, mesh, lod) in &mut fresh {
+    for (entity, mesh, lod, posed) in &mut fresh {
         let id = mesh.id();
         // Свою подмену и правку материала (Bevy помечает и её) пропускаем.
         if lod.as_ref().is_some_and(|l| l.shown == id) {
             continue;
         }
         if !steps.known.contains(&id) {
-            // Модель — из файла: у построенных в игре мешей ступени свои или не нужны.
-            let heavy = server.get_path(id).is_some() && meshes.get(id).is_some_and(|m| triangles(m) >= MIN_TRIS);
+            // Модель — из файла: у построенных в игре мешей ступени свои или не нужны (звери
+            // собраны из деталей файла, и ступени им нужны).
+            let heavy = (posed.is_some() || server.get_path(id).is_some()) && meshes.get(id).is_some_and(|m| triangles(m) >= MIN_TRIS);
             if !heavy {
                 if lod.is_some() {
                     commands.entity(entity).try_remove::<ItemLod>();
@@ -121,7 +138,7 @@ fn find_items(
                 continue;
             }
             steps.known.insert(id);
-            steps.queue.push_back(mesh.0.clone());
+            steps.queue.push_back((mesh.0.clone(), posed.cloned()));
         }
         match lod {
             Some(mut l) => *l = ItemLod { base: mesh.0.clone(), shown: id },
@@ -173,14 +190,19 @@ fn build_steps(mut steps: ResMut<ItemSteps>, mut meshes: ResMut<Assets<Mesh>>) {
     }
     let (mut batch, mut vertices) = (Vec::new(), 0);
     while vertices < BATCH_VERTICES {
-        let Some(handle) = s.queue.pop_front() else { break };
+        let Some((handle, posed)) = s.queue.pop_front() else { break };
         let Some(mesh) = meshes.get(&handle) else { continue };
         vertices += mesh.count_vertices();
-        batch.push((handle.id(), mesh.clone()));
+        batch.push((handle.id(), posed, mesh.clone()));
     }
     if !batch.is_empty() {
-        s.task = Some(AsyncComputeTaskPool::get().spawn(async move { batch.into_iter().filter_map(|(id, mesh)| Some((id, sphere(&mesh)?, crate::person_lod::build(&mesh, 0..ERRORS.len())))).collect() }));
+        s.task = Some(AsyncComputeTaskPool::get().spawn(async move { batch.into_iter().filter_map(|(id, posed, mesh)| Some((id, sphere(&mesh)?, copies(&mesh, posed.as_ref())))).collect() }));
     }
+}
+
+/// Копии вещи для всех допусков.
+fn copies(mesh: &Mesh, posed: Option<&Posed>) -> Vec<(u8, Mesh, usize)> {
+    crate::person_lod::build(mesh, 0..ERRORS.len(), Shape::Solid, posed.map_or(&[], |p| &p.0[..]))
 }
 
 /// Шар вокруг всех вершин: середина рамки и расстояние до самой дальней.
@@ -192,7 +214,8 @@ fn sphere(mesh: &Mesh) -> Option<(Vec3A, f32)> {
 }
 
 /// Ступень каждой вещи — по расстоянию до ближней камеры. Вещь проверяется, когда её ступень могла
-/// смениться: сдвинулась сама, глаз прошёл достаточно ([`Due`]) или готовы новые копии.
+/// смениться: сдвинулась сама, глаз прошёл достаточно ([`Due`]), готовы новые копии или копии
+/// выключили.
 #[allow(clippy::type_complexity)]
 fn show_steps(
     cameras: crate::detail_lod::Cameras,
@@ -202,13 +225,14 @@ fn show_steps(
         Query<(Entity, &mut ItemLod, &GlobalTransform, &mut Mesh3d)>,
     )>,
     mut due: Local<Due>,
-    mut version: Local<u32>,
+    mut seen: Local<(u32, bool)>,
 ) {
     let Some((eyes, px)) = crate::detail_lod::viewers(&cameras) else { return };
     let due = &mut *due;
     let all = due.look(&eyes, px);
-    if all || *version != steps.version {
-        *version = steps.version;
+    let now = (steps.version, OFF.load(Ordering::Relaxed));
+    if all || *seen != now {
+        *seen = now;
         due.all(items.p1().iter().map(|(item, ..)| item));
     } else {
         due.now.extend(&items.p0());
@@ -224,7 +248,7 @@ fn show_steps(
         let scale = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
         let center = affine.transform_point3a(s.center);
         let d = eyes.iter().map(|e| e.distance(center)).fold(f32::INFINITY, f32::min);
-        let level = s.level_at(d, scale, px);
+        let level = if now.1 { 0 } else { s.level_at(d, scale, px) };
         due.later(item, s.slack(level, d, scale, px));
         let want = match level {
             0 => &lod.base,
@@ -281,7 +305,7 @@ mod tests {
         for name in ["torch", "amphora_wine", "sack"] {
             for mesh in item(name).iter().filter(|m| triangles(m) >= MIN_TRIS) {
                 let full = triangles(mesh);
-                let steps = crate::person_lod::build(mesh, 0..ERRORS.len());
+                let steps = copies(mesh, None);
                 let far = steps.last().map_or(full, |s| s.2);
                 assert!(far * 4 < full, "{name}: самая грубая копия — {far} из {full}");
                 let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
@@ -338,12 +362,12 @@ mod tests {
     #[test]
     #[ignore]
     fn print_item_steps() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/models/items");
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/models");
         let (mut before, mut after) = (0, 0);
-        for f in std::fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "glb")) {
+        for f in ["items", "props"].iter().flat_map(|d| std::fs::read_dir(models.join(d)).unwrap()).flatten().filter(|f| f.path().extension().is_some_and(|e| e == "glb")) {
             for mesh in model(&f.path()) {
                 let full = triangles(&mesh);
-                let steps: Vec<String> = crate::person_lod::build(&mesh, 0..ERRORS.len()).iter().map(|(k, _, t)| format!("{} мм {t}", ERRORS[*k as usize] * 1000.0)).collect();
+                let steps: Vec<String> = copies(&mesh, None).iter().map(|(k, _, t)| format!("{} мм {t}", ERRORS[*k as usize] * 1000.0)).collect();
                 before += full;
                 after += steps.last().and_then(|s| s.rsplit(' ').next()?.parse::<usize>().ok()).unwrap_or(full);
                 println!("{:28} {full:6} → {}", f.file_name().to_string_lossy(), steps.join(", "));

@@ -587,10 +587,10 @@ pub fn person_bounds() -> Aabb {
 
 impl CharacterModels {
     /// Меши всех деталей (каждый по разу) для упрощённых ступеней людей: (меш, виден ли вблизи —
-    /// ближе `crowd_lod::SHELL_FAR`, виден ли дальше). Вблизи — сглаженные ступени `.lod0` и
+    /// ближе `crowd_lod::SHELL_FAR`, виден ли дальше, что за деталь). Вблизи — сглаженные ступени `.lod0` и
     /// детали без них, дальше — всё, кроме `.lod0` и верхних слоёв волос. Сначала дальние: их в
     /// толпе больше.
-    pub fn person_meshes(&self) -> Vec<(Handle<Mesh>, bool, bool)> {
+    pub fn person_meshes(&self) -> Vec<(Handle<Mesh>, bool, bool, crate::person_lod::Shape)> {
         let mut names: Vec<&String> = self.parts.keys().filter(|n| !n.contains('@')).collect();
         names.sort_by_key(|n| (n.ends_with(".lod0"), n.as_str()));
         let mut seen = std::collections::HashSet::new();
@@ -601,7 +601,7 @@ impl CharacterModels {
             for (mesh, _, mat_name, _) in &self.parts[name] {
                 let shell = crate::crowd_lod::PartLod::of(name.trim_end_matches(".lod0"), mat_name) == crate::crowd_lod::PartLod::Shell;
                 if seen.insert(mesh.id()) {
-                    out.push((mesh.clone(), !has_fine, !fine && !shell));
+                    out.push((mesh.clone(), !has_fine, !fine && !shell, crate::person_lod::Shape::of(name, mat_name)));
                 }
             }
         }

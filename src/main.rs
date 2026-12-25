@@ -37,6 +37,7 @@ mod fast_views;
 mod highland_flora;
 mod mountain_map;
 mod cloud_noise;
+mod coverage;
 mod client;
 mod collision;
 mod combat;

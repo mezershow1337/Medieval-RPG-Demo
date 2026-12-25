@@ -20,6 +20,9 @@
 //! исходной сеткой меньше, чем сама исходная сетка — от своего точного изображения (без ряби от
 //! треугольников мельче пикселя).
 //!
+//! Пряди волос и бород и пальцы тоньше допуска: их держит не расстояние до поверхности, а сверка
+//! силуэтов ([`crate::coverage`]) — копия должна закрывать на экране столько же и там же.
+//!
 //! Ткань в моделях лежит двумя слоями (лицо и изнанка); в игре — одним, видимым с обеих сторон
 //! ([`one_layer`]): картинка та же, а вершин и треугольников вдвое меньше на всех ступенях.
 //!
@@ -39,11 +42,12 @@ use std::collections::{HashMap, VecDeque};
 use crate::detail_lod::MAX_PX;
 use crate::rig::{BONES, Bone};
 
-/// Допуски ступеней, м: каждая следующая вдвое грубее.
-pub const ERRORS: [f32; 7] = [0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128];
-/// Детали, видные только вблизи (сглаженные `.lod0`, верхние слои волос), — ближе 15,5 м: им
-/// хватает первых столько ступеней, грубее там не бывает даже при широком обзоре и низком
-/// разрешении.
+/// Допуски ступеней, м. Первые вдвое грубее друг друга, а с 8 мм — в √2 раза: копии там уже
+/// лёгкие, памяти на промежуточные уходит мало, а толпа большей частью стоит именно там, и каждому
+/// достаётся копия ближе к его расстоянию.
+pub const ERRORS: [f32; 11] = [0.002, 0.004, 0.008, 0.0113, 0.016, 0.0226, 0.032, 0.0453, 0.064, 0.0905, 0.128];
+/// Детали, видные только вблизи (сглаженные `.lod0`, верхние слои волос), — ближе 15,5 м, где на
+/// 1080 строках нужны допуски до 8 мм: им хватает первых столько ступеней.
 const FINE_LEVELS: usize = 4;
 /// Детали, видные только вдали (у которых есть сглаженная `.lod0`), — дальше 12,5 м, где
 /// допуски 2 и 4 мм меньше полпикселя только при разрешении выше 1080 строк: у них ступени — с
@@ -57,15 +61,23 @@ const RADIUS: f32 = 1.1;
 /// Запас при переходе на более грубую ступень, м. Обратно — ровно на краю, так что отличие на
 /// экране не больше полпикселя всегда, а у края ступень не скачет туда-сюда.
 const HYST: f32 = 0.5;
-/// Площадь копии может отличаться от исходной не больше чем на столько (сглаженные изгибы и
-/// складки); больше — схлопнулись узкие ленты прядей или сложились треугольники.
+/// Площадь копии может быть меньше или больше исходной на столько (сглаженные изгибы и складки).
+/// Меньше — возможно, схлопнулось тонкое (пряди, пальцы, плавники): решит сверка силуэтов. Больше —
+/// треугольники сложились гармошкой (тонкий ремень): такая копия не годится.
 const AREA_LOSS: f32 = 0.1;
+/// Копия с другой площадью должна закрывать на экране не меньше такой доли того, что закрывала
+/// исходная, а закрытая доля отдельных точек — отличаться не больше (среднеквадратично). Граница —
+/// по снимкам: с такими прядями и кистями человек отличается от своего точного изображения не
+/// больше, чем с исходными. Со ступеней грубее [`SPECK`] — вторая пара.
+const ENOUGH: [(f32, f32); 2] = [(0.89, 0.14), (0.84, 0.2)];
+/// Отсюда (дальше 60 м, где человек меньше двадцати точек ростом) прядь и кисть — доли точки, м.
+const SPECK: f32 = 0.04;
 /// Копия нужна, только если она легче предыдущей хотя бы настолько.
 const MIN_GAIN: f32 = 0.85;
 /// С какой долей допуска ступени упрощаем: meshoptimizer меряет ошибку в среднем по площади, и в
 /// отдельных местах она больше. Первые две ступени видны ближе всего и ограничены больше развёрткой
 /// и нормалями, чем формой, — им запас нужен меньше.
-const SHARE: [f32; ERRORS.len()] = [0.85, 0.85, 0.7, 0.7, 0.7, 0.7, 0.7];
+const SHARE: [f32; ERRORS.len()] = [0.85, 0.85, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7];
 /// Нормали: допустимое отличие (длина разности единичных векторов). Свет держат не они, а
 /// подобранные нормали (`fit_normals`); это — чтобы не пропадали складки и рёбра.
 const NORMAL_DEV: f32 = 0.4;
@@ -83,6 +95,43 @@ const TASKS: usize = 2;
 /// Пачка — детали, пока у них вместе не больше стольких вершин (на время упрощения меши пачки
 /// копируются в фоновый поток).
 const BATCH_VERTICES: usize = 60_000;
+
+/// Что за деталь: с какими допусками пробовать упростить её ступени.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// Тело, одежда, доспех, вещи: видно, где проходит поверхность.
+    Solid,
+    /// Кисти и перчатки: у пальцев край каждого издали не виден.
+    Hands,
+    /// Пряди волос и бород — узкие ленты, что видны только вместе.
+    Strands,
+}
+
+impl Shape {
+    /// Вид детали человека по имени детали в glb и имени материала примитива.
+    pub fn of(part: &str, material: &str) -> Self {
+        if material.ends_with(".drape") {
+            Shape::Strands
+        } else if part.starts_with("body.hands") || part.starts_with("gloves") {
+            Shape::Hands
+        } else {
+            Shape::Solid
+        }
+    }
+
+    /// Во сколько раз больше допуска ступени `level` может быть допуск копии: от грубого к точному,
+    /// берётся первый, с которым копия похожа на исходную. Вблизи — осторожнее.
+    fn tries(self, level: usize) -> &'static [f32] {
+        const ALL: [f32; 6] = [2.8, 2.0, 1.4, 1.0, 0.7, 0.5];
+        let from = match (self, level) {
+            (Shape::Strands, 3..) => 0,
+            (Shape::Strands, 2) => 1,
+            (Shape::Strands, _) | (Shape::Hands, 2..) => 2,
+            _ => 3,
+        };
+        &ALL[from..]
+    }
+}
 
 /// Копии ещё строятся (обход для снимков и замеров ждёт, пока не будут готовы).
 static BUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -215,8 +264,8 @@ type Built = (AssetId<Mesh>, usize, Vec<(u8, Mesh, usize)>);
 struct Builder {
     started: bool,
     done: bool,
-    /// Детали в очереди: (меш, виден ли вблизи, виден ли вдали).
-    queue: VecDeque<(Handle<Mesh>, bool, bool)>,
+    /// Детали в очереди: (меш, виден ли вблизи, виден ли вдали, что за деталь).
+    queue: VecDeque<(Handle<Mesh>, bool, bool, Shape)>,
     running: Vec<Task<Vec<(bool, Built)>>>,
     pending: Vec<Pending>,
     /// Треугольники всех деталей по ступеням: [видные вдали, только вблизи] × [исходные, ступени].
@@ -264,7 +313,7 @@ fn build_steps(models: Option<Res<crate::rig::CharacterModels>>, mut builder: Re
         let mut batch = Vec::new();
         let mut vertices = 0;
         while vertices < BATCH_VERTICES {
-            let Some((handle, near, far)) = b.queue.pop_front() else { break };
+            let Some((handle, near, far, shape)) = b.queue.pop_front() else { break };
             let Some(mesh) = meshes.get(&handle) else { continue };
             let skinned = mesh.try_attributes().is_ok_and(|mut a| a.any(|(attr, _)| attr.id == Mesh::ATTRIBUTE_JOINT_INDEX.id));
             if !skinned {
@@ -277,7 +326,7 @@ fn build_steps(models: Option<Res<crate::rig::CharacterModels>>, mut builder: Re
                 (false, false) => continue,
             };
             vertices += mesh.count_vertices();
-            batch.push((handle.id(), !far, levels, mesh.clone()));
+            batch.push((handle.id(), !far, levels, shape, mesh.clone()));
         }
         if batch.is_empty() {
             continue;
@@ -285,9 +334,9 @@ fn build_steps(models: Option<Res<crate::rig::CharacterModels>>, mut builder: Re
         b.running.push(AsyncComputeTaskPool::get().spawn(async move {
             batch
                 .into_iter()
-                .map(|(base, near_only, levels, mesh)| {
+                .map(|(base, near_only, levels, shape, mesh)| {
                     let tris = mesh.indices().map_or(0, |i| i.len() / 3);
-                    (near_only, (base, tris, build(&mesh, levels)))
+                    (near_only, (base, tris, build(&mesh, levels, shape, &human_poses())))
                 })
                 .collect()
         }));
@@ -320,28 +369,50 @@ fn build_steps(models: Option<Res<crate::rig::CharacterModels>>, mut builder: Re
 }
 
 /// Упрощённые копии меша `mesh` для допусков с номерами `levels` из [`ERRORS`]: (номер
-/// допуска, копия, треугольников). Копия, что вышла не легче предыдущей на [`MIN_GAIN`], пропускается.
-pub fn build(mesh: &Mesh, levels: std::ops::Range<usize>) -> Vec<(u8, Mesh, usize)> {
-    let Some(src) = Source::new(mesh) else { return Vec::new() };
+/// допуска, копия, треугольников). `poses` — крайние позы скелета (матрицы костей, как их считает
+/// скиннинг), в которых копия тоже должна лежать на поверхности. Копия, что вышла не легче предыдущей
+/// на [`MIN_GAIN`], пропускается.
+pub fn build(mesh: &Mesh, levels: std::ops::Range<usize>, shape: Shape, poses: &[Vec<Mat4>]) -> Vec<(u8, Mesh, usize)> {
+    let Some(src) = Source::new(mesh, poses) else { return Vec::new() };
     let mut out = Vec::new();
     let mut last = src.idx.len() / 3;
+    // Что уже упрощено: (допуск, треугольники). У соседних ступеней часть допусков — почти те же.
+    let mut done: Vec<(f32, Vec<u32>)> = Vec::new();
     for k in levels {
-        let e = SHARE[k] * ERRORS[k];
-        let idx = src.simplify(e);
-        // Пряди волос и бород, брови — узкие ленты: с допуском больше их ширины упрощение
-        // схлопывает их в линии, и пропадает то, что вместе они закрывают (борода, чёлка); у
-        // тонкого ремня треугольники складываются гармошкой, и площадь растёт. Такую ступень и
-        // все грубее — не берём.
-        if (area(&src.pos, &idx) / src.area - 1.0).abs() > AREA_LOSS {
+        let mut views = None;
+        for x in shape.tries(k) {
+            let e = x * SHARE[k] * ERRORS[k];
+            let at = done.iter().position(|(d, _)| (d / e - 1.0).abs() < 0.05).unwrap_or_else(|| {
+                done.push((e, src.simplify(e)));
+                done.len() - 1
+            });
+            let idx = &done[at].1;
+            let tris = idx.len() / 3;
+            if tris == 0 {
+                continue;
+            }
+            if tris as f32 > MIN_GAIN * last as f32 {
+                break;
+            }
+            let share = area(&src.pos, idx) / src.area;
+            if share > 1.0 + AREA_LOSS {
+                continue;
+            }
+            // Поверхность цела — её место держит сам допуск; иначе (или допуск больше обычного) —
+            // сверяем силуэты с той точкой экрана, с какой ступень появляется.
+            if *x > 1.0 || share < 1.0 - AREA_LOSS {
+                let views = views.get_or_insert_with(|| crate::coverage::Silhouettes::new(&src.pos, &src.idx, ERRORS[k] / MAX_PX));
+                let like = views.compare(idx);
+                let (cover, spread) = ENOUGH[(ERRORS[k] > SPECK) as usize];
+                if like.cover < cover || like.spread > spread {
+                    continue;
+                }
+            }
+            last = tris;
+            let nrm = crate::fit_normals::fit(&src.pos, &src.nrm, &src.idx, idx, 3.0 * e + 0.002);
+            out.push((k as u8, compact(mesh, idx, Some(nrm)), tris));
             break;
         }
-        let tris = idx.len() / 3;
-        if tris == 0 || tris as f32 > MIN_GAIN * last as f32 {
-            continue;
-        }
-        last = tris;
-        let nrm = crate::fit_normals::fit(&src.pos, &src.nrm, &src.idx, &idx, 3.0 * e + 0.002);
-        out.push((k as u8, compact(mesh, &idx, Some(nrm)), tris));
     }
     out
 }
@@ -359,6 +430,11 @@ pub fn on_bones(mesh: &Mesh, bones: &[Bone]) -> Option<Mesh> {
     let idx: Vec<u32> = mesh.indices()?.iter().map(|i| i as u32).collect();
     let kept: Vec<u32> = idx.chunks_exact(3).filter(|t| t.iter().any(|&v| on[v as usize])).flatten().copied().collect();
     (!kept.is_empty()).then(|| compact(mesh, &kept, None))
+}
+
+/// Матрицы костей человека в крайних позах ([`sample_poses`]).
+pub fn human_poses() -> [Vec<Mat4>; 2] {
+    sample_poses().map(|p| crate::rig::skin_matrices(&p).to_vec())
 }
 
 /// Две крайние позы для упрощения: сидя, с согнутыми руками и шеей; руки и ноги в стороны, с
@@ -503,7 +579,7 @@ pub fn area(pos: &[[f32; 3]], idx: &[u32]) -> f32 {
 }
 
 impl Source {
-    fn new(mesh: &Mesh) -> Option<Self> {
+    fn new(mesh: &Mesh, poses: &[Vec<Mat4>]) -> Option<Self> {
         if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
             return None;
         }
@@ -533,7 +609,7 @@ impl Source {
             kinds.extend([Kind::Uv; 2]);
         }
         if skin.is_some() {
-            kinds.extend([Kind::Pose; 6]);
+            kinds.extend(vec![Kind::Pose; 3 * poses.len()]);
         }
         // Цели формы: смещение целиком (3 числа), если умещается; иначе — вдоль нормали и
         // поперёк неё (у головы, волос и бород их по 9–10).
@@ -549,7 +625,6 @@ impl Source {
         let targets = targets.min(room / per);
         kinds.extend(std::iter::repeat_n(Kind::Morph, targets * per));
 
-        let poses = sample_poses().map(|p| crate::rig::skin_matrices(&p));
         let mut attrs = Vec::with_capacity(n * kinds.len());
         for v in 0..n {
             let p = Vec3::from(pos[v]);
@@ -559,11 +634,11 @@ impl Source {
                 attrs.extend_from_slice(&uv[v]);
             }
             if let Some((j, w)) = skin {
-                for m in &poses {
+                for m in poses {
                     let (mut at, mut total) = (Vec3::ZERO, 0.0);
                     for k in 0..4 {
                         if w[v][k] > 0.0 {
-                            at += w[v][k] * m[j[v][k] as usize % BONES].transform_point3(p);
+                            at += w[v][k] * m[j[v][k] as usize % m.len()].transform_point3(p);
                             total += w[v][k];
                         }
                     }
@@ -796,7 +871,7 @@ pub mod stats {
                 };
                 let tris = mesh.indices().unwrap().len() / 3;
                 let t = std::time::Instant::now();
-                let steps = build(mesh, levels);
+                let steps = build(mesh, levels, Shape::of(name, mat), &human_poses());
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
                 let at = |level: usize| steps.iter().rev().find(|c| (c.0 as usize) <= level).map_or(tris, |c| c.2);
                 total[0] += tris;
@@ -849,10 +924,10 @@ mod tests {
             }
         }
         assert_eq!(level as usize, ERRORS.len());
-        // 1080 строк, обзор 80°: 4 мм — с ~6 м, 16 мм — с ~22 м.
+        // 1080 строк, обзор 80°: 4 мм — с ~6 м, 16 мм (пятый допуск) — с ~22 м.
         let first = |l: u8| (0..40000).map(|i| i as f32 * 0.01).find(|&d| level_for(d, px, 0) >= l).unwrap();
         assert!((first(2) - (6.25 + HYST)).abs() < 0.2, "4 мм с {} м", first(2));
-        assert!((first(4) - (21.7 + HYST)).abs() < 0.2, "16 мм с {} м", first(4));
+        assert!((first(5) - (21.7 + HYST)).abs() < 0.2, "16 мм с {} м", first(5));
         // У края: идущий к камере держит ступень до самого края, уходящий берёт её с запасом.
         let edge = start(ERRORS[1], px);
         assert_eq!(level_for(edge + 0.2, px, 1), 1);
@@ -1021,7 +1096,7 @@ mod tests {
     fn steps_stay_within_error_in_poses_and_shapes() {
         let (mesh, _) = arm();
         let full_tris = triangles(&mesh).len() / 3;
-        let steps = build(&mesh, 0..ERRORS.len());
+        let steps = build(&mesh, 0..ERRORS.len(), Shape::Solid, &human_poses());
         assert!(!steps.is_empty());
         let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
         let poses = [[Mat4::IDENTITY; BONES]].into_iter().chain(sample_poses().map(|p| crate::rig::skin_matrices(&p))).collect::<Vec<_>>();
