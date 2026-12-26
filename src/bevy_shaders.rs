@@ -22,6 +22,10 @@
 //! Затемнение углов кадра (виньетка) у Bevy — отдельный проход на весь экран прямо перед переводом
 //! цвета в экранный. Это одно умножение, и делается оно теперь в том же проходе, что и перевод.
 //!
+//! Сглаживание по прошлым кадрам (TAA): после смены вида Bevy почти целиком держался за первый кадр, и
+//! неподвижные стены секунду-другую стояли с зубчатыми краями. Теперь восемь кадров — круг дрожания —
+//! входят в картинку поровну. Так же набираются и края экрана, которые открывает поворот камеры.
+//!
 //! Место вершины на экране помечено `@invariant`: предпроход и основной проход получают его до
 //! бита одинаковым, и листва красится только там, где глубина ровно та же (`vegetation.rs`).
 //!
@@ -30,7 +34,7 @@
 //! `bevy_sources_still_match` это покажет сразу.
 //!
 //! `MRPG_BEVY_LIGHT=1` — свет неба как у Bevy, `MRPG_BEVY_CULL=1` — отсев, `MRPG_BEVY_LEAF=1` — глубина
-//! листвы, `MRPG_BEVY_VIGNETTE=1` — виньетка (для замеров «до/после»).
+//! листвы, `MRPG_BEVY_VIGNETTE=1` — виньетка, `MRPG_BEVY_TAA=1` — сглаживание (для замеров «до/после»).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +55,9 @@ const PREPASS_IO: &str = "bevy_pbr/prepass/io.wesl";
 /// Перевод цвета в экранный.
 const TONEMAPPING: &str = "bevy_core_pipeline/tonemapping/tonemapping_frag.wesl";
 
+/// Сглаживание по прошлым кадрам.
+const TAA: &str = "bevy_anti_alias/taa/taa.wesl";
+
 /// Выключатель правки глубины листвы.
 pub const LEAF_SWITCH: &str = "MRPG_BEVY_LEAF";
 
@@ -60,12 +67,13 @@ pub fn as_in_bevy(switch: &str) -> bool {
 }
 
 /// Исправленные шейдеры Bevy и выключатель каждого.
-const PATCHES: [(&str, &str); 5] = [
+const PATCHES: [(&str, &str); 6] = [
     (SKY, "MRPG_BEVY_LIGHT"),
     (CULLING, "MRPG_BEVY_CULL"),
     (MAIN_IO, LEAF_SWITCH),
     (PREPASS_IO, LEAF_SWITCH),
     (TONEMAPPING, "MRPG_BEVY_VIGNETTE"),
+    (TAA, "MRPG_BEVY_TAA"),
 ];
 
 /// Виньетку рисует перевод цвета, отдельный проход Bevy не нужен.
@@ -136,9 +144,36 @@ fn patch(path: &str, src: &str) -> Option<String> {
         }
         MAIN_IO | PREPASS_IO => replace_once(&src, POSITION_OUT, POSITION_OUT_INVARIANT),
         TONEMAPPING => replace_once(&src, HDR_COLOR, &format!("{}{}", HDR_COLOR.replacen("let", "var", 1), vignette())),
+        TAA => TAA_EDITS.iter().try_fold(src, |text, (from, to)| replace_once(&text, from, to)),
         _ => None,
     }
 }
+
+/// Правки к [`TAA`]. Вместе с цветом история хранит, насколько ей верить: чем больше число, тем меньше
+/// доля нового кадра. Меньше нуля — вид только что сменился, и это число кадров в истории со знаком
+/// минус: все они и новый кадр берутся поровну, пока их не станет восемь. Дальше — как у Bevy.
+const TAA_EDITS: [(&str, &str); 4] = [
+    (
+        "    history_confidence = textureSample(history, nearest_sampler, uv).a;\n",
+        "    // MRPG: там же, где и цвет истории; меньше нуля — сколько в ней кадров после смены вида.
+    history_confidence = textureSample(history, nearest_sampler, history_uv).a;
+    let frames_since_cut = -history_confidence;\n",
+    ),
+    (
+        "    // Reject history when motion vectors point off screen\n",
+        "    if frames_since_cut > 0.0 {
+        current_color_factor = 1.0 / (frames_since_cut + 1.0);
+        history_confidence = select(-frames_since_cut - 1.0, 1.0, frames_since_cut >= 7.0);
+    }
+
+    // Reject history when motion vectors point off screen\n",
+    ),
+    (
+        "        current_color_factor = 1.0;\n        history_confidence = 1.0;\n",
+        "        current_color_factor = 1.0;\n        history_confidence = -1.0;\n",
+    ),
+    ("    history_confidence = 1.0 / MIN_HISTORY_BLEND_RATE;\n", "    history_confidence = -1.0;\n"),
+];
 
 /// Цвет точки до перевода в экранный.
 const HDR_COLOR: &str = "    let hdr_color = textureSample(hdr_texture, hdr_sampler, in.uv);\n";
