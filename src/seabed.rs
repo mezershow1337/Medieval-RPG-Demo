@@ -8,18 +8,17 @@
 //! - на песке с 1,5 м — луга зостеры (морской травы);
 //! - глубже 5 м, в тени камней — красная филлофора.
 //!
-//! Заросли строятся кусками вокруг камеры (как трава, `vegetation.rs`): карточки из атласа
+//! Заросли строятся кусками вокруг камеры (как трава, `patches.rs`): карточки из атласа
 //! `textures/vegetation/seaweed_atlas.png` (tools/vegetation/build_seaweed_atlas.py), качание —
 //! вершинный шейдер подводной жизни (`shaders/sea_life.wesl`).
 
 use crate::level::WATER_Y;
+use crate::patches::{Area, Patches};
 use crate::sea_life::{SeaLifeExt, SeaLifeMaterial, SeaLifeUniform};
 use bevy::asset::RenderAssetUsages;
-use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
-use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------------------------
 // Шум, одинаковый с шейдером (hash21 / vnoise / fbm из surface.wesl)
@@ -146,14 +145,13 @@ pub fn weed_at(g: Ground, depth: f32, patch: f32, clump: f32, roll: f32) -> Opti
 
 const CHUNK: f32 = 12.0;
 /// До какого расстояния от камеры растут заросли (под водой видно метров на 25).
-const RADIUS: f32 = 44.0;
+const AREA: Area = Area { side: CHUNK, radius: 44.0, dense: 0.0 };
 const STEP: f32 = 0.42;
 
 #[derive(Resource, Default)]
 struct Weeds {
-    chunks: HashMap<(i32, i32), Entity>,
+    patches: Patches,
     material: Option<Handle<SeaLifeMaterial>>,
-    next: f32,
 }
 
 fn hash2(x: i32, z: i32, s: u32) -> f32 {
@@ -308,75 +306,37 @@ fn update_weeds(
     if std::env::var("MRPG_WEEDS").as_deref() == Ok("0") || crate::level::active() != crate::level::LevelKind::Chersonesus {
         return;
     }
-    let now = time.elapsed_secs();
-    if now < weeds.next {
-        return;
-    }
-    weeds.next = now + 0.2;
     let Some(cam) = cameras.iter().find(|(_, c)| c.is_active).or_else(|| cameras.iter().next()).map(|(t, _)| t.translation()) else { return };
-    let material = weeds
-        .material
-        .get_or_insert_with(|| {
-            let atlas = crate::vegetation::load_image(&mut images, "textures/vegetation/seaweed_atlas.png", true, true);
-            mats.add(ExtendedMaterial {
-                base: StandardMaterial {
-                    base_color: Color::WHITE,
-                    base_color_texture: Some(atlas),
-                    alpha_mode: AlphaMode::Mask(0.45),
-                    double_sided: false,
-                    cull_mode: None,
-                    perceptual_roughness: 0.75,
-                    reflectance: 0.2,
-                    // Тонкие слоевища просвечивают.
-                    diffuse_transmission: 0.3,
-                    ..default()
-                },
-                // Медленная зыбь у дна.
-                extension: SeaLifeExt { life: SeaLifeUniform { mode: Vec4::new(0.0, 0.16, 0.75, 0.0) } },
-            })
+    let Weeds { patches, material } = &mut *weeds;
+    let material = material.get_or_insert_with(|| {
+        let atlas = crate::vegetation::load_image(&mut images, "textures/vegetation/seaweed_atlas.png", true, true);
+        mats.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(atlas),
+                alpha_mode: AlphaMode::Mask(0.45),
+                double_sided: false,
+                cull_mode: None,
+                perceptual_roughness: 0.75,
+                reflectance: 0.2,
+                // Тонкие слоевища просвечивают.
+                diffuse_transmission: 0.3,
+                ..default()
+            },
+            // Медленная зыбь у дна.
+            extension: SeaLifeExt { life: SeaLifeUniform { mode: Vec4::new(0.0, 0.16, 0.75, 0.0) } },
         })
-        .clone();
-    let center = |k: (i32, i32)| Vec2::new((k.0 as f32 + 0.5) * CHUNK, (k.1 as f32 + 0.5) * CHUNK);
-    let cam2 = Vec2::new(cam.x, cam.z);
+    });
     // Высоко над морем зарослей всё равно не видно.
-    let high = cam.y > WATER_Y + 40.0;
-    let keys: Vec<_> = weeds.chunks.keys().copied().collect();
-    for k in keys {
-        if high || center(k).distance(cam2) > RADIUS + CHUNK {
-            if let Some(e) = weeds.chunks.remove(&k) {
-                commands.entity(e).despawn();
-            }
-        }
-    }
-    if high {
-        return;
-    }
-    let (cx, cz) = ((cam.x / CHUNK).floor() as i32, (cam.z / CHUNK).floor() as i32);
-    let r = (RADIUS / CHUNK).ceil() as i32;
-    let mut todo: Vec<((i32, i32), f32)> = Vec::new();
-    for dz in -r..=r {
-        for dx in -r..=r {
-            let k = (cx + dx, cz + dz);
-            let d = center(k).distance(cam2);
-            if d <= RADIUS && !weeds.chunks.contains_key(&k) {
-                todo.push((k, d));
-            }
-        }
-    }
-    todo.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (k, _) in todo.into_iter().take(3) {
-        let mesh = if chunk_has_sea(k) { weed_chunk(k) } else { None };
-        let e = match mesh {
-            Some(m) => commands.spawn((Mesh3d(meshes.add(m)), MeshMaterial3d(material.clone()), Transform::IDENTITY, NotShadowCaster)).id(),
-            None => commands.spawn(Transform::IDENTITY).id(),
-        };
-        weeds.chunks.insert(k, e);
-    }
+    let eye = (cam.y <= WATER_Y + 40.0).then(|| cam.xz());
+    let build = |k, _| if chunk_has_sea(k) { weed_chunk(k) } else { None };
+    patches.follow(&mut commands, &mut meshes, material, &AREA, eye, time.delta_secs(), build);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn noise_matches_shader_range() {

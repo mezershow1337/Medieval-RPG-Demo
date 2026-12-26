@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn thrown_item_does_not_pass_through_wall() {
-        let mut boxes = floor().0;
+        let mut boxes = floor().0.to_vec();
         boxes.push(Aabb::new(Vec3::new(3.0, 0.0, -5.0), Vec3::new(3.25, 4.0, 5.0)));
         let level = LevelColliders::new(boxes, None);
         let mut b = PropBody::new(Vec3::new(0.0045, 0.006, 0.004), 0.009, Vec3::new(0.0, 1.5, 0.0), Quat::IDENTITY);

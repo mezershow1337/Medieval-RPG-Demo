@@ -157,6 +157,7 @@ mod trade_thumbs;
 mod trade_ui;
 mod ui_cursor;
 mod ui_theme;
+mod patches;
 mod vegetation;
 mod sea_life;
 mod sea_pass;
