@@ -1672,6 +1672,19 @@ mod tests {
         assert!((crate::level::VARIANTS - 1) as f32 * super::VARIANT_STEP < super::RANK_STEP - 0.0001);
     }
 
+    /// Ячейки Вороного обходят все девять клеток по разу, четыре ближние — первыми: на этом держится
+    /// ранний выход из обхода (`voronoi`).
+    #[test]
+    fn voronoi_visits_every_cell_once() {
+        let src = include_str!("shaders/surface.wesl");
+        let codes = src.split("let at = (vec2<u32>(").nth(1).expect("нет порядка клеток").split(')').next().unwrap();
+        let codes: Vec<u32> = codes.split(", ").map(|n| n.trim_end_matches('u').parse().unwrap()).collect();
+        let cells: Vec<(u32, u32)> = (0..9).map(|k| (codes[0] >> (2 * k) & 3, codes[1] >> (2 * k) & 3)).collect();
+        assert!(cells[..4].iter().all(|&(x, y)| x < 2 && y < 2), "у первых четырёх нет дальней стороны: {cells:?}");
+        assert!(cells.iter().all(|&(x, y)| x < 3 && y < 3), "{cells:?}");
+        assert_eq!(cells.iter().collect::<std::collections::HashSet<_>>().len(), 9, "{cells:?}");
+    }
+
     /// Слой без файла (или другого размера) не должен выключать фото у остальных.
     #[test]
     fn missing_layer_keeps_the_others() {
