@@ -409,14 +409,47 @@ pub(crate) struct PendingWrites {
 /// `MRPG_UPLOADS=0` records every upload right away.
 #[derive(Debug, Default)]
 struct Uploads {
-    /// The staging buffer where small pieces of data lie one after another, and how much of it is
-    /// taken. wgpu creates a buffer for every one of them.
-    shared: Option<(StagingBuffer, wgt::BufferAddress)>,
+    /// The staging buffer where small pieces of data lie one after another. wgpu creates a buffer
+    /// for every one of them.
+    shared: Option<SharedStaging>,
     /// The buffers and the states that they have to be transitioned from.
     from: Vec<(TrackerIndex, wgt::BufferUses)>,
     copies: Vec<UploadCopy>,
     /// Which parts of the buffers these copies write.
-    written: FastHashMap<TrackerIndex, SmallVec<[core::ops::Range<wgt::BufferAddress>; 2]>>,
+    written: FastHashMap<TrackerIndex, WrittenParts>,
+}
+
+#[derive(Debug)]
+struct SharedStaging {
+    buffer: StagingBuffer,
+    /// How much of it is taken.
+    taken: wgt::BufferAddress,
+    /// The copies from it start here in `Uploads::copies`, others may lie among them.
+    first_copy: usize,
+}
+
+/// Parts of a buffer that don't overlap: the start of each and its end. Those that touch are joined.
+///
+/// When the game starts, a quarter of a million meshes go into a dozen buffers at once, so looking
+/// through all the parts for every upload won't do.
+#[derive(Debug, Default)]
+struct WrittenParts(alloc::collections::BTreeMap<wgt::BufferAddress, wgt::BufferAddress>);
+
+impl WrittenParts {
+    fn overlap(&self, bytes: &core::ops::Range<wgt::BufferAddress>) -> bool {
+        let last_before_end = self.0.range(..bytes.end).next_back();
+        last_before_end.is_some_and(|(_, end)| *end > bytes.start)
+    }
+
+    /// Adds a part that overlaps none of the others.
+    fn add(&mut self, bytes: core::ops::Range<wgt::BufferAddress>) {
+        let start = match self.0.range(..bytes.start).next_back() {
+            Some((start, end)) if *end == bytes.start => *start,
+            _ => bytes.start,
+        };
+        let end = self.0.remove(&bytes.end).unwrap_or(bytes.end);
+        self.0.insert(start, end);
+    }
 }
 
 #[derive(Debug)]
@@ -482,8 +515,7 @@ impl PendingWrites {
 
         let to = buffer.tracker_index();
         let bytes = dst_offset..dst_offset + size.get();
-        let overlaps = |written: &core::ops::Range<_>| written.start < bytes.end && bytes.start < written.end;
-        if self.uploads.written.get(&to).is_some_and(|written| written.iter().any(overlaps)) {
+        if self.uploads.written.get(&to).is_some_and(|written| written.overlap(&bytes)) {
             self.record_uploads(snatch_guard);
         }
 
@@ -494,30 +526,34 @@ impl PendingWrites {
             }
             UploadData::Small(data) => {
                 let len = data.len() as wgt::BufferAddress;
-                let taken = self.uploads.shared.as_ref().map_or(0, |(_, taken)| *taken);
+                let taken = self.uploads.shared.as_ref().map_or(0, |shared| shared.taken);
                 if taken + len > SHARED_STAGING_SIZE {
                     self.close_shared_staging();
                 }
-                let (staging, taken) = match &mut self.uploads.shared {
+                let shared = match &mut self.uploads.shared {
                     Some(shared) => shared,
                     shared => {
                         let size = wgt::BufferSize::new(SHARED_STAGING_SIZE).unwrap();
-                        shared.insert((StagingBuffer::new(device, size)?, 0))
+                        shared.insert(SharedStaging {
+                            buffer: StagingBuffer::new(device, size)?,
+                            taken: 0,
+                            first_copy: self.uploads.copies.len(),
+                        })
                     }
                 };
-                let offset = *taken;
+                let offset = shared.taken;
                 // SAFETY: the piece fits, that has just been checked.
-                unsafe { staging.write_with_offset(data, 0, offset as isize, data.len()) };
-                *taken = (offset + len).next_multiple_of(16);
+                unsafe { shared.buffer.write_with_offset(data, 0, offset as isize, data.len()) };
+                shared.taken = (offset + len).next_multiple_of(16);
                 (None, offset)
             }
         };
 
         let written = self.uploads.written.entry(to).or_default();
-        if written.is_empty() {
+        if written.0.is_empty() {
             self.uploads.from.extend(from.map(|from| (to, from)));
         }
-        written.push(bytes);
+        written.add(bytes);
         self.uploads.copies.push(UploadCopy {
             from: staging,
             to,
@@ -537,12 +573,12 @@ impl PendingWrites {
 
     /// Medieval RPG patch: nothing more goes into the shared staging buffer.
     fn close_shared_staging(&mut self) {
-        let Some((staging, _)) = self.uploads.shared.take() else {
+        let Some(shared) = self.uploads.shared.take() else {
             return;
         };
-        self.consume(staging.flush());
+        self.consume(shared.buffer.flush());
         let index = self.temp_resources.len() - 1;
-        for copy in &mut self.uploads.copies {
+        for copy in &mut self.uploads.copies[shared.first_copy..] {
             copy.from.get_or_insert(index);
         }
     }

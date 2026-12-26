@@ -36,6 +36,7 @@ use bevy_log::warn_once;
 use bevy_math::Vec4;
 use bevy_platform::collections::HashMap;
 use bevy_render::{
+    batching::shared_unpacking,
     batching::gpu_preprocessing::{
         clear_scene_unpacking_buffers, BatchedInstanceBuffers, BinUnpackingMetadataIndex,
         BuildIndirectParametersMetadata, GpuBinMetadata, GpuBinUnpackingMetadata,
@@ -139,6 +140,11 @@ pub struct PreprocessPipelines {
     pub bin_unpacking: BinUnpackingPipeline,
     /// Compute shader pipelines for the uniform allocation step.
     pub uniform_allocation: UniformAllocationPipelines,
+    /// Medieval RPG patch: whether the lists of draws and of meshes to go through are filled in
+    /// this frame. The game does it with shaders of its own (`src/batch_lists.rs`). Until they are
+    /// compiled there are leftovers in the lists, and culling would count a draw with hundreds of
+    /// thousands of instances: the GPU may stop responding.
+    pub lists_filled: bool,
 }
 
 /// Compute shader pipelines for a specific phase: early, late, or main.
@@ -833,6 +839,11 @@ pub fn early_gpu_preprocess(
     preprocess_pipelines: Res<PreprocessPipelines>,
     mut ctx: RenderContext,
 ) {
+    // Medieval RPG patch: see the field.
+    if !preprocess_pipelines.lists_filled {
+        return;
+    }
+
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
@@ -1630,11 +1641,16 @@ pub(crate) fn run_build_indirect_parameters(
 impl PreprocessPipelines {
     /// Returns true if the preprocessing and indirect parameters pipelines have
     /// been loaded or false otherwise.
+    ///
+    /// Medieval RPG patch: and the lists they work on are filled in.
     pub(crate) fn pipelines_are_loaded(
         &self,
         pipeline_cache: &PipelineCache,
         preprocessing_support: &GpuPreprocessingSupport,
     ) -> bool {
+        if !self.lists_filled {
+            return false;
+        }
         match preprocessing_support.max_supported_mode {
             GpuPreprocessingMode::None => false,
             GpuPreprocessingMode::PreprocessingOnly => {
@@ -1921,6 +1937,7 @@ impl FromWorld for PreprocessPipelines {
                     pipeline_id_fan: None,
                 },
             },
+            lists_filled: !shared_unpacking::enabled(),
         }
     }
 }
