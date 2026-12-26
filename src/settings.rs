@@ -358,7 +358,8 @@ impl Plugin for SettingsPlugin {
                 (apply_window, apply_audio, apply_sun, apply_cameras, apply_render_scale, apply_smoke, apply_water, detail_ranges, toggle_effects_f9, toggle_fullscreen_f11, free_cursor_in_background)
                     .in_set(SettingsSet)
                     .before(bevy::camera::CameraUpdateSystems),
-            );
+            )
+            .add_systems(Last, forget_frames_on_cut);
     }
 }
 
@@ -473,6 +474,20 @@ fn occlusion_plan(effects: u8, env: Option<&str>) -> OcclusionPlan {
     let camera = effects >= 1 && env != Some("0");
     // У солнца — только вместе с камерой: пирамиды каскадов строит её проход.
     OcclusionPlan { camera, sun: camera && env == Some("sun") }
+}
+
+/// Дальше этого (м) за один кадр камера сама не уходит: вид сменился скачком.
+const CUT: f32 = 4.0;
+
+/// Вид сменился скачком (возрождение, переход, обход снимков): прошлые кадры к нему не относятся. Без сброса
+/// сглаживание подмешивало бы их в новый вид ещё десятка два кадров.
+fn forget_frames_on_cut(mut cams: Query<(Entity, &GlobalTransform, &mut TemporalAntiAliasing)>, mut last: Local<bevy::ecs::entity::EntityHashMap<Vec3>>) {
+    for (e, at, mut taa) in &mut cams {
+        let at = at.translation();
+        if last.insert(e, at).is_some_and(|was| was.distance_squared(at) > CUT * CUT) {
+            taa.reset = true;
+        }
+    }
 }
 
 /// Камеры: дальность, дымка, FOV, сглаживание и пост-эффекты.
@@ -793,6 +808,24 @@ pub fn effects_name(v: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Скачок вида сбрасывает прошлые кадры у сглаживания, обычная ходьба — нет.
+    #[test]
+    fn a_cut_forgets_past_frames() {
+        let mut app = App::new();
+        app.add_systems(Last, forget_frames_on_cut);
+        let cam = app.world_mut().spawn((GlobalTransform::default(), TemporalAntiAliasing::default())).id();
+        let mut reset_at = |x: f32| {
+            let mut e = app.world_mut().entity_mut(cam);
+            *e.get_mut::<GlobalTransform>().unwrap() = GlobalTransform::from_xyz(x, 0.0, 0.0);
+            e.get_mut::<TemporalAntiAliasing>().unwrap().reset = false;
+            app.update();
+            app.world().get::<TemporalAntiAliasing>(cam).unwrap().reset
+        };
+        assert!(!reset_at(0.0) && !reset_at(0.5));
+        assert!(reset_at(80.0));
+        assert!(!reset_at(80.2));
+    }
 
     /// Ступени LOD (лоза: ближняя гроздь до 14–22 м, дальняя с 14–22 м) сохраняют свои
     /// дальности, а дальше предела мелочи не рисуются.
