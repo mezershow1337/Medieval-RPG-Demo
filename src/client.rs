@@ -420,12 +420,16 @@ fn shot_tour(
         world_time.pause();
     }
     let hold = if pair { hold + next } else { hold };
+    if *n == hold / 3 {
+        crate::perf_log::place_start();
+    }
     if *n > hold / 3 && !crate::perf_log::own_frame() {
         speed.0.push(real.delta_secs());
     }
     if *n >= hold {
         info!("обход: снимок {name}");
         speed.save(&format!("{dir}/speed.txt"), name);
+        crate::perf_log::place_done(name);
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
         if pair {
             *base = true;

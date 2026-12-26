@@ -1,5 +1,6 @@
 //! Замер, где теряются кадры: `perf.txt` рядом с exe. Включается флагом `--perf`
-//! («Замер FPS.bat» в папке игры) или `MRPG_PERF=1`. Раз в 5 с пишет строку:
+//! («Замер FPS.bat» в папке игры) или `MRPG_PERF=1`. Раз в 5 с, а в обходе для снимков на каждом его
+//! месте (см. [`Place`]), пишет строку:
 //!
 //! - FPS и время кадра (среднее и худшее), сколько кадров выбилось из ровного хода и на что ушёл
 //!   худший из них;
@@ -83,6 +84,37 @@ pub fn own_work() {
 /// Прошлый кадр задержал сам замер — скорость игры по нему не судить.
 pub fn own_frame() -> bool {
     OWN_FRAMES.load(Ordering::Relaxed) > 0
+}
+
+/// Обход для снимков (`shot_tour` в client.rs) сам говорит, когда камера стоит на месте. Отчёт раз в 5 с
+/// заставал её где придётся, и в нём было понемногу от двух соседних мест.
+enum Place {
+    /// Обхода нет или он ещё ждёт загрузки: отчёт раз в 5 с.
+    Any,
+    /// Камера встала: накопленное до этого не в счёт.
+    Start,
+    /// Копим до конца стоянки. И после неё, пока камера переезжает.
+    Stay,
+    /// Стоянка кончилась: пора писать отчёт. Внутри — имя места.
+    Done(String),
+}
+
+static PLACE: std::sync::Mutex<Place> = std::sync::Mutex::new(Place::Any);
+
+fn set_place(place: Place) {
+    if enabled() {
+        *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = place;
+    }
+}
+
+/// Со следующего кадра начинается замер нового места обхода.
+pub fn place_start() {
+    set_place(Place::Start);
+}
+
+/// Замер места окончен этим кадром.
+pub fn place_done(name: &str) {
+    set_place(Place::Done(name.to_string()));
 }
 
 /// Кадры мира отрисовки за отчёт, мс: части `RENDER_NAMES`, потом `SUBMIT_NAMES`.
@@ -485,7 +517,7 @@ impl MaterialCensus<'_, '_> {
     }
 }
 
-/// Накопленное за 5 с.
+/// Накопленное с прошлого отчёта.
 #[derive(Default)]
 struct Acc {
     secs: f32,
@@ -507,7 +539,7 @@ fn path() -> Option<std::path::PathBuf> {
 #[allow(clippy::too_many_arguments)]
 fn write_report(
     time: Res<Time<Real>>,
-    store: Res<DiagnosticsStore>,
+    mut store: ResMut<DiagnosticsStore>,
     all: &Entities,
     settings: Option<Res<crate::settings::Settings>>,
     clock: Option<Res<crate::world_clock::WorldClock>>,
@@ -532,9 +564,29 @@ fn write_report(
     acc.secs += time.delta_secs();
     acc.times.push(ms);
     acc.main.iter_mut().zip(prev).for_each(|(s, v)| *s += v);
-    if acc.secs < 5.0 {
-        return;
-    }
+    let place = {
+        let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+        match &*place {
+            Place::Any if acc.secs < 5.0 => return,
+            Place::Any => String::new(),
+            Place::Stay => return,
+            Place::Start => {
+                *place = Place::Stay;
+                *acc = Acc { header: acc.header, dumped: acc.dumped, ..default() };
+                *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = RenderFrames::NONE;
+                crate::cascade_turns::take_drawn();
+                gpu_gaps_lines();
+                store.iter_mut().for_each(Diagnostic::clear_history);
+                return;
+            }
+            Place::Done(name) => {
+                let name = format!("  {name}");
+                *place = Place::Stay;
+                name
+            }
+        }
+    };
+    let store = &*store;
     let render = std::mem::replace(&mut *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()), RenderFrames::NONE);
     let render_mean = render.sum.map(|v| v / render.count.max(1) as f32);
     acc.times.sort_by(f32::total_cmp);
@@ -571,7 +623,7 @@ fn write_report(
     let hour = clock.map_or(0.0, |c| c.hour());
     let at = crate::graphics::active_camera(&cams).map(|t| t.translation()).unwrap_or_default();
     out += &format!(
-        "t {:.0} с  FPS {:.1}  кадр {:.1} мс (худший {:.0})  час {:.1}  место ({:.0}, {:.0}, {:.0})\n",
+        "t {:.0} с  FPS {:.1}  кадр {:.1} мс (худший {:.0})  час {:.1}  место ({:.0}, {:.0}, {:.0}){place}\n",
         time.elapsed_secs(),
         n / acc.secs,
         acc.secs * 1000.0 / n,

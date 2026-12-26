@@ -663,6 +663,17 @@ impl MaterialExtension for SurfaceExt {
             && !fragment.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE"))
         {
             fragment.shader_defs.extend(key.bind_group_data.shader_defs());
+            // По имени вариант видно в отчёте драйвера (`MRPG_SHADER_INFO`, vendor/wgpu-core) и в отладчике.
+            let told = |name: &str| name.starts_with("SURF_") || ["VERTEX_COLORS", "VERTEX_UVS_B", "VISIBILITY_RANGE_DITHER", "MAY_DISCARD"].contains(&name);
+            let defs: Vec<&str> = fragment
+                .shader_defs
+                .iter()
+                .filter_map(|d| match d {
+                    bevy::shader::ShaderDefVal::Bool(name, true) if told(name) => Some(&**name),
+                    _ => None,
+                })
+                .collect();
+            descriptor.label = Some(format!("surface {}", defs.join(" ")).into());
         }
         Ok(())
     }
