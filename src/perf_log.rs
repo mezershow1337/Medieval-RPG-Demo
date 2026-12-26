@@ -638,6 +638,8 @@ fn write_report(
         }
     }
     out += "\n";
+    let [c0, c1, c2, c3] = crate::cascade_turns::take_drawn();
+    out += &format!("  Тени солнца, в какой доле кадров рисуется каскад: {c0:.2} {c1:.2} {c2:.2} {c3:.2}\n");
     out += &gpu_gaps_lines();
     let mut cpu: Vec<(String, f64)> = store
         .iter()

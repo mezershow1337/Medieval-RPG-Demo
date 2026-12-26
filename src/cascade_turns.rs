@@ -25,12 +25,13 @@ use bevy::math::Vec3A;
 use bevy::pbr::{LightEntity, ViewLightEntities, ViewShadowBindings};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::TextureId;
 use bevy::render::renderer::render_system;
 use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::render::{Render, RenderApp, RenderSystems};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Каскад с точкой карты мельче рисуется в каждом кадре, м: идущий человек за кадр сдвигается на
 /// 2–2,5 см — на полточки такой карты.
@@ -68,6 +69,16 @@ static OFF: AtomicBool = AtomicBool::new(false);
 /// Все каскады в каждом кадре, как раньше, — для снимка сравнения (`MRPG_TOUR_AB=far`).
 pub fn set_off(off: bool) {
     OFF.store(off, Ordering::Relaxed);
+}
+
+/// Сколько раз нарисован каждый каскад и за сколько кадров (для отчёта `MRPG_PERF`).
+static DRAWN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// В какой доле кадров с прошлого вопроса рисовался каждый каскад.
+pub fn take_drawn() -> [f32; 4] {
+    let frames = FRAMES.swap(0, Ordering::Relaxed).max(1);
+    DRAWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f32 / frames as f32)
 }
 
 /// Какие каскады в этом кадре прежние.
@@ -194,13 +205,17 @@ fn take_turns(
 
 /// Прежний каскад не рисуется: его карта с прошлого кадра цела. Список каскадов камеры читают только
 /// проходы теней (и отсечение мешей для них), а всё остальное для каскада уже сделано, как всегда.
+///
+/// Камеры — только те, что рисуют сейчас: у выключенной (с ней игра ждёт входа в город) списки теней
+/// остаются, и по ним выходило, что камер две, — а тогда прежние каскады рисовались заново.
 fn skip_held(
     turns: Res<Turns>,
-    mut cams: Query<(&mut ViewLightEntities, &ViewShadowBindings)>,
+    mut cams: Query<(&mut ViewLightEntities, &ViewShadowBindings), With<ExtractedCamera>>,
     views: Query<(&LightEntity, &ExtractedView)>,
     mut maps: Local<HashMap<(TextureId, usize), (RetainedViewEntity, Mat4)>>,
 ) {
     let before = std::mem::take(&mut *maps);
+    FRAMES.fetch_add(1, Ordering::Relaxed);
     // Слои карты у камер общие: вторая камера рисует в них же.
     let single = cams.iter().len() == 1;
     for (mut lights, bindings) in &mut cams {
@@ -211,6 +226,9 @@ fn skip_held(
             let now = (view.retained_view_entity, view.clip_from_world.unwrap_or_default());
             let held = single && turns.held.contains(&now.0) && before.get(&(texture, layer)) == Some(&now);
             maps.insert((texture, layer), now);
+            if let Some(n) = DRAWN.get(layer) {
+                n.fetch_add(u32::from(!held), Ordering::Relaxed);
+            }
             layer += 1;
             !held
         });

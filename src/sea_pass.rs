@@ -326,7 +326,7 @@ mod tests {
     /// Камера над городом: смотрит вбок и немного вниз.
     fn camera(eye: Vec3) -> (Mat4, Mat4) {
         let view = Transform::from_translation(eye).looking_to(Vec3::new(0.7, -0.2, -0.6), Vec3::Y);
-        (view.to_matrix(), Mat4::perspective_infinite_reverse_rh(80f32.to_radians(), 16.0 / 9.0, 0.1))
+        (view.to_matrix(), bevy::math::proj::perspective_infinite_reverse(80f32.to_radians(), 16.0 / 9.0, 0.1))
     }
 
     fn project((world_from_view, clip_from_view): (Mat4, Mat4), p: Vec3) -> Vec3 {
