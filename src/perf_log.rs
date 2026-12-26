@@ -122,10 +122,12 @@ struct RenderFrames {
     count: u32,
     sum: [f32; RENDER_PARTS + SUBMIT_PARTS],
     longest: [f32; RENDER_PARTS + SUBMIT_PARTS],
+    /// Каждый кадр по порядку, мс: весь и самая долгая его часть.
+    all: Vec<(f32, usize, f32)>,
 }
 
 impl RenderFrames {
-    const NONE: Self = Self { count: 0, sum: [0.0; _], longest: [0.0; _] };
+    const NONE: Self = Self { count: 0, sum: [0.0; _], longest: [0.0; _], all: Vec::new() };
 }
 
 static RENDER_FRAMES: std::sync::Mutex<RenderFrames> = std::sync::Mutex::new(RenderFrames::NONE);
@@ -154,6 +156,25 @@ fn end_render() {
     if whole(&frame) > whole(&all.longest) {
         all.longest = frame;
     }
+    let part = (0..RENDER_PARTS).max_by(|a, b| frame[*a].total_cmp(&frame[*b])).unwrap_or(0);
+    all.all.push((whole(&frame), part, frame[part]));
+}
+
+/// Долгие кадры (в полтора раза дольше обычного): номер по порядку, сколько длился и что о нём скажет `why`. По
+/// номерам видно, идут ли они через равные промежутки или только в начале места.
+fn slow_frames(what: &str, times: &[f32], why: impl Fn(usize) -> String) -> String {
+    let mut sorted = times.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let Some(usual) = sorted.get(sorted.len() / 2).copied() else { return String::new() };
+    let slow: Vec<usize> = (0..times.len()).filter(|i| times[*i] > usual * 1.5).collect();
+    if slow.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("  Долгие кадры, {what} ({} из {}, обычный {usual:.1} мс):", slow.len(), times.len());
+    for i in slow.into_iter().take(12) {
+        out += &format!("  №{i} {:.1} ({})", times[i], why(i));
+    }
+    out + "\n"
 }
 
 /// Метки видеокарты в проходах (`MRPG_PERF_GPU=0` — без них).
@@ -523,6 +544,8 @@ struct Acc {
     secs: f32,
     /// Все кадры, мс.
     times: Vec<f32>,
+    /// Части мира в каждом из них.
+    parts: Vec<[f32; 3]>,
     main: [f32; 3],
     /// Части прошлого кадра мира: `delta_secs` — про него, а отметки уже про этот.
     prev: [f32; 3],
@@ -563,6 +586,7 @@ fn write_report(
     }
     acc.secs += time.delta_secs();
     acc.times.push(ms);
+    acc.parts.push(prev);
     acc.main.iter_mut().zip(prev).for_each(|(s, v)| *s += v);
     let place = {
         let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
@@ -589,6 +613,13 @@ fn write_report(
     let store = &*store;
     let render = std::mem::replace(&mut *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()), RenderFrames::NONE);
     let render_mean = render.sum.map(|v| v / render.count.max(1) as f32);
+    let slow = slow_frames("мир", &acc.times, |i| {
+        let own: f32 = acc.parts[i].iter().sum();
+        format!("сам {own:.1}, ждал {:.1}", acc.times[i] - own)
+    }) + &slow_frames("отрисовка", &render.all.iter().map(|f| f.0).collect::<Vec<_>>(), |i| {
+        let (_, part, ms) = render.all[i];
+        format!("{} {ms:.1}", RENDER_NAMES[part])
+    });
     acc.times.sort_by(f32::total_cmp);
     let n = acc.times.len() as f32;
     let mut out = String::new();
@@ -647,6 +678,7 @@ fn write_report(
         out += &format!("  {name} {v:.1}");
     }
     out += " мс\n";
+    out += &slow;
     out += &format!("  ЦП мир: PreUpdate {:.1}  Update {:.1}  PostUpdate {:.1} мс\n", acc.main[0] / n, acc.main[1] / n, acc.main[2] / n);
     out += "  ЦП отрисовка:";
     for (name, v) in RENDER_NAMES.iter().zip(&render_mean) {
@@ -731,6 +763,17 @@ fn write_report(
 mod tests {
     use super::*;
     use bevy::diagnostic::DiagnosticMeasurement;
+
+    /// Долгие кадры — с номерами по порядку; ровный ряд строки не даёт.
+    #[test]
+    fn slow_frames_are_numbered() {
+        let mut times = vec![10.0; 20];
+        (times[7], times[13]) = (16.0, 31.0);
+        let text = slow_frames("мир", &times, |i| format!("кадр {i}"));
+        assert_eq!(text, "  Долгие кадры, мир (2 из 20, обычный 10.0 мс):  №7 16.0 (кадр 7)  №13 31.0 (кадр 13)\n");
+        assert!(slow_frames("мир", &[10.0, 12.0, 11.0], |_| String::new()).is_empty());
+        assert!(slow_frames("мир", &[], |_| String::new()).is_empty());
+    }
 
     /// Проход раз в четыре кадра по 2 мс — это полмиллисекунды на кадр, а не две.
     #[test]
