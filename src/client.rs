@@ -204,7 +204,7 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
         .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
-        .add_plugins((crate::cascade_turns::CascadeTurnsPlugin, crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin, crate::sea_pass::SeaPassPlugin))
+        .add_plugins((crate::cascade_turns::CascadeTurnsPlugin, crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin, crate::sea_pass::SeaPassPlugin, crate::screen_pass::ScreenPassPlugin))
         .add_plugins((crate::bevy_shaders::BevyShadersPlugin, crate::shader_override::ShaderOverridePlugin))
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)

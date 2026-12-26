@@ -117,6 +117,7 @@ mod person_shadow;
 mod rig;
 mod saves;
 mod saves_server;
+mod screen_pass;
 mod self_body;
 mod server;
 mod settings;
