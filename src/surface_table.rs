@@ -248,6 +248,8 @@ fn base_in_row(m: &SurfaceMaterial) -> bool {
         && b.base_color_texture.is_none()
         && b.metallic_roughness_texture.is_none()
         && b.occlusion_texture.is_none()
+        // Металла у таких поверхностей шейдер в таблице не ждёт.
+        && (b.metallic == 0.0 || !SurfaceKey::from(&m.extension).kind.never_metal())
 }
 
 /// Глубина рельефа слоя фото, м (`layer_depth` в surface.wesl — те же числа, их сверяет тест).
@@ -637,6 +639,7 @@ mod tests {
         a.base.perceptual_roughness = 0.8;
         a.base.metallic = 0.3;
         a.extension.params.y = 1.5;
+        a.extension.photo.x = -1.0;
         let mut b = a.clone();
         b.base.base_color = Color::srgb(0.2, 0.3, 0.4);
         b.extension.color_b.x = 0.7;
@@ -645,6 +648,12 @@ mod tests {
         assert_eq!(r[8], LinearRgba::from(a.base.base_color).to_f32_array());
         assert_eq!(r[9][..2], [0.8, 0.3]);
         assert_eq!(r[1], a.extension.params.to_array());
+        // Металл у фотоповерхности шейдер из строки не читает: такая остаётся со своей основой.
+        let mut metal = a.clone();
+        metal.extension.photo.x = 3.0;
+        assert!(!super::base_in_row(&metal));
+        metal.base.metallic = 0.0;
+        assert!(super::base_in_row(&metal));
         // Другая ветка шейдера или другая основа — отдельный материал вида.
         let mut c = a.clone();
         c.extension.far.x = 2.0;
