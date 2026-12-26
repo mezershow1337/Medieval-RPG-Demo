@@ -33,10 +33,11 @@ fn fetch_point_shadow(
     // distance to light scales the normal bias to the texel size at the fragment distance.
     let normal_offset = (*light).shadow_normal_bias * distance_to_light * surface_normal.xyz;
     let depth_offset = (*light).shadow_depth_bias * normalize(surface_to_light.xyz);
-    let offset_position = frag_position.xyz + normal_offset + depth_offset;
 
     // similar largest-absolute-axis trick as above, but now with the offset fragment position
-    let frag_ls = offset_position.xyz - (*light).position_radius.xyz ;
+    // Medieval RPG patch: `frag_position + normal_offset + depth_offset - light position`, but without
+    // the position of the light: it had to be kept next to `surface_to_light` until here.
+    let frag_ls = normal_offset + depth_offset - surface_to_light;
     let abs_position_ls = abs(frag_ls);
     let major_axis_magnitude = max(abs_position_ls.x, max(abs_position_ls.y, abs_position_ls.z));
 

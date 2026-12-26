@@ -263,6 +263,16 @@ fn calculate_view(
     return V;
 }
 
+/// Medieval RPG patch: the depth of a point in the view, out of `apply_pbr_lighting`.
+fn calculate_view_z(world_position: vec4<f32>) -> f32 {
+    return dot(vec4<f32>(
+        view_bindings::view.view_from_world[0].z,
+        view_bindings::view.view_from_world[1].z,
+        view_bindings::view.view_from_world[2].z,
+        view_bindings::view.view_from_world[3].z
+    ), world_position);
+}
+
 /// Diffuse strength is inversely related to metallicity, specular and diffuse transmission
 fn calculate_diffuse_color(
     base_color: vec3<f32>,
@@ -328,6 +338,9 @@ fn apply_pbr_lighting(
 ) -> vec4<f32> {
     var output_color: vec4<f32> = in.material.base_color;
 
+    // Medieval RPG patch: the fourth number is always one, so it need not wait in a register.
+    let world_position = vec4<f32>(in.world_position.xyz, 1.0);
+
     let emissive = in.material.emissive;
 
     // calculate non-linear roughness from linear perceptualRoughness
@@ -337,7 +350,8 @@ fn apply_pbr_lighting(
     let ior = in.material.ior;
     let thickness = in.material.thickness;
     let reflectance = in.material.reflectance;
-    let diffuse_transmission = in.material.diffuse_transmission;
+    // Medieval RPG patch: not all of the light, or `transmitted_share` below would be infinite.
+    let diffuse_transmission = min(in.material.diffuse_transmission, 0.9999);
     let specular_transmission = in.material.specular_transmission;
 
     let specular_transmissive_color = specular_transmission * in.material.base_color.rgb;
@@ -375,12 +389,10 @@ fn apply_pbr_lighting(
     let diffuse_transmissive_color = output_color.rgb * (1.0 - metallic) * (1.0 - specular_transmission) * diffuse_transmission;
 
     // Calculate the world position of the second Lambertian lobe used for diffuse transmission, by subtracting material thickness
-    let diffuse_transmissive_lobe_world_position = in.world_position - vec4<f32>(in.world_normal, 0.0) * thickness;
+    let diffuse_transmissive_lobe_world_position = world_position - vec4<f32>(in.world_normal, 0.0) * thickness;
 
     let F0 = calculate_F0(output_color.rgb, metallic, reflectance);
     let F_ab = lighting::F_AB(perceptual_roughness, NdotV);
-
-    var direct_light: vec3<f32> = vec3<f32>(0.0);
 
     // Transmitted Light (Specular and Diffuse)
     var transmitted_light: vec3<f32> = vec3<f32>(0.0);
@@ -392,7 +404,7 @@ fn apply_pbr_lighting(
     lighting_input.layers[LAYER_BASE].R = R;
     lighting_input.layers[LAYER_BASE].perceptual_roughness = perceptual_roughness;
     lighting_input.layers[LAYER_BASE].roughness = roughness;
-    lighting_input.P = in.world_position.xyz;
+    lighting_input.P = world_position.xyz;
     lighting_input.V = in.V;
     lighting_input.diffuse_color = diffuse_color;
     lighting_input.metallic = metallic;
@@ -424,7 +436,7 @@ fn apply_pbr_lighting(
     transmissive_lighting_input.layers[LAYER_BASE].roughness = 1.0;
     transmissive_lighting_input.P = diffuse_transmissive_lobe_world_position.xyz;
     transmissive_lighting_input.V = -in.V;
-    transmissive_lighting_input.diffuse_color = diffuse_transmissive_color;
+    transmissive_lighting_input.diffuse_color = diffuse_color;
     transmissive_lighting_input.metallic = 0.0;
     transmissive_lighting_input.F0_dielectric = vec3(0.0);
     transmissive_lighting_input.F0_metallic = vec3(0.0);
@@ -444,239 +456,14 @@ fn apply_pbr_lighting(
 }
 }
 
-    let view_z = dot(vec4<f32>(
-        view_bindings::view.view_from_world[0].z,
-        view_bindings::view.view_from_world[1].z,
-        view_bindings::view.view_from_world[2].z,
-        view_bindings::view.view_from_world[3].z
-    ), in.world_position);
-    let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, view_z, in.is_orthographic);
+    let cluster_index = clustering::view_fragment_cluster_index(in.frag_coord.xy, calculate_view_z(world_position), in.is_orthographic);
     var clusterable_object_index_ranges =
         clustering::unpack_clusterable_object_index_ranges(cluster_index);
 
-    @if(CONTACT_SHADOWS)
-    let contact_shadow_steps = view_bindings::contact_shadows_settings.linear_steps;
-    @if(CONTACT_SHADOWS)
-    let contact_shadow_enabled = contact_shadow_steps > 0u;
-
-    // Point lights (direct)
-    for (var i: u32 = clusterable_object_index_ranges.first_point_light_index_offset;
-            i < clusterable_object_index_ranges.first_spot_light_index_offset;
-            i = i + 1u) {
-        let light_id = clustering::get_clusterable_object_id(i);
-
-        // If we're lightmapped, disable diffuse contribution from the light if
-        // requested, to avoid double-counting light.
-        @if(LIGHTMAP)
-        let enable_diffuse =
-            (view_bindings::clustered_lights.data[light_id].flags &
-                mesh_view_types::POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) != 0u;
-        @else   // LIGHTMAP
-        let enable_diffuse = true;
-
-        var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_point_shadow(light_id, in.world_position, in.world_normal, in.frag_coord.xy);
-        }
-
-        @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
-                (view_bindings::clustered_lights.data[light_id].flags &
-                    mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
-            let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz);
-            shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
-        }
-
-        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
-        direct_light += light_contrib * shadow;
-
-@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
-        // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
-        // world position, inverted normal and view vectors, and the following simplified
-        // values for a fully diffuse transmitted light contribution approximation:
-        //
-        // roughness = 1.0;
-        // NdotV = 1.0;
-        // R = vec3<f32>(0.0) // doesn't really matter
-        // F_ab = vec2<f32>(0.1)
-        // F0 = vec3<f32>(0.0)
-        var transmitted_shadow: f32 = 1.0;
-        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            transmitted_shadow = shadows::fetch_point_shadow(light_id, diffuse_transmissive_lobe_world_position, -in.world_normal, in.frag_coord.xy);
-        }
-
-        let transmitted_light_contrib =
-            lighting::point_light(light_id, &transmissive_lighting_input, enable_diffuse, true);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;
-}
-    }
-
-    // Spot lights (direct)
-    // Medieval RPG patch: the game has none (`no_spot_lights` in `src/bevy_shaders.rs` watches for
-    // it), and the loop that never ran took 2 KB of every lit shader.
-    @if(SPOT_LIGHTS)
-    for (var i: u32 = clusterable_object_index_ranges.first_spot_light_index_offset;
-            i < clusterable_object_index_ranges.first_rect_light_index_offset;
-            i = i + 1u) {
-        let light_id = clustering::get_clusterable_object_id(i);
-
-        // If we're lightmapped, disable diffuse contribution from the light if
-        // requested, to avoid double-counting light.
-        @if(LIGHTMAP)
-        let enable_diffuse =
-            (view_bindings::clustered_lights.data[light_id].flags &
-                mesh_view_types::POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) != 0u;
-        @else   // LIGHTMAP
-        let enable_diffuse = true;
-
-        var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clustered_lights.data[light_id].flags &
-                    mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_spot_shadow(
-                light_id,
-                in.world_position,
-                in.world_normal,
-                view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
-                in.frag_coord.xy,
-            );
-        }
-
-        @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
-                (view_bindings::clustered_lights.data[light_id].flags &
-                    mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
-            let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz);
-            shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
-        }
-
-        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
-        direct_light += light_contrib * shadow;
-
-@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
-        // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
-        // world position, inverted normal and view vectors, and the following simplified
-        // values for a fully diffuse transmitted light contribution approximation:
-        //
-        // roughness = 1.0;
-        // NdotV = 1.0;
-        // R = vec3<f32>(0.0) // doesn't really matter
-        // F_ab = vec2<f32>(0.1)
-        // F0 = vec3<f32>(0.0)
-        var transmitted_shadow: f32 = 1.0;
-        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            transmitted_shadow = shadows::fetch_spot_shadow(
-                light_id,
-                diffuse_transmissive_lobe_world_position,
-                -in.world_normal,
-                view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
-                in.frag_coord.xy,
-            );
-        }
-
-        let transmitted_light_contrib =
-            lighting::spot_light(light_id, &transmissive_lighting_input, enable_diffuse);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;
-}
-    }
-
-    // directional lights (direct)
-    let n_directional_lights = view_bindings::lights.n_directional_lights;
-    for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
-        // check if this light should be skipped, which occurs if this light does not intersect with the view
-        // note point and spot lights aren't skippable, as the relevant lights are filtered in `assign_lights_to_clusters`
-        let light = &view_bindings::lights.directional_lights[i];
-
-        // If we're lightmapped, disable diffuse contribution from the light if
-        // requested, to avoid double-counting light.
-        @if(LIGHTMAP)
-        let enable_diffuse =
-            ((*light).flags &
-                mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) !=
-                0u;
-        @else   // LIGHTMAP
-        let enable_diffuse = true;
-
-        var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
-            shadow *= in.directional_shadow_factor;
-        }
-
-        @if(FOG_SHADOW_FROM_LIGHT)
-        if i == 0u {
-            fog_shadow = shadow;
-        }
-
-        @if(CONTACT_SHADOWS && DEPTH_PREPASS)
-        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
-                (view_bindings::lights.directional_lights[i].flags &
-                    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
-            let L = view_bindings::lights.directional_lights[i].direction_to_light;
-            shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
-        }
-
-        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
-
-        @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
-        light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
-        direct_light += light_contrib * shadow;
-
-@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
-        // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
-        // world position, inverted normal and view vectors, and the following simplified
-        // values for a fully diffuse transmitted light contribution approximation:
-        //
-        // roughness = 1.0;
-        // NdotV = 1.0;
-        // R = vec3<f32>(0.0) // doesn't really matter
-        // F_ab = vec2<f32>(0.1)
-        // F0 = vec3<f32>(0.0)
-        var transmitted_shadow: f32 = 1.0;
-        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            transmitted_shadow = shadows::fetch_directional_shadow(i, diffuse_transmissive_lobe_world_position, -in.world_normal, view_z, in.frag_coord.xy);
-        }
-
-        let transmitted_light_contrib =
-            lighting::directional_light(i, &transmissive_lighting_input, enable_diffuse);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;
-}
-    }
-
-@if(AREA_LIGHT_LUTS) {
-    // Rect lights
-    // This combines a clustered path if AVAILABLE_STORAGE_BUFFER_BINDINGS >= 3
-    // and a non-clustered fallback for WebGL2.
-@if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
-    let rect_light_start = clusterable_object_index_ranges.first_rect_light_index_offset;
-@if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
-    let rect_light_end = clusterable_object_index_ranges.first_reflection_probe_index_offset;
-@if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
-    let rect_light_start = 0u;
-@if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
-    let rect_light_end = view_bindings::lights.n_rect_lights;
-    for (var i: u32 = rect_light_start; i < rect_light_end; i = i + 1u) {
-@if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
-        var light = lighting::unpack_clustered_rect_light(clustering::get_clusterable_object_id(i));
-@if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
-        var light = view_bindings::lights.rect_lights[i];
-        let enable_diffuse = true;
-        let light_contrib = lighting::rect_light(&light, &lighting_input, enable_diffuse);
-        direct_light += light_contrib;
-
-    @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
-        let transmitted_light_contrib =
-            lighting::rect_light(&light, &transmissive_lighting_input, enable_diffuse);
-        transmitted_light += transmitted_light_contrib;
-    }
-    }
-}
-
+    // Medieval RPG patch: the indirect light and the emission come before the direct light, and what
+    // they add up to is all that is left of them. After the light loops, as in Bevy, whatever they
+    // need waits in registers for as long as the lights and their shadows are computed, and with that
+    // many registers a GPU can work on fewer pixels at once (GCN: two waves instead of three).
     @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
     // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
     // world position, inverted normal and view vectors, and the following simplified
@@ -699,6 +486,19 @@ fn apply_pbr_lighting(
     // any more diffuse indirect light. This avoids double-counting if, for
     // example, both lightmaps and irradiance volumes are present.
 
+    var emissive_light = emissive.rgb * output_color.a;
+
+    // "The clearcoat layer is on top of emission in the layering stack.
+    // Consequently, the emission is darkened by the Fresnel term."
+    //
+    // <https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_clearcoat/README.md#emission>
+    @if(STANDARD_MATERIAL_CLEARCOAT) {
+    let clearcoat_fresnel = lighting::F_Schlick(0.04, 1.0, clearcoat_NdotV);
+    emissive_light = emissive_light * (1.0 - clearcoat * clearcoat_fresnel);
+    }
+
+    emissive_light = emissive_light * mix(1.0, view_bindings::view.exposure, emissive.a);
+
     var indirect_light = vec3(0.0f);
     var found_diffuse_indirect = false;
 
@@ -711,7 +511,7 @@ fn apply_pbr_lighting(
     // Irradiance volume light (indirect)
     if (!found_diffuse_indirect) {
         let irradiance_volume_light = irradiance_volume::irradiance_volume_light(
-            in.world_position.xyz,
+            world_position.xyz,
             in.N,
             &clusterable_object_index_ranges,
         );
@@ -760,7 +560,7 @@ fn apply_pbr_lighting(
     @else   // LIGHTMAP
     let enable_ambient = true;
     if (enable_ambient) {
-        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion);
+        indirect_light += ambient::ambient_light(world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion);
     }
 
     // we'll use the specular component of the transmitted environment
@@ -791,7 +591,7 @@ fn apply_pbr_lighting(
     var transmissive_environment_light_input: lighting::LightingInput;
     transmissive_environment_light_input.diffuse_color = vec3(1.0);
     transmissive_environment_light_input.layers[LAYER_BASE].NdotV = 1.0;
-    transmissive_environment_light_input.P = in.world_position.xyz;
+    transmissive_environment_light_input.P = world_position.xyz;
     transmissive_environment_light_input.layers[LAYER_BASE].N = -in.N;
     transmissive_environment_light_input.V = in.V;
     transmissive_environment_light_input.layers[LAYER_BASE].R = T;
@@ -826,21 +626,298 @@ fn apply_pbr_lighting(
 
 }
 
-    var emissive_light = emissive.rgb * output_color.a;
+    var gathered_light = indirect_light + emissive_light / view_bindings::view.exposure;
+    @if(!STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+    gathered_light += transmitted_light;
 
-    // "The clearcoat layer is on top of emission in the layering stack.
-    // Consequently, the emission is darkened by the Fresnel term."
-    //
-    // <https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_clearcoat/README.md#emission>
-    @if(STANDARD_MATERIAL_CLEARCOAT) {
-    let clearcoat_fresnel = lighting::F_Schlick(0.04, 1.0, clearcoat_NdotV);
-    emissive_light = emissive_light * (1.0 - clearcoat * clearcoat_fresnel);
+    // For the same reason, what only the direct light needs is computed here and not before the
+    // indirect light. `late` is always zero, but the compiler can't know that and won't move it back.
+    let late = select(0.0, 1.0, gathered_light.x < -1.0);
+    let view_z = calculate_view_z(world_position + late);
+    lighting_input.V = calculate_view(world_position + late, in.is_orthographic);
+    lighting_input.layers[LAYER_BASE].R = reflect(-lighting_input.V, in.N);
+@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
+    transmissive_lighting_input.V = -lighting_input.V;
+}
+    // The light that comes through has the color of the light that is scattered back, and one number
+    // is enough for the difference between them.
+    @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
+    let transmitted_share = diffuse_transmission / (1.0 - diffuse_transmission);
+    clusterable_object_index_ranges =
+        clustering::unpack_clusterable_object_index_ranges(cluster_index + u32(late));
+
+    @if(CONTACT_SHADOWS)
+    let contact_shadow_steps = view_bindings::contact_shadows_settings.linear_steps;
+    @if(CONTACT_SHADOWS)
+    let contact_shadow_enabled = contact_shadow_steps > 0u;
+
+    // Medieval RPG patch: in the loops of point and directional lights
+    // - the light comes before its shadow, and the shadow is read only where there is light: a wall that
+    //   faces away from the sun or from a torch gets none, whatever the shadow is;
+    // - only one side of a translucent surface faces a light. So the light of both sides is added up
+    //   first, and then there is one shadow, read from the side that is lit. Two reads meant two copies
+    //   of the sampling code in every shader of leaves, and the second light waited for the first shadow.
+
+    // Point lights (direct)
+    for (var i: u32 = clusterable_object_index_ranges.first_point_light_index_offset;
+            i < clusterable_object_index_ranges.first_spot_light_index_offset;
+            i = i + 1u) {
+        let light_id = clustering::get_clusterable_object_id(i);
+
+        // Medieval RPG patch: clusters are filled with a margin, and farther than its range a light gives
+        // exactly zero (`getDistanceAttenuation`). The other side of a translucent surface is `thickness`
+        // away; no one else may ask for it, or every pixel would read the matrix of its mesh.
+        @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
+        let one_point = thickness == 0.0;
+        @else
+        let one_point = true;
+        let to_light = view_bindings::clustered_lights.data[light_id].position_radius.xyz - world_position.xyz;
+        if one_point && dot(to_light, to_light) * view_bindings::clustered_lights.data[light_id].color_inverse_square_range.w >= 1.0 {
+            continue;
+        }
+
+        // If we're lightmapped, disable diffuse contribution from the light if
+        // requested, to avoid double-counting light.
+        @if(LIGHTMAP)
+        let enable_diffuse =
+            (view_bindings::clustered_lights.data[light_id].flags &
+                mesh_view_types::POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) != 0u;
+        @else   // LIGHTMAP
+        let enable_diffuse = true;
+
+        var light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
+        var shadow_receiver = (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+        var shadow_position = world_position;
+        var shadow_normal = in.world_normal;
+
+@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
+        // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
+        // world position, inverted normal and view vectors, and the following simplified
+        // values for a fully diffuse transmitted light contribution approximation:
+        //
+        // roughness = 1.0;
+        // NdotV = 1.0;
+        // R = vec3<f32>(0.0) // doesn't really matter
+        // F_ab = vec2<f32>(0.1)
+        // F0 = vec3<f32>(0.0)
+        let transmitted_light_contrib =
+            lighting::point_light(light_id, &transmissive_lighting_input, enable_diffuse, true) * transmitted_share;
+        let through = any(transmitted_light_contrib != vec3<f32>(0.0));
+        if through {
+            shadow_receiver = (in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) ==
+                (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT);
+            shadow_position = diffuse_transmissive_lobe_world_position;
+            shadow_normal = -in.world_normal;
+        }
+        @if(!STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+        light_contrib += transmitted_light_contrib;
+} @else {
+        let through = false;
+}
+
+        var shadow: f32 = 1.0;
+        var needs_shadow = through || any(light_contrib != vec3<f32>(0.0));
+        if needs_shadow && shadow_receiver && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            shadow = shadows::fetch_point_shadow(light_id, shadow_position, shadow_normal, in.frag_coord.xy);
+        }
+
+        @if(CONTACT_SHADOWS && DEPTH_PREPASS)
+        if contact_shadow_enabled && !through && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+                (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
+            let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - world_position.xyz);
+            shadow *= calculate_contact_shadow(world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
+        }
+
+        gathered_light += light_contrib * shadow;
+        @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION && STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
+        transmitted_light += transmitted_light_contrib * shadow;
     }
 
-    emissive_light = emissive_light * mix(1.0, view_bindings::view.exposure, emissive.a);
+    // Spot lights (direct)
+    // Medieval RPG patch: the game has none (`no_spot_lights` in `src/bevy_shaders.rs` watches for
+    // it), and the loop that never ran took 2 KB of every lit shader.
+    @if(SPOT_LIGHTS)
+    for (var i: u32 = clusterable_object_index_ranges.first_spot_light_index_offset;
+            i < clusterable_object_index_ranges.first_rect_light_index_offset;
+            i = i + 1u) {
+        let light_id = clustering::get_clusterable_object_id(i);
+
+        // If we're lightmapped, disable diffuse contribution from the light if
+        // requested, to avoid double-counting light.
+        @if(LIGHTMAP)
+        let enable_diffuse =
+            (view_bindings::clustered_lights.data[light_id].flags &
+                mesh_view_types::POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) != 0u;
+        @else   // LIGHTMAP
+        let enable_diffuse = true;
+
+        var shadow: f32 = 1.0;
+        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            shadow = shadows::fetch_spot_shadow(
+                light_id,
+                world_position,
+                in.world_normal,
+                view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
+                in.frag_coord.xy,
+            );
+        }
+
+        @if(CONTACT_SHADOWS && DEPTH_PREPASS)
+        if contact_shadow_enabled && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+                (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
+            let L = normalize(view_bindings::clustered_lights.data[light_id].position_radius.xyz - world_position.xyz);
+            shadow *= calculate_contact_shadow(world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
+        }
+
+        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
+        gathered_light += light_contrib * shadow;
+
+@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
+        // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
+        // world position, inverted normal and view vectors, and the following simplified
+        // values for a fully diffuse transmitted light contribution approximation:
+        //
+        // roughness = 1.0;
+        // NdotV = 1.0;
+        // R = vec3<f32>(0.0) // doesn't really matter
+        // F_ab = vec2<f32>(0.1)
+        // F0 = vec3<f32>(0.0)
+        var transmitted_shadow: f32 = 1.0;
+        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
+                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            transmitted_shadow = shadows::fetch_spot_shadow(
+                light_id,
+                diffuse_transmissive_lobe_world_position,
+                -in.world_normal,
+                view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
+                in.frag_coord.xy,
+            );
+        }
+
+        let transmitted_light_contrib =
+            lighting::spot_light(light_id, &transmissive_lighting_input, enable_diffuse);
+        @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+        transmitted_light += transmitted_light_contrib * (transmitted_shadow * transmitted_share);
+        @else
+        gathered_light += transmitted_light_contrib * (transmitted_shadow * transmitted_share);
+}
+    }
+
+    // directional lights (direct)
+    let n_directional_lights = view_bindings::lights.n_directional_lights;
+    for (var i: u32 = 0u; i < n_directional_lights; i = i + 1u) {
+        // check if this light should be skipped, which occurs if this light does not intersect with the view
+        // note point and spot lights aren't skippable, as the relevant lights are filtered in `assign_lights_to_clusters`
+        let light = &view_bindings::lights.directional_lights[i];
+
+        // If we're lightmapped, disable diffuse contribution from the light if
+        // requested, to avoid double-counting light.
+        @if(LIGHTMAP)
+        let enable_diffuse =
+            ((*light).flags &
+                mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) !=
+                0u;
+        @else   // LIGHTMAP
+        let enable_diffuse = true;
+
+        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
+        @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
+        light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
+        var shadow_receiver = (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u;
+        var shadow_position = world_position;
+        var shadow_normal = in.world_normal;
+
+@if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
+        // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
+        // world position, inverted normal and view vectors, and the following simplified
+        // values for a fully diffuse transmitted light contribution approximation:
+        //
+        // roughness = 1.0;
+        // NdotV = 1.0;
+        // R = vec3<f32>(0.0) // doesn't really matter
+        // F_ab = vec2<f32>(0.1)
+        // F0 = vec3<f32>(0.0)
+        let transmitted_light_contrib =
+            lighting::directional_light(i, &transmissive_lighting_input, enable_diffuse) * transmitted_share;
+        let through = any(transmitted_light_contrib != vec3<f32>(0.0));
+        if through {
+            shadow_receiver = (in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) ==
+                (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT);
+            shadow_position = diffuse_transmissive_lobe_world_position;
+            shadow_normal = -in.world_normal;
+        }
+        @if(!STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+        light_contrib += transmitted_light_contrib;
+} @else {
+        let through = false;
+}
+
+        var shadow: f32 = 1.0;
+        var needs_shadow = through || any(light_contrib != vec3<f32>(0.0));
+        // The glow of the fog takes the same shadow (`fog_shadow`).
+        @if(FOG_SHADOW_FROM_LIGHT && DISTANCE_FOG)
+        needs_shadow = needs_shadow || (i == 0u && fog_needs_shadow(world_position.xyz, view_bindings::lights.directional_lights[i].direction_to_light));
+        if needs_shadow && shadow_receiver && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u {
+            shadow = shadows::fetch_directional_shadow(i, shadow_position, shadow_normal, view_z, in.frag_coord.xy);
+            shadow *= select(in.directional_shadow_factor, 1.0, through);
+        }
+
+        @if(FOG_SHADOW_FROM_LIGHT)
+        if i == 0u {
+            fog_shadow = shadow;
+        }
+
+        @if(CONTACT_SHADOWS && DEPTH_PREPASS)
+        if contact_shadow_enabled && !through && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u && shadow > 0.0 &&
+                (view_bindings::lights.directional_lights[i].flags &
+                    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_CONTACT_SHADOWS_ENABLED_BIT) != 0u {
+            let L = view_bindings::lights.directional_lights[i].direction_to_light;
+            shadow *= calculate_contact_shadow(world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
+        }
+
+        gathered_light += light_contrib * shadow;
+        @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION && STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
+        transmitted_light += transmitted_light_contrib * shadow;
+    }
+
+@if(AREA_LIGHT_LUTS) {
+    // Rect lights
+    // This combines a clustered path if AVAILABLE_STORAGE_BUFFER_BINDINGS >= 3
+    // and a non-clustered fallback for WebGL2.
+@if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
+    let rect_light_start = clusterable_object_index_ranges.first_rect_light_index_offset;
+@if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
+    let rect_light_end = clusterable_object_index_ranges.first_reflection_probe_index_offset;
+@if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
+    let rect_light_start = 0u;
+@if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
+    let rect_light_end = view_bindings::lights.n_rect_lights;
+    for (var i: u32 = rect_light_start; i < rect_light_end; i = i + 1u) {
+@if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
+        var light = lighting::unpack_clustered_rect_light(clustering::get_clusterable_object_id(i));
+@if(!AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3)
+        var light = view_bindings::lights.rect_lights[i];
+        let enable_diffuse = true;
+        let light_contrib = lighting::rect_light(&light, &lighting_input, enable_diffuse);
+        gathered_light += light_contrib;
+
+    @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
+        let transmitted_light_contrib =
+            lighting::rect_light(&light, &transmissive_lighting_input, enable_diffuse);
+        @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+        transmitted_light += transmitted_light_contrib * transmitted_share;
+        @else
+        gathered_light += transmitted_light_contrib * transmitted_share;
+    }
+    }
+}
 
 @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION) {
-    transmitted_light += transmission::specular_transmissive_light(in.world_position, in.frag_coord.xyz, view_z, in.N, in.V, F0, ior, thickness, perceptual_roughness, specular_transmissive_color, specular_transmitted_environment_light).rgb;
+    transmitted_light += transmission::specular_transmissive_light(world_position, in.frag_coord.xyz, view_z, in.N, in.V, F0, ior, thickness, perceptual_roughness, specular_transmissive_color, specular_transmitted_environment_light).rgb;
 
     if (in.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ATTENUATION_ENABLED_BIT) != 0u
         && in.material.attenuation_distance != 0.0 {
@@ -854,8 +931,12 @@ fn apply_pbr_lighting(
 }
 
     // Total light
+    @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+    let total_light = gathered_light + transmitted_light;
+    @else
+    let total_light = gathered_light;
     output_color = vec4<f32>(
-        (view_bindings::view.exposure * (transmitted_light + direct_light + indirect_light)) + emissive_light,
+        view_bindings::view.exposure * total_light,
         output_color.a
     );
 

@@ -1,20 +1,10 @@
-//! Правки шейдеров Bevy: свет считается только там, где он есть, а закрытое стенами отсеивается
-//! точнее. Картинка та же.
+//! Правки шейдеров Bevy: свет неба берётся сразу, а закрытое стенами отсеивается точнее. Картинка та
+//! же. Расчёт света ламп и солнца правится в самом тексте Bevy (`vendor/README.md`).
 //!
-//! Расчёт света Bevy общий для всех материалов игры — стен, земли, листвы, людей, вещей, — и
-//! делает для каждой точки кадра работу, которая ни на что не влияет:
-//!
-//! - Тени (восемь выборок из карты теней) читаются раньше, чем станет известно, падает ли свет
-//!   на поверхность. Стена, отвёрнутая от солнца, и грань, отвёрнутая от факела, света не
-//!   получают при любой тени. У листвы (она просвечивает) теней две — на лицевую и на обратную
-//!   сторону, а свет падает только на одну. Теперь сначала считается свет, и тень читается,
-//!   только если он не ноль.
-//! - Лампы раскладываются по клеткам кадра с запасом, и в клетку попадают лампы, которые до точки
-//!   не достают: там множитель расстояния — ровно ноль. Такие лампы пропускаем сразу.
-//! - Свет неба Bevy ищет в цикле по пробам отражений, стоящим в мире, и только потом берёт карту
-//!   неба камеры. Проб в мире у игры нет (только `EnvironmentMapLight` у камеры), а поиск держал
-//!   в регистрах видеокарты матрицу пробы и из-за неё RX 580 вела меньше точек сразу. Карту неба
-//!   камеры берём прямо — та же формула, что у Bevy для видеокарт без массивов текстур.
+//! Свет неба Bevy ищет в цикле по пробам отражений, стоящим в мире, и только потом берёт карту неба
+//! камеры. Проб в мире у игры нет (только `EnvironmentMapLight` у камеры), а поиск держал в регистрах
+//! видеокарты матрицу пробы и из-за неё RX 580 вела меньше точек сразу. Карту неба камеры берём прямо
+//! — та же формула, что у Bevy для видеокарт без массивов текстур.
 //!
 //! Отсев закрытого (occlusion culling): меш не рисуется, если вся его рамка на экране лежит дальше
 //! того, что уже нарисовано.
@@ -39,7 +29,7 @@
 //! обновится и куска не станет, шейдер остаётся как у Bevy (в журнале — предупреждение), а тест
 //! `bevy_sources_still_match` это покажет сразу.
 //!
-//! `MRPG_BEVY_LIGHT=1` — свет как у Bevy, `MRPG_BEVY_CULL=1` — отсев, `MRPG_BEVY_LEAF=1` — глубина
+//! `MRPG_BEVY_LIGHT=1` — свет неба как у Bevy, `MRPG_BEVY_CULL=1` — отсев, `MRPG_BEVY_LEAF=1` — глубина
 //! листвы, `MRPG_BEVY_VIGNETTE=1` — виньетка (для замеров «до/после»).
 
 use std::path::Path;
@@ -49,8 +39,6 @@ use bevy::asset::AssetServer;
 use bevy::asset::io::embedded::EmbeddedAssetRegistry;
 use bevy::prelude::*;
 
-/// Расчёт света точки (`apply_pbr_lighting`).
-const LIGHTING: &str = "bevy_pbr/render/pbr_functions.wesl";
 /// Свет неба из карты окружения.
 const SKY: &str = "bevy_pbr/light_probe/environment_map.wesl";
 /// Отсев мешей на видеокарте.
@@ -72,8 +60,7 @@ pub fn as_in_bevy(switch: &str) -> bool {
 }
 
 /// Исправленные шейдеры Bevy и выключатель каждого.
-const PATCHES: [(&str, &str); 6] = [
-    (LIGHTING, "MRPG_BEVY_LIGHT"),
+const PATCHES: [(&str, &str); 5] = [
     (SKY, "MRPG_BEVY_LIGHT"),
     (CULLING, "MRPG_BEVY_CULL"),
     (MAIN_IO, LEAF_SWITCH),
@@ -139,7 +126,6 @@ fn patch(path: &str, src: &str) -> Option<String> {
     // Исходники Bevy из crates.io — с \n, но на Windows не полагаемся на это.
     let src = src.replace("\r\n", "\n");
     match path {
-        LIGHTING => LIGHTING_EDITS.iter().try_fold(src, |text, (from, to)| replace_once(&text, from, to)),
         SKY => {
             let text = replace_between(&src, SKY_FROM, SKY_TO, SKY_RADIANCES)?;
             replace_once(&text, SKY_EARLY_OUT, "")
@@ -186,110 +172,6 @@ fn replace_between(text: &str, from: &str, to: &str, with: &str) -> Option<Strin
 
 const POSITION_OUT: &str = "    /// and `frag coord` when used as a fragment stage input\n    @builtin(position) position: vec4<f32>,\n";
 const POSITION_OUT_INVARIANT: &str = "    /// and `frag coord` when used as a fragment stage input\n    // MRPG: до бита одинаково в обоих проходах.\n    @invariant @builtin(position) position: vec4<f32>,\n";
-
-const LIGHTING_EDITS: &[(&str, &str)] = &[
-    // Лампы: недостающие — мимо, свет — раньше тени.
-    (
-        "            i < clusterable_object_index_ranges.first_spot_light_index_offset;
-            i = i + 1u) {
-        let light_id = clustering::get_clusterable_object_id(i);
-",
-        "            i < clusterable_object_index_ranges.first_spot_light_index_offset;
-            i = i + 1u) {
-        let light_id = clustering::get_clusterable_object_id(i);
-
-        // MRPG: лампа дальше своего радиуса не светит (`getDistanceAttenuation` там — ровно ноль).
-        // У листвы обратная сторона отстоит на `thickness`: при нуле это та же точка. Остальным
-        // толщина не нужна вовсе, и спрашивать её нельзя: ради неё каждая точка читала бы матрицу меша.
-        @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
-        let mrpg_one_point = thickness == 0.0;
-        @else
-        let mrpg_one_point = true;
-        let mrpg_to_light = view_bindings::clustered_lights.data[light_id].position_radius.xyz - in.world_position.xyz;
-        if (mrpg_one_point && dot(mrpg_to_light, mrpg_to_light) * view_bindings::clustered_lights.data[light_id].color_inverse_square_range.w >= 1.0) {
-            continue;
-        }
-",
-    ),
-    (
-        "        var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_point_shadow(",
-        "        // MRPG: сначала свет, тень — только если он есть.
-        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
-
-        var shadow: f32 = 1.0;
-        if (any(light_contrib != vec3<f32>(0.0)) && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            shadow = shadows::fetch_point_shadow(",
-    ),
-    (
-        "        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
-        direct_light += light_contrib * shadow;",
-        "        direct_light += light_contrib * shadow;",
-    ),
-    (
-        "        var transmitted_shadow: f32 = 1.0;
-        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            transmitted_shadow = shadows::fetch_point_shadow(",
-        "        let transmitted_light_contrib =
-            lighting::point_light(light_id, &transmissive_lighting_input, enable_diffuse, true);
-
-        var transmitted_shadow: f32 = 1.0;
-        if (any(transmitted_light_contrib != vec3<f32>(0.0))
-                && (in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
-            transmitted_shadow = shadows::fetch_point_shadow(",
-    ),
-    (
-        "        let transmitted_light_contrib =
-            lighting::point_light(light_id, &transmissive_lighting_input, enable_diffuse, true);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;",
-        "        transmitted_light += transmitted_light_contrib * transmitted_shadow;",
-    ),
-    // Солнце и луна.
-    (
-        "        var shadow: f32 = 1.0;
-        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {",
-        "        // MRPG: сначала свет, тень — только если он есть.
-        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
-
-        var shadow: f32 = 1.0;
-        var mrpg_shaded = any(light_contrib != vec3<f32>(0.0));
-        // Эту же тень берёт свечение дымки (`fog_shadow`).
-        @if(FOG_SHADOW_FROM_LIGHT && DISTANCE_FOG)
-        mrpg_shaded = mrpg_shaded || (i == 0u && fog_needs_shadow(in.world_position.xyz, view_bindings::lights.directional_lights[i].direction_to_light));
-        if (mrpg_shaded && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
-                && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {",
-    ),
-    (
-        "        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
-
-        @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)",
-        "        @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)",
-    ),
-    (
-        "        var transmitted_shadow: f32 = 1.0;
-        if ((in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {",
-        "        let transmitted_light_contrib =
-            lighting::directional_light(i, &transmissive_lighting_input, enable_diffuse);
-
-        var transmitted_shadow: f32 = 1.0;
-        if (any(transmitted_light_contrib != vec3<f32>(0.0))
-                && (in.flags & (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)) == (MESH_FLAGS_SHADOW_RECEIVER_BIT | MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT)
-                && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {",
-    ),
-    (
-        "        let transmitted_light_contrib =
-            lighting::directional_light(i, &transmissive_lighting_input, enable_diffuse);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;",
-        "        transmitted_light += transmitted_light_contrib * transmitted_shadow;",
-    ),
-];
 
 const SKY_FROM: &str = "@if(MULTIPLE_LIGHT_PROBES_IN_ARRAY)\n";
 const SKY_TO: &str = "@else   // MULTIPLE_LIGHT_PROBES_IN_ARRAY\n";
@@ -539,18 +421,51 @@ mod tests {
         }
     }
 
-    /// Тень любого света читается после самого света.
+    /// Блеск в игре не окрашен: шейдер берёт от `reflectance` одно число из трёх (`pbr_fragment.wesl` из
+    /// `vendor/bevy_pbr`), и цветной блеск вышел бы серым.
+    #[test]
+    fn no_tinted_reflections() {
+        fn files(dir: &Path, end: &str, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    files(&path, end, out);
+                } else if path.to_string_lossy().ends_with(end) {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (mut code, mut models) = (Vec::new(), Vec::new());
+        files(&root.join("src"), ".rs", &mut code);
+        files(&root.join("assets"), ".glb", &mut models);
+        assert!(code.len() > 50 && models.len() > 50);
+        for path in code.iter().filter(|p| !p.ends_with("bevy_shaders.rs")) {
+            assert!(!std::fs::read_to_string(path).unwrap().contains("specular_tint"), "{}", path.display());
+        }
+        for path in models {
+            // Описание модели — первый кусок файла, сразу за заголовком.
+            let mut head = [0; 20];
+            let mut file = std::fs::File::open(&path).unwrap();
+            std::io::Read::read_exact(&mut file, &mut head).unwrap();
+            let mut json = vec![0; u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize];
+            std::io::Read::read_exact(&mut file, &mut json).unwrap();
+            assert!(!String::from_utf8_lossy(&json).contains("specularColor"), "{}", path.display());
+        }
+    }
+
+    /// Тень любого света читается после самого света, и одна на обе стороны листа.
     #[test]
     fn light_comes_before_its_shadow() {
-        let Some(src) = bevy_source(LIGHTING) else { return };
-        let out = patch(LIGHTING, &src).unwrap();
-        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("нет «{s}»"));
-        assert!(at("lighting::point_light(light_id, &lighting_input") < at("shadow = shadows::fetch_point_shadow(light_id, in.world_position"));
-        assert!(at("lighting::directional_light(i, &lighting_input") < at("shadow = shadows::fetch_directional_shadow(i, in.world_position"));
-        assert!(at("lighting::point_light(light_id, &transmissive_lighting_input") < at("transmitted_shadow = shadows::fetch_point_shadow"));
-        assert!(at("lighting::directional_light(i, &transmissive_lighting_input") < at("transmitted_shadow = shadows::fetch_directional_shadow"));
-        for call in ["lighting::point_light(light_id, &", "lighting::directional_light(i, &"] {
-            assert_eq!(out.matches(call).count(), 2, "{call}");
+        let Some(src) = bevy_source("bevy_pbr/render/pbr_functions.wesl") else { return };
+        let at = |s: &str| src.find(s).unwrap_or_else(|| panic!("нет «{s}»"));
+        for (light, shadow) in [
+            ("lighting::point_light(light_id, &", "shadow = shadows::fetch_point_shadow(light_id, shadow_position"),
+            ("lighting::directional_light(i, &", "shadow = shadows::fetch_directional_shadow(i, shadow_position"),
+        ] {
+            assert_eq!((src.matches(light).count(), src.matches(shadow).count()), (2, 1), "{light}");
+            assert!(at(&format!("{light}lighting_input")) < at(&format!("{light}transmissive_lighting_input")));
+            assert!(at(&format!("{light}transmissive_lighting_input")) < at(shadow));
         }
     }
 }

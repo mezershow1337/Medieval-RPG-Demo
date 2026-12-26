@@ -247,11 +247,14 @@ pbr_input.material.uv_transform = uv_transform;
 }
 
         // reflectance
+        // Medieval RPG patch: no reflections are tinted in the game (`no_tinted_reflections` in
+        // `src/bevy_shaders.rs` watches for it), so one number is enough. The compiler then keeps one
+        // in place of the three it can't know to be equal, here and in all that is made of them.
 @if(BINDLESS)
         pbr_input.material.reflectance =
-                pbr_bindings::material_array[material_indices[slot].material].reflectance;
+                vec3<f32>(pbr_bindings::material_array[material_indices[slot].material].reflectance.x);
 @else
-        pbr_input.material.reflectance = pbr_bindings::material.reflectance;
+        pbr_input.material.reflectance = vec3<f32>(pbr_bindings::material.reflectance.x);
 
 @if(PBR_SPECULAR_TEXTURES_SUPPORTED && VERTEX_UVS) {
 
