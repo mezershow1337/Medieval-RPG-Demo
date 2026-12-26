@@ -43,6 +43,10 @@ const MARGIN: f32 = 8.0;
 const PLAN_EVERY: f32 = 0.1;
 /// Сколько нужда в крупных уровнях должна отсутствовать, чтобы их отпустить.
 const DROP_AFTER: f32 = 4.0;
+/// Сколько байт крупных уровней уходит в видеокарту за кадр в игре. Общий бюджет кадра (`gpu_upload`,
+/// 128 МБ) рассчитан на экран загрузки, а на ходу такая порция — рывок: у прилавка крупные уровни
+/// просят десятки текстур сразу. Запас [`MARGIN`] даёт им время прийти по частям.
+const PER_FRAME: u64 = 12 << 20;
 /// Не чаще чем раз в столько секунд заново сопоставлять материалы и текстуры (когда материалы
 /// или текстуры появились, пропали или изменились).
 const REMAP_EVERY: f32 = 1.0;
@@ -385,7 +389,14 @@ fn plan(cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>
 }
 
 /// Прочитанные уровни — в картинки (в пределах бюджета выгрузки кадра), материалы — отметить.
-fn apply(mut images: ResMut<Assets<Image>>, mut materials: ResMut<Assets<StandardMaterial>>, mut s: ResMut<Streamer>) {
+fn apply(
+    mut images: ResMut<Assets<Image>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut s: ResMut<Streamer>,
+    loading: Option<Res<crate::loading::Loading>>,
+) {
+    let room = if loading.is_none_or(|l| l.active()) { u64::MAX } else { PER_FRAME };
+    let mut sent = 0;
     let Streamer { tex, users, tasks, ready, touched, .. } = &mut *s;
     tasks.retain_mut(|(id, side, task)| {
         if !task.is_finished() {
@@ -404,9 +415,11 @@ fn apply(mut images: ResMut<Assets<Image>>, mut materials: ResMut<Assets<Standar
         false
     });
     while let Some((_, _, tail)) = ready.front() {
-        if !crate::gpu_upload::try_spend(tail.cached.data.len() as u64) {
+        let bytes = tail.cached.data.len() as u64;
+        if !fits(sent, bytes, room) || !crate::gpu_upload::try_spend(bytes) {
             break;
         }
+        sent += bytes;
         let Some((id, side, tail)) = ready.pop_front() else { break };
         let Some(t) = tex.get_mut(&id) else { continue };
         t.loading = false;
@@ -429,9 +442,24 @@ fn apply(mut images: ResMut<Assets<Image>>, mut materials: ResMut<Assets<Standar
     PENDING.store(waiting, Ordering::Relaxed);
 }
 
+/// Можно ли отдать ещё `bytes`, если за кадр их не больше `room` и `sent` уже ушло. Первая текстура уходит всегда.
+fn fits(sent: u64, bytes: u64, room: u64) -> bool {
+    sent == 0 || sent.saturating_add(bytes) <= room
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// В игре за кадр уходит две полные текстуры, под экраном загрузки — сколько есть; крупнее бюджета — одна.
+    #[test]
+    fn textures_stream_in_portions() {
+        let full = (2048u64 * 2048 * 4).div_ceil(3);
+        let in_frame = |bytes: u64, room: u64| (0..50).scan(0, |sent, _| fits(*sent, bytes, room).then(|| *sent += bytes)).count();
+        assert_eq!(in_frame(full, PER_FRAME), 2);
+        assert_eq!(in_frame(PER_FRAME * 2, PER_FRAME), 1);
+        assert_eq!(in_frame(full, u64::MAX), 50);
+    }
 
     /// Нужный уровень: вплотную — полный; дальше — по радиусу на экране ×8; вдали — не меньше
     /// [`MIN_SIDE`]; предел по настройке соблюдается.
