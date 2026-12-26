@@ -137,8 +137,10 @@ fn road_at(p: vec2<f32>) -> vec4<f32> {
     if all(tile >= vec2<f32>(0.0)) && all(tile < tiles) {
         slot = textureLoad(road_index, vec2<i32>(tile), 0).r;
     }
-    let cols = max(u32(surface.road_b.y + 0.5), 1u);
-    let origin = vec2<f32>(f32(slot % cols), f32(slot / cols)) * ROAD_SLOT;
+    // Деление целых у видеокарт — десятки команд; полслота прибавлено, чтобы ряд не округлился в соседний.
+    let cols = max(floor(surface.road_b.y + 0.5), 1.0);
+    let row = floor((f32(slot) + 0.5) / cols);
+    let origin = vec2<f32>(f32(slot) - row * cols, row) * ROAD_SLOT;
     let uv = (origin + (g - tile * ROAD_TILE) + 1.5) / surface.road_b.zw;
     let m = textureSampleLevel(road_atlas, road_sampler, uv, 0.0);
     return vec4<f32>((m.r - 0.5) * 2.0 * ROAD_RANGE, m.g * ROAD_AXIS, m.b, m.a);
@@ -154,6 +156,10 @@ var<private> swap_from_b: i32;
 var<private> swap_to_b: i32;
 
 fn tex_layer(layer: i32) -> i32 {
+@if(SURF_SPLIT && (SURF_TERRAIN || SURF_FARX)) {
+    // У земли вариантов фото нет.
+    return layer;
+}
     return select(select(layer, swap_to_b, layer == swap_from_b), swap_to_a, layer == swap_from_a);
 }
 
@@ -229,6 +235,56 @@ fn photo_height(uv: vec2<f32>, layer: i32, lod: f32) -> f32 {
     return textureSampleLevel(photo_albedo, photo_sampler, uv, tex_layer(layer), lod).a;
 }
 
+// Где луч взгляда упирается в рельеф: доля пути `span` от верха до дна, шагами по `dl`. Высоты читаются
+// по четыре сразу: по одной видеокарта ждала бы ответа текстуры на каждом шаге.
+fn relief_hit(layer: i32, uv0: vec2<f32>, span: vec2<f32>, dl: f32, lod: f32) -> f32 {
+    var d = 0.0;
+    var prev = 0.0;
+    var hit = 1.0;
+    // На дне (доля 1) рельеф кончается, так что дальше четырёх четвёрок луч не уходит.
+    for (var i = 0; i < n_four; i++) {
+        let at = vec4<f32>(d, d + dl, d + 2.0 * dl, d + 3.0 * dl);
+        let gap = 1.0 - at - vec4<f32>(
+            photo_height(uv0 + span * at.x, layer, lod),
+            photo_height(uv0 + span * at.y, layer, lod),
+            photo_height(uv0 + span * at.z, layer, lod),
+            photo_height(uv0 + span * at.w, layer, lod),
+        );
+        if min(min(gap.x, gap.y), min(gap.z, gap.w)) <= 0.0 {
+            // Точное место — между последним шагом над рельефом и первым под ним.
+            var over = vec3<f32>(gap.zw, at.w);
+            if gap.z <= 0.0 {
+                over = vec3<f32>(gap.yz, at.z);
+            }
+            if gap.y <= 0.0 {
+                over = vec3<f32>(gap.xy, at.y);
+            }
+            if gap.x <= 0.0 {
+                over = vec3<f32>(prev, gap.x, at.x);
+            }
+            hit = over.z - dl * (1.0 - over.x / max(over.x - over.y, 1e-4));
+            break;
+        }
+        prev = gap.w;
+        d += 4.0 * dl;
+    }
+    return clamp(hit, 0.0, 1.0);
+}
+
+// Тень от выступов: от точки рельефа (высота `h0`) идём к солнцу и смотрим, что выше луча. `step` —
+// весь путь до верха рельефа.
+fn relief_shade(layer: i32, uv: vec2<f32>, step: vec2<f32>, h0: f32, lod: f32) -> f32 {
+    var occ = 0.0;
+    for (var i = 1; i <= 6; i++) {
+        let f = f32(i) / 6.0;
+        // Луч поднимается от h0 до верха рельефа.
+        let ray_h = h0 + (1.0 - h0) * f;
+        let hh = photo_height(uv + step * f, layer, lod);
+        occ = max(occ, (hh - ray_h) * (1.3 - f));
+    }
+    return clamp(occ * 8.0, 0.0, 1.0);
+}
+
 // Одна проекция: цвет, шероховатость и нормаль, развёрнутая в мир по осям t (u) и b (v вверх по картинке).
 // `scale` — сколько единиц uv в одном метре.
 fn photo_plane(layer: i32, uv0: vec2<f32>, t: vec3<f32>, b: vec3<f32>, n: vec3<f32>, relief: f32, scale: f32) -> Photo {
@@ -248,47 +304,31 @@ fn photo_plane_d(layer: i32, uv0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, t: ve
     // меньше текселя.
     if depth > 0.004 && relief > 0.0 {
         let size = f32(textureDimensions(photo_albedo).x);
-        let lod = max(0.5 * log2(max(dot(dx, dx), dot(dy, dy)) * size * size), 0.0);
+        // Точек экрана на единицу развёртки; тексель читаемого мипа — примерно точка экрана, а вплотную
+        // — тексель нулевого.
+        let px = inverseSqrt(max(max(dot(dx, dx), dot(dy, dy)), 1e-20));
+        let texels = min(px, size);
+        let lod = log2(size / texels);
         let vz = max(dot(pom_view, n), 0.0);
         // Под скользящим углом сдвиг ограничен, иначе рисунок «плывёт».
         let slide = vec2<f32>(dot(pom_view, t), -dot(pom_view, b)) / max(vz, 0.3);
         let span = -slide * depth * scale;
-        let steps = i32(mix(16.0, 7.0, vz));
-        let dl = 1.0 / f32(steps);
-        var d = 0.0;
-        var prev_gap = 0.0;
-        var gap = 0.0;
-        var hit = 1.0;
-        for (var i = 0; i <= steps; i++) {
-            gap = (1.0 - photo_height(uv0 + span * d, layer, lod)) - d;
-            if gap <= 0.0 {
-                // Точное место — между двумя последними шагами.
-                let k = prev_gap / max(prev_gap - gap, 1e-4);
-                hit = d - dl * (1.0 - k);
-                break;
-            }
-            prev_gap = gap;
-            d += dl;
-        }
-        hit = clamp(hit, 0.0, 1.0);
-        uv = uv0 + span * hit;
-        // Тень от выступов: от найденной точки идём к солнцу и смотрим, что выше луча.
         let sz = dot(pom_sun, n);
-        if sz > 0.02 && pom_k > 0.35 && hit > 0.01 {
-            let to_sun = vec2<f32>(dot(pom_sun, t), -dot(pom_sun, b)) / max(sz, 0.12) * depth * scale;
-            let h0 = 1.0 - hit;
-            var occ = 0.0;
-            for (var i = 1; i <= 6; i++) {
-                let f = f32(i) / 6.0;
-                // Луч поднимается от h0 до верха рельефа.
-                let ray_h = h0 + (1.0 - h0) * f;
-                let hh = photo_height(uv + to_sun * (1.0 - h0) * f, layer, lod);
-                occ = max(occ, (hh - ray_h) * (1.3 - f));
+        let to_sun = vec2<f32>(dot(pom_sun, t), -dot(pom_sun, b)) / max(sz, 0.12) * depth * scale;
+        // Объём, который сдвигает рисунок меньше чем на полточки, не виден: идти по нему незачем.
+        if max(dot(span, span), dot(to_sun, to_sun)) * px * px > 0.25 {
+            // Между текселями карта высот прямая: шага в полтекселя хватает, чтобы ничего не проскочить.
+            let steps = clamp(ceil(length(span) * texels * 2.0), 1.0, floor(mix(16.0, 7.0, vz)));
+            let hit = relief_hit(layer, uv0, span, 1.0 / steps, lod);
+            uv = uv0 + span * hit;
+            // Тень от выступов: от найденной точки идём к солнцу и смотрим, что выше луча.
+            if sz > 0.02 && pom_k > 0.35 && hit > 0.01 {
+                let occ = relief_shade(layer, uv, to_sun * hit, 1.0 - hit, lod);
+                // На мягком (трава, земля) тени от «выступов» слабые: там рельеф — комки и стебли, не камень.
+                // У скалы щели широкие: в полную силу тень от них ложилась чёрными кляксами.
+                let soft = select(select(1.0, 0.45, layer == 9), 0.3, layer == 7 || layer == 6 || layer == 8);
+                shade = 1.0 - occ * 0.55 * soft * smoothstep(0.35, 0.6, pom_k);
             }
-            // На мягком (трава, земля) тени от «выступов» слабые: там рельеф — комки и стебли, не камень.
-            // У скалы щели широкие: в полную силу тень от них ложилась чёрными кляксами.
-            let soft = select(select(1.0, 0.45, layer == 9), 0.3, layer == 7 || layer == 6 || layer == 8);
-            shade = 1.0 - clamp(occ * 8.0, 0.0, 1.0) * 0.55 * soft * smoothstep(0.35, 0.6, pom_k);
         }
     }
     let tl = tex_layer(layer);
@@ -495,6 +535,441 @@ fn photo_triplanar(top: i32, side: i32, inv_top: f32, inv_side: f32, wp: vec3<f3
     return o;
 }
 
+// ---------- слои земли ----------
+// Землю складывают до семи слоёв фото, у каждого две-четыре проекции. Пока каждый слой читался своей
+// копией кода, шейдер рельефа занимал 55–70 КБ, а кэш команд RX 580 — 32 КБ: видеокарта ждала не
+// текстуры, а сам шейдер. Теперь, какие слои читать, — биты `GroundPlan.layers`, и читает их один цикл.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_GRASS: u32 = 0u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_SOIL: u32 = 1u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_GRAVEL: u32 = 2u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_ROCK: u32 = 3u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_DIRT: u32 = 4u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_SNOW: u32 = 5u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const G_SLATE: u32 = 6u;
+
+// Числа слоя одним словом: номер фото (6 бит, surface_layers.rs), сдвиг рисунка по x и z (по 5 бит, м),
+// глубина рельефа (7 бит, мм — `layer_depth`), тень от выступов (2 бита: полная, 0,45, 0,3), есть стены (25).
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_GRASS: u32 = 7u | (20u << 16u) | (2u << 23u);
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_SOIL: u32 = 8u | (17u << 6u) | (5u << 11u) | (30u << 16u) | (2u << 23u);
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_GRAVEL: u32 = 18u | (40u << 16u);
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_ROCK: u32 = 9u | (70u << 16u) | (1u << 23u) | (1u << 25u);
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_DIRT: u32 = 6u | (5u << 6u) | (11u << 11u) | (30u << 16u) | (2u << 23u);
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_SNOW: u32 = 39u;
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+const W_SLATE: u32 = 40u | (60u << 16u) | (1u << 25u);
+
+// Что лежит в точке: доли слоёв и какие фото для них нужны. Всё сжато: пока фото читаются, на
+// регистрах видеокарты тесно.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+struct GroundPlan {
+    // По байту: осыпь, скала, дорога, обочина; берег, дно и его скала и песок; сухая почва, щебень,
+    // тележная дорога, подсыпка.
+    a: u32,
+    b: u32,
+    c: u32,
+    // До края дороги и от её оси, м.
+    road: u32,
+    // Какие слои читать.
+    layers: u32,
+    // Доли повёрнутой выборки сверху, по байту: трава, галька и снег; почва; скала и сланец; дорога.
+    k: u32,
+}
+
+// Прочитанные слои (`ground_pack`).
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+struct GroundPhotos {
+    grass: vec2<u32>,
+    soil: vec2<u32>,
+    gravel: vec2<u32>,
+    rock: vec2<u32>,
+    dirt: vec2<u32>,
+@if(!SURF_SPLIT || SURF_FAR1)
+    snow: vec2<u32>,
+@if(!SURF_SPLIT || SURF_FAR1)
+    slate: vec2<u32>,
+    // Шероховатости по байту: 0 — трава, 1 — почва…
+    rough: vec2<u32>,
+}
+
+// Доли граней: по x, сверху, по z.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+fn ground_w(n: vec3<f32>) -> vec3<f32> {
+    let q = n * n;
+    var w = q * q;
+    w = w / (w.x + w.y + w.z);
+    // Проекция с долей меньше 1/32 меняет точку на тон-другой из 255: её не читаем. Доли до 1/12
+    // сводим к нулю плавно, большие не трогаем.
+    w = min(w, max(w - 1.0 / 32.0, vec3<f32>(0.0)) * 1.6);
+    return w / (w.x + w.y + w.z);
+}
+
+// Доля повёрнутой выборки (см. `photo_top`).
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+fn ground_k(p: vec2<f32>, s: f32) -> f32 {
+    return ground_cut(smoothstep(0.35, 0.65, fbm(p * s, 0.11)));
+}
+
+// Доля без хвостов: меньше 1/32 — ноль, больше 31/32 — единица, а от 1/12 до 11/12 она та же. Разница —
+// тон-другой из 255, зато слой, которого почти нет, не читаем.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+fn ground_cut(x: f32) -> f32 {
+    let t = min(x, 1.0 - x);
+    let c = min(t, max(t - 1.0 / 32.0, 0.0) * 1.6);
+    return select(1.0 - c, c, x < 0.5);
+}
+
+// Вектор мира на картинке проекции `i` (стена по x, стена по z, сверху, сверху повёрнутая): u —
+// вправо, v — вниз; `sg` — в какую сторону смотрит стена.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+fn ground_uv(p: vec3<f32>, i: i32, sg: f32) -> vec2<f32> {
+    let u = select(p.x, p.z, i == 0) * sg;
+    let v = -select(p.z, p.y, i < 2);
+    return select(vec2<f32>(u, v), vec2<f32>(0.8 * u - 0.6 * v, 0.6 * u + 0.8 * v), i == 3);
+}
+
+// И обратно: наклон `xy` карты нормалей (y — вверх по картинке) — в мир.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+fn ground_dir(xy: vec2<f32>, i: i32, sg: f32) -> vec3<f32> {
+    let q = select(xy, vec2<f32>(0.8 * xy.x - 0.6 * xy.y, 0.6 * xy.x + 0.8 * xy.y), i == 3);
+    let u = q.x * sg;
+    return vec3<f32>(select(u, 0.0, i == 0), select(0.0, q.y, i < 2), select(select(q.y, 0.0, i == 1), u, i == 0));
+}
+
+// Прочитанный слой в двух числах: цвет — корнем, по 10 бит, наклон — по 11, 10 и 11. Ошибка цвета — до
+// половины процента, наклона — 0,05°: у самих фото шаг грубее. Шероховатость — отдельно, по байту.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+fn ground_pack(p: Photo) -> vec2<u32> {
+    let c = vec3<u32>(sqrt(clamp(p.albedo * 0.5, vec3<f32>(0.0), vec3<f32>(1.0))) * 1023.0 + 0.5);
+    let q = vec3<u32>(clamp(p.n * 0.5 + 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>(2046.0, 1022.0, 2046.0) + 0.5);
+    return vec2<u32>(c.x | (c.y << 10u) | (c.z << 20u), q.x | (q.y << 11u) | (q.z << 21u));
+}
+
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+fn ground_layer(v: vec2<u32>, rough: vec2<u32>, g: u32) -> Photo {
+    let c = vec3<f32>(vec3<u32>(v.x, v.x >> 10u, v.x >> 20u) & vec3<u32>(1023u)) / 1023.0;
+    let q = vec3<f32>(vec3<u32>(v.y, v.y >> 11u, v.y >> 21u) & vec3<u32>(2047u, 1023u, 2047u)) / vec3<f32>(1023.0, 511.0, 1023.0) - 1.0;
+    let r = (select(rough.x, rough.y, g > 3u) >> ((g & 3u) * 8u)) & 255u;
+    return Photo(c * c * 2.0, q, f32(r) / 255.0);
+}
+
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+fn read_ground(plan: GroundPlan, inv_top: f32, inv_side: f32, wp: vec3<f32>, n: vec3<f32>, relief: f32) -> GroundPhotos {
+    var o: GroundPhotos;
+    var left = plan.layers;
+    let w = ground_w(n);
+    let vz = max(dot(pom_view, n), 0.0);
+    let sz = dot(pom_sun, n);
+    let size = f32(textureDimensions(photo_albedo).x);
+    while left != 0u {
+        let g = firstTrailingBit(left);
+        left &= left - 1u;
+        var word = W_GRASS;
+        var inv = inv_top;
+        var kb = 0u;
+        if g == G_SOIL {
+            word = W_SOIL;
+            inv = 1.0 / 3.5;
+            kb = 8u;
+        }
+        if g == G_GRAVEL {
+            word = W_GRAVEL;
+            inv = 0.5;
+        }
+        // У скалы и сланца рисунок вдвое крупнее, а глубина — в долях плитки — та же.
+        if g == G_ROCK {
+            word = W_ROCK;
+            inv = inv_side * 0.5;
+            kb = 16u;
+        }
+        if g == G_DIRT {
+            word = W_DIRT;
+            inv = 1.0 / 3.0;
+            kb = 24u;
+        }
+@if(!SURF_SPLIT || SURF_FAR1) {
+        if g == G_SNOW {
+            word = W_SNOW;
+            inv = 1.0 / 3.0;
+        }
+        if g == G_SLATE {
+            word = W_SLATE;
+            inv = 0.1;
+            kb = 16u;
+        }
+}
+        let layer = i32(word & 63u);
+        let deep = f32((word >> 16u) & 127u) * 0.001;
+        let walls = (word & (1u << 25u)) != 0u;
+        let soft = select(select(1.0, 0.45, (word & (1u << 23u)) != 0u), 0.3, (word & (1u << 24u)) != 0u);
+        let k = f32((plan.k >> kb) & 255u) / 255.0;
+        let at = wp + vec3<f32>(f32((word >> 6u) & 31u), 0.0, f32((word >> 11u) & 31u));
+        // Рельеф дороги — только на ней самой.
+        let gate = select(1.0, 1.0 - smoothstep(-0.2, 0.6, unpack2x16float(plan.road).x), g == G_DIRT);
+        var sum = Photo(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
+        for (var i = select(2, 0, walls); i < n_four; i++) {
+            let face = select(1.0, select(select(w.z, w.x, i == 0), w.y, i > 1), walls);
+            let part = select(1.0, select(1.0 - k, k, i == 3), i > 1);
+            let wt = face * part;
+            if wt > 0.0 {
+                let sg = select(select(select(-1.0, 1.0, n.z >= 0.0), select(1.0, -1.0, n.x >= 0.0), i == 0), 1.0, i > 1);
+                let s = select(inv, inv * 0.61, i == 3);
+                let uv0 = ground_uv(at, i, sg) * s + select(vec2<f32>(0.0), vec2<f32>(0.37, 0.71), i == 3);
+                let dx = ground_uv(wp_dx, i, sg) * s;
+                let dy = ground_uv(wp_dy, i, sg) * s;
+                // --- объём (как в `photo_plane_d`) ---
+                var uv = uv0;
+                var shade = 1.0;
+                let depth = deep * pom_k * gate * select(part, smoothstep(0.1, 0.4, face) * part, walls);
+                if depth > 0.004 {
+                    let px = inverseSqrt(max(max(dot(dx, dx), dot(dy, dy)), 1e-20));
+                    let texels = min(px, size);
+                    let lod = log2(size / texels);
+                    let sc = depth * select(s, s * 2.0, walls);
+                    let span = -ground_uv(pom_view, i, sg) * sc / max(vz, 0.3);
+                    let to_sun = ground_uv(pom_sun, i, sg) * sc / max(sz, 0.12);
+                    if max(dot(span, span), dot(to_sun, to_sun)) * px * px > 0.25 {
+                        let steps = clamp(ceil(length(span) * texels * 2.0), 1.0, floor(mix(16.0, 7.0, vz)));
+                        let hit = relief_hit(layer, uv0, span, 1.0 / steps, lod);
+                        uv = uv0 + span * hit;
+                        if sz > 0.02 && pom_k > 0.35 && hit > 0.01 {
+                            let occ = relief_shade(layer, uv, to_sun * hit, 1.0 - hit, lod);
+                            shade = 1.0 - occ * 0.55 * soft * smoothstep(0.35, 0.6, pom_k);
+                        }
+                    }
+                }
+                // --- фото ---
+                let tex = textureSampleGrad(photo_albedo, photo_sampler, uv, layer, dx, dy);
+                let nrm = textureSampleGrad(photo_nrm, photo_sampler, uv, layer, dx, dy);
+                var xy = nrm.xy * 2.0 - 1.0;
+                // Швы и щели темнее выступов (см. `photo_plane_d`).
+                var bright = shade * mix(1.0, smoothstep(-0.25, 0.55, tex.a), clamp(deep * 22.0, 0.0, 0.75) * select(1.0, 0.4, g == G_ROCK));
+                // Мелкая фактура вблизи.
+                if pom_near > 0.02 {
+                    let duv = uv * 4.7 + vec2<f32>(0.37, 0.11);
+                    let fine = textureSampleGrad(photo_albedo, photo_sampler, duv, layer, dx * 4.7, dy * 4.7).rgb;
+                    let fine_n = textureSampleGrad(photo_nrm, photo_sampler, duv, layer, dx * 4.7, dy * 4.7).xy;
+                    let coarse = textureSampleLevel(photo_albedo, photo_sampler, duv, layer, 5.0).rgb;
+                    let lw = vec3<f32>(0.3, 0.5, 0.2);
+                    bright *= mix(1.0, clamp(dot(fine, lw) / max(dot(coarse, lw), 0.02), 0.55, 1.6), 0.6 * pom_near);
+                    xy += (fine_n * 2.0 - 1.0) * 0.7 * pom_near;
+                }
+                xy *= relief;
+                sum.albedo += tex.rgb * (bright * wt);
+                sum.n += (ground_dir(xy, i, sg) + n * sqrt(max(1.0 - dot(xy, xy), 0.0))) * wt;
+                sum.rough += nrm.z * wt;
+            }
+        }
+        if walls {
+            sum.n = normalize(sum.n);
+        }
+        let p = ground_pack(sum);
+        if g == G_GRASS { o.grass = p; }
+        if g == G_SOIL { o.soil = p; }
+        if g == G_GRAVEL { o.gravel = p; }
+        if g == G_ROCK { o.rock = p; }
+        if g == G_DIRT { o.dirt = p; }
+@if(!SURF_SPLIT || SURF_FAR1) {
+        if g == G_SNOW { o.snow = p; }
+        if g == G_SLATE { o.slate = p; }
+}
+        let r = u32(clamp(sum.rough, 0.0, 1.0) * 255.0 + 0.5) << ((g & 3u) * 8u);
+        o.rough |= select(vec2<u32>(r, 0u), vec2<u32>(0u, r), g > 3u);
+    }
+    return o;
+}
+
+// Крупный рисунок скалы: одно фото в двух масштабах (плитки в десятки метров, второй раз — с x и z
+// местами и со сдвигом), чтобы на склонах не проступал повтор пятнами. Без объёма и нормалей:
+// сантиметры на нём меньше текселя.
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+struct BigRock {
+    a: vec3<f32>,
+    b: vec3<f32>,
+}
+
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+fn ground_big(layer: i32, inv_a: f32, inv_b: f32, shift: vec2<f32>, wp: vec3<f32>, n: vec3<f32>) -> BigRock {
+    let w = ground_w(n);
+    let cav = clamp(layer_depth(layer) * 22.0, 0.0, 0.75) * select(1.0, 0.4, layer == 9);
+    let sx = select(1.0, -1.0, n.x >= 0.0);
+    let sz = select(-1.0, 1.0, n.z >= 0.0);
+    // Второй рисунок — в осях zyx: его стена по x — это стена по z мира.
+    let p = vec3<f32>(wp.z + shift.x, wp.y, wp.x + shift.y);
+    var a = vec3<f32>(0.0);
+    var b = vec3<f32>(0.0);
+    if w.x > 0.0 {
+        a += big_photo(layer, vec2<f32>(sx * wp.z, -wp.y) * inv_a, vec2<f32>(sx * wp_dx.z, -wp_dx.y) * inv_a, vec2<f32>(sx * wp_dy.z, -wp_dy.y) * inv_a, cav) * w.x;
+        b += big_photo(layer, vec2<f32>(-sx * p.x, -p.y) * inv_b, vec2<f32>(-sx * wp_dx.z, -wp_dx.y) * inv_b, vec2<f32>(-sx * wp_dy.z, -wp_dy.y) * inv_b, cav) * w.x;
+    }
+    if w.z > 0.0 {
+        a += big_photo(layer, vec2<f32>(sz * wp.x, -wp.y) * inv_a, vec2<f32>(sz * wp_dx.x, -wp_dx.y) * inv_a, vec2<f32>(sz * wp_dy.x, -wp_dy.y) * inv_a, cav) * w.z;
+        b += big_photo(layer, vec2<f32>(-sz * p.z, -p.y) * inv_b, vec2<f32>(-sz * wp_dx.x, -wp_dx.y) * inv_b, vec2<f32>(-sz * wp_dy.x, -wp_dy.y) * inv_b, cav) * w.z;
+    }
+    if w.y > 0.0 {
+        let ka = ground_k(wp.xz, 0.11);
+        let kb = ground_k(p.xz, 0.11);
+        a += (big_photo(layer, ground_uv(wp, 2, 1.0) * inv_a, ground_uv(wp_dx, 2, 1.0) * inv_a, ground_uv(wp_dy, 2, 1.0) * inv_a, cav) * (1.0 - ka)
+            + big_photo(layer, ground_uv(wp, 3, 1.0) * (inv_a * 0.61) + vec2<f32>(0.37, 0.71), ground_uv(wp_dx, 3, 1.0) * (inv_a * 0.61), ground_uv(wp_dy, 3, 1.0) * (inv_a * 0.61), cav) * ka) * w.y;
+        b += (big_photo(layer, ground_uv(p, 2, 1.0) * inv_b, ground_uv(wp_dx.zyx, 2, 1.0) * inv_b, ground_uv(wp_dy.zyx, 2, 1.0) * inv_b, cav) * (1.0 - kb)
+            + big_photo(layer, ground_uv(p, 3, 1.0) * (inv_b * 0.61) + vec2<f32>(0.37, 0.71), ground_uv(wp_dx.zyx, 3, 1.0) * (inv_b * 0.61), ground_uv(wp_dy.zyx, 3, 1.0) * (inv_b * 0.61), cav) * kb) * w.y;
+    }
+    return BigRock(a, b);
+}
+
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2)
+fn big_photo(layer: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, cav: f32) -> vec3<f32> {
+    let tex = textureSampleGrad(photo_albedo, photo_sampler, uv, layer, dx, dy);
+    var c = tex.rgb * mix(1.0, smoothstep(-0.25, 0.55, tex.a), cav);
+    if pom_near > 0.02 {
+        let duv = uv * 4.7 + vec2<f32>(0.37, 0.11);
+        let fine = textureSampleGrad(photo_albedo, photo_sampler, duv, layer, dx * 4.7, dy * 4.7).rgb;
+        let coarse = textureSampleLevel(photo_albedo, photo_sampler, duv, layer, 5.0).rgb;
+        let lw = vec3<f32>(0.3, 0.5, 0.2);
+        c *= mix(1.0, clamp(dot(fine, lw) / max(dot(coarse, lw), 0.02), 0.55, 1.6), 0.6 * pom_near);
+    }
+    return c;
+}
+
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+fn ground_plan(wp: vec3<f32>, n: vec3<f32>) -> GroundPlan {
+    let slope = 1.0 - clamp(n.y, 0.0, 1.0);
+    // На крутом трава не держится: сначала голая земля с осыпью, круче — скала. Там, где
+    // маска ноль при любом шуме, шум не читаем.
+    var bare = 0.0;
+    if slope + (FBM_MAX - 0.5) * 0.15 > 0.24 {
+        bare = ground_cut(smoothstep(0.24, 0.33, slope + (fbm(wp.xz * 0.3, 0.3) - 0.5) * 0.1 + (fbm(wp.xz * 0.9, 0.9) - 0.5) * 0.05));
+    }
+    var rk = 0.0;
+    if slope + (FBM_MAX - 0.5) * 0.42 > 0.31 {
+        rk = ground_cut(smoothstep(0.31, 0.5, slope + (fbm(wp.xz * 0.08, 0.08) - 0.5) * 0.3 + (fbm(wp.xz * 0.6, 0.6) - 0.5) * 0.12));
+    }
+    let tilt_k = smoothstep(0.2, 0.42, slope);
+    // Дороги и тропы — по карте дорог (level/roads.rs), прямо по рельефу: ничего поверх
+    // земли не лежит, поэтому нечему мерцать и нечему проступать сквозь дорогу.
+    let rd = road_at(wp.xz);
+    var road_step = 0.0;
+@if(SURF_SCREEN) {
+    road_step = abs(road_at(wp.xz + wp_dx.xz).x - rd.x) + abs(road_at(wp.xz + wp_dy.xz).x - rd.x);
+} @else {
+    road_step = fwidth(rd.x);
+}
+    let raa = max(road_step * 1.5, 0.05);
+    var on_road = 0.0;
+    var verge = 0.0;
+    // Рвань кромки сдвигает край дороги не больше чем на 0,23 м.
+    if rd.x - 0.23 < max(raa, 0.8) {
+        // Мелкая рвань кромки: комья, осыпавшаяся земля, пучки на самом краю.
+        let fray = (fbm(wp.xz * 2.3 + vec2<f32>(3.7, 1.1), 2.3) - 0.5) * 0.34 + (fbm(wp.xz * 7.0 + vec2<f32>(0.4, 8.2), 7.0) - 0.5) * 0.12;
+        let rsd = rd.x + fray;
+        on_road = 1.0 - smoothstep(-raa, raa, rsd);
+        // Обочина: в полуметре от края трава вытоптана, сквозь неё видна пыльная земля.
+        verge = (1.0 - smoothstep(0.0, 0.8, rsd)) * (1.0 - on_road);
+    }
+    // Галька лежит только на пологом берегу: у подножия обрыва в воду уходит сама скала
+    // (галька снята сверху и на крутом тянулась вдоль склона серой рябой полосой).
+    var beach = 0.0;
+    if wp.y < SEA_Y + 2.2 {
+        let shore = 1.0 - smoothstep(SEA_Y + 0.4, SEA_Y + 1.8, wp.y + (fbm(wp.xz * 0.3, 0.3) - 0.5) * 0.8);
+        beach = shore * (1.0 - smoothstep(0.3, 0.5, slope));
+    }
+    // Морское дно: доли скалы и песка, остальное — галька.
+    let sea_depth = SEA_Y - wp.y;
+    let under = smoothstep(0.1, 0.9, sea_depth);
+    var sb = vec2<f32>(0.0);
+    if under > 0.0 {
+        sb = seabed_mix(wp.xz, sea_depth, slope);
+        sb = vec2<f32>(ground_cut(sb.x), ground_cut(sb.y));
+    }
+
+    // Сколько чего видно: дорога лежит поверх земли и скалы, галька — поверх дороги,
+    // дно — поверх всего; скала — поверх осыпи, осыпь — поверх травы и сухой почвы.
+    let dry_land = (1.0 - beach) * (1.0 - under);
+    let road_w = on_road * dry_land;
+    let open_w = (1.0 - on_road) * dry_land;
+    let rock_w = rk * open_w;
+    let bare_w = bare * (1.0 - rk) * open_w;
+    let verge_w = verge * dry_land;
+    let turf_w = (1.0 - bare) * (1.0 - rk) * open_w;
+    let sea_rock_w = sb.x * under;
+    let sea_soft_w = (1.0 - sb.x) * under;
+
+    var dry = 0.0;
+    if turf_w > 0.0 {
+        dry = ground_cut(smoothstep(0.5, 0.78, fbm(wp.xz * 0.045, 0.045) + fbm(wp.xz * 0.4, 0.4) * 0.25));
+    }
+    // Осыпь: голая земля вперемешку с щебнем, пятнами. На крутом вместо неё — каменистый
+    // грунт (`stony`).
+    var scree = 0.0;
+    if bare_w > 0.0 && tilt_k < 1.0 {
+        scree = ground_cut(smoothstep(0.42, 0.62, fbm(wp.xz * 0.55 + vec2<f32>(7.3, 1.9), 0.55))) * 0.75;
+    }
+    // Тележная дорога или тропа; подсыпка: ямы и топкие места жители засыпали щебнем,
+    // кто как — пятнами.
+    let cart = smoothstep(0.75, 0.95, rd.z);
+    let path_k = 1.0 - cart;
+    var grav = 0.0;
+    if road_w > 0.0 {
+        grav = ground_cut(smoothstep(0.35, 0.75, rd.w + (fbm(wp.xz * 1.1 + vec2<f32>(6.1, 0.7), 1.1) - 0.5) * 0.5));
+    }
+
+    var p: GroundPlan;
+    p.a = pack4x8unorm(vec4<f32>(bare, rk, on_road, verge));
+    p.b = pack4x8unorm(vec4<f32>(beach, under, sb));
+    p.c = pack4x8unorm(vec4<f32>(dry, scree, cart, grav));
+    p.road = pack2x16float(rd.xy);
+
+    // Фото видимых слоёв читаются одним циклом (`read_ground`).
+    var layers = 0u;
+    var k = vec4<f32>(0.0);
+    if turf_w > 0.0 || verge_w > 0.0 {
+        layers |= 1u << G_GRASS;
+        k.x = ground_k(wp.xz, 0.11);
+    }
+    if dry > 0.0 || verge_w > 0.0 || (bare_w > 0.0 && tilt_k < 1.0) || (road_w > 0.0 && path_k > 0.0) {
+        layers |= 1u << G_SOIL;
+        k.y = ground_k(wp.xz + vec2<f32>(17.0, 5.0), 0.11);
+    }
+    if scree > 0.0 || grav > 0.0 || beach > 0.0 || sea_soft_w * (1.0 - sb.y) > 0.0 {
+        layers |= 1u << G_GRAVEL;
+        k.x = ground_k(wp.xz, 0.11);
+    }
+    if rock_w > 0.0 || sea_rock_w > 0.0 || (bare_w > 0.0 && tilt_k > 0.0) {
+        layers |= 1u << G_ROCK;
+        k.z = ground_k(wp.xz, 0.055);
+    }
+    if road_w > 0.0 {
+        layers |= 1u << G_DIRT;
+        k.w = ground_k(wp.xz + vec2<f32>(5.0, 11.0), 0.11);
+    }
+@if(!SURF_SPLIT || SURF_FAR1) {
+    // Снег и сланец бывают только на высоте (`far_alpine`): ниже их фото не читаем.
+    if surface.far.x > 0.5 && wp.y > SNOW_MIN_Y {
+        layers |= 1u << G_SNOW;
+        k.x = ground_k(wp.xz, 0.11);
+    }
+    if surface.far.x > 0.5 && wp.y > SLATE_MIN_Y {
+        layers |= 1u << G_SLATE;
+        k.z = ground_k(wp.xz, 0.055);
+    }
+}
+    p.layers = layers;
+    p.k = pack4x8unorm(k);
+    return p;
+}
+
 // Перекраска фото в цвет материала: сохраняем рисунок, меняем средний тон.
 fn retint(albedo: vec3<f32>, mean: vec3<f32>, target_c: vec3<f32>, amount: f32) -> vec3<f32> {
     let recolored = albedo * target_c / max(mean, vec3<f32>(0.01));
@@ -631,13 +1106,14 @@ fn voronoi(p: vec2<f32>) -> vec3<f32> {
     for (var y = -n_vor; y <= n_vor; y++) {
         for (var x = -n_vor; x <= n_vor; x++) {
             let g = vec2<f32>(f32(x), f32(y));
-            let o = hash22(i + g) * 0.8 + 0.1;
-            let r = g + o - f;
+            // Число клетки — первый же её хеш: по нему стоит точка, он же и `id`.
+            let h = hash22(i + g);
+            let r = g + h * 0.8 + 0.1 - f;
             let d = dot(r, r);
             if d < d1 {
                 d2 = d1;
                 d1 = d;
-                id = hash21(i + g);
+                id = h.x;
             } else if d < d2 {
                 d2 = d;
             }
@@ -1139,7 +1615,7 @@ const SNOW_MIN_Y: f32 = 2000.0;
 // высоте серее; на пологом выше снеговой линии — снег пятнами, выше — сплошной; ниже границы
 // леса вдали (где деревьев уже не рисуют) — тёмный полог бора, вблизи под деревьями — хвоя.
 // `forest` — густота леса из меша (та же, по которой растут деревья вокруг игрока).
-fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32, snow_s: Photo, rock_s: Photo, macro_s: Photo) {
+fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32, snow_s: Photo, rock_s: Photo, big_c: vec3<f32>) {
     let d = length(view.world_position.xyz - wp);
     let slope = 1.0 - clamp(n.y, 0.0, 1.0);
     let p = wp.xz;
@@ -1197,10 +1673,10 @@ fn far_alpine(ph: ptr<function, Photo>, wp: vec3<f32>, n: vec3<f32>, forest: f32
     (*ph).n = normalize(mix((*ph).n, rock_s.n, up_k * 0.6));
     // Крупный рисунок скалы (то же фото сланца в масштабе 60 м): вдали на крутом видны
     // трещины, кулуары и уступы, а не ровная серая заливка; на лугах — лёгкая пестрота.
-    let mlum = dot(macro_s.albedo, vec3<f32>(0.3, 0.59, 0.11)) / 0.074;
+    let mlum = dot(big_c, vec3<f32>(0.3, 0.59, 0.11)) / 0.074;
     a *= mix(1.0, clamp(mlum, 0.5, 1.6), rockish * 0.8);
     a *= mix(1.0, clamp(mlum, 0.75, 1.3), veg * 0.35);
-    (*ph).n = normalize(mix((*ph).n, macro_s.n, rockish * 0.7));
+    (*ph).n = normalize(mix((*ph).n, n, rockish * 0.7));
     // Снег.
     // Снеговая линия — выше границы леса и альпийских лугов (около 2,5 км, где по складкам
     // ниже, где выше): склоны под вершинами — луг, щебень и скала, снег — на верхах.
@@ -1718,6 +2194,8 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
         var mean = surfaces[sidx].photo_mean.rgb;
 @if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1 || SURF_FAR2) {
         if kind == 19 {
+@if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1)
+            var got: GroundPhotos;
 @if(!SURF_SPLIT || SURF_TERRAIN || SURF_FAR1) {
             if surface.far.x < 1.5 {
                 // Рельеф: трава и сухая почва на пологих местах, скала на крутых, галька у воды.
@@ -1727,6 +2205,7 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 // читала и скалу, и щебень, и дорогу, и берег — это была самая дорогая земля в кадре.
                 let slope = 1.0 - clamp(n.y, 0.0, 1.0);
                 let dist = length(to_cam);
+                let tilt_k = smoothstep(0.2, 0.42, slope);
                 // Вблизи это земля под пучками травы (тёмная, пучки растут поверх — vegetation.rs);
                 // дальше, чем растёт трава, — сам травяной ковёр, светлее и зеленее: иначе вокруг
                 // игрока было бы видно кольцо, где трава кончается.
@@ -1734,55 +2213,26 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
 @if(SURF_SCREEN) {
                 carpet = 1.0;
 }
-                // На крутом трава не держится: сначала голая земля с осыпью, круче — скала. Там, где
-                // маска ноль при любом шуме, шум не читаем.
-                var bare = 0.0;
-                if slope + (FBM_MAX - 0.5) * 0.15 > 0.24 {
-                    bare = smoothstep(0.24, 0.33, slope + (fbm(wp.xz * 0.3, 0.3) - 0.5) * 0.1 + (fbm(wp.xz * 0.9, 0.9) - 0.5) * 0.05);
-                }
-                var rk = 0.0;
-                if slope + (FBM_MAX - 0.5) * 0.42 > 0.31 {
-                    rk = smoothstep(0.31, 0.5, slope + (fbm(wp.xz * 0.08, 0.08) - 0.5) * 0.3 + (fbm(wp.xz * 0.6, 0.6) - 0.5) * 0.12);
-                }
-                let tilt_k = smoothstep(0.2, 0.42, slope);
-                // Дороги и тропы — по карте дорог (level/roads.rs), прямо по рельефу: ничего поверх
-                // земли не лежит, поэтому нечему мерцать и нечему проступать сквозь дорогу.
-                let rd = road_at(wp.xz);
-                var road_step = 0.0;
-@if(SURF_SCREEN) {
-                road_step = abs(road_at(wp.xz + wp_dx.xz).x - rd.x) + abs(road_at(wp.xz + wp_dy.xz).x - rd.x);
-} @else {
-                road_step = fwidth(rd.x);
-}
-                let raa = max(road_step * 1.5, 0.05);
-                var on_road = 0.0;
-                var verge = 0.0;
-                // Рвань кромки сдвигает край дороги не больше чем на 0,23 м.
-                if rd.x - 0.23 < max(raa, 0.8) {
-                    // Мелкая рвань кромки: комья, осыпавшаяся земля, пучки на самом краю.
-                    let fray = (fbm(wp.xz * 2.3 + vec2<f32>(3.7, 1.1), 2.3) - 0.5) * 0.34 + (fbm(wp.xz * 7.0 + vec2<f32>(0.4, 8.2), 7.0) - 0.5) * 0.12;
-                    let rsd = rd.x + fray;
-                    on_road = 1.0 - smoothstep(-raa, raa, rsd);
-                    // Обочина: в полуметре от края трава вытоптана, сквозь неё видна пыльная земля.
-                    verge = (1.0 - smoothstep(0.0, 0.8, rsd)) * (1.0 - on_road);
-                }
-                // Галька лежит только на пологом берегу: у подножия обрыва в воду уходит сама скала
-                // (галька снята сверху и на крутом тянулась вдоль склона серой рябой полосой).
-                var beach = 0.0;
-                if wp.y < SEA_Y + 2.2 {
-                    let shore = 1.0 - smoothstep(SEA_Y + 0.4, SEA_Y + 1.8, wp.y + (fbm(wp.xz * 0.3, 0.3) - 0.5) * 0.8);
-                    beach = shore * (1.0 - smoothstep(0.3, 0.5, slope));
-                }
-                // Морское дно: доли скалы и песка, остальное — галька.
+                let plan = ground_plan(wp, n);
+                got = read_ground(plan, inv_top, inv_side, wp, n, relief);
+                // Доли слоёв — из сжатых масок.
+                let m_a = unpack4x8unorm(plan.a);
+                let m_b = unpack4x8unorm(plan.b);
+                let m_c = unpack4x8unorm(plan.c);
+                let bare = m_a.x;
+                let rk = m_a.y;
+                let on_road = m_a.z;
+                let verge = m_a.w;
+                let beach = m_b.x;
+                let under = m_b.y;
+                let sb = m_b.zw;
+                let dry = m_c.x;
+                let scree = m_c.y;
+                let cart = m_c.z;
+                let grav = m_c.w;
+                let rd = unpack2x16float(plan.road);
+                let path_k = 1.0 - cart;
                 let sea_depth = SEA_Y - wp.y;
-                let under = smoothstep(0.1, 0.9, sea_depth);
-                var sb = vec2<f32>(0.0);
-                if under > 0.0 {
-                    sb = seabed_mix(wp.xz, sea_depth, slope);
-                }
-
-                // Сколько чего видно: дорога лежит поверх земли и скалы, галька — поверх дороги,
-                // дно — поверх всего; скала — поверх осыпи, осыпь — поверх травы и сухой почвы.
                 let dry_land = (1.0 - beach) * (1.0 - under);
                 let road_w = on_road * dry_land;
                 let open_w = (1.0 - on_road) * dry_land;
@@ -1792,52 +2242,15 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 let turf_w = (1.0 - bare) * (1.0 - rk) * open_w;
                 let sea_rock_w = sb.x * under;
                 let sea_soft_w = (1.0 - sb.x) * under;
-
-                var dry = 0.0;
-                if turf_w > 0.0 {
-                    dry = smoothstep(0.5, 0.78, fbm(wp.xz * 0.045, 0.045) + fbm(wp.xz * 0.4, 0.4) * 0.25);
-                }
-                // Осыпь: голая земля вперемешку с щебнем, пятнами. На крутом вместо неё — каменистый
-                // грунт (`stony`).
-                var scree = 0.0;
-                if bare_w > 0.0 && tilt_k < 1.0 {
-                    scree = smoothstep(0.42, 0.62, fbm(wp.xz * 0.55 + vec2<f32>(7.3, 1.9), 0.55)) * 0.75;
-                }
-                // Тележная дорога или тропа; подсыпка: ямы и топкие места жители засыпали щебнем,
-                // кто как — пятнами.
-                let cart = smoothstep(0.75, 0.95, rd.z);
-                let path_k = 1.0 - cart;
-                var grav = 0.0;
-                if road_w > 0.0 {
-                    grav = smoothstep(0.35, 0.75, rd.w + (fbm(wp.xz * 1.1 + vec2<f32>(6.1, 0.7), 1.1) - 0.5) * 0.5);
-                }
-
-                // Фото видимых слоёв. Номера слоёв почвы и гальки — L_SOIL и L_GRAVEL из
-                // surface_layers.rs.
-                var grass_p: vec4<u32>;
-                if turf_w > 0.0 || verge_w > 0.0 {
-                    grass_p = photo_pack(photo_top(top, inv_top, wp, wp_dx, wp_dy, n, relief));
-                }
-                var soil_p: vec4<u32>;
-                if dry > 0.0 || verge_w > 0.0 || (bare_w > 0.0 && tilt_k < 1.0) || (road_w > 0.0 && path_k > 0.0) {
-                    soil_p = photo_pack(photo_top(8, 1.0 / 3.5, wp + vec3<f32>(17.0, 0.0, 5.0), wp_dx, wp_dy, n, relief));
-                }
-                var gravel_p: vec4<u32>;
-                if scree > 0.0 || grav > 0.0 || beach > 0.0 || sea_soft_w * (1.0 - sb.y) > 0.0 {
-                    gravel_p = photo_pack(photo_top(18, 0.5, wp, wp_dx, wp_dy, n, relief));
-                }
-                var rock: Photo;
-                if rock_w > 0.0 || sea_rock_w > 0.0 || (bare_w > 0.0 && tilt_k > 0.0) {
-                    rock = photo_triplanar(side, side, inv_side, inv_side, wp, wp_dx, wp_dy, n, relief, 0.5);
-                }
+                let rock = ground_layer(got.rock, got.rough, G_ROCK);
 
                 // Слои распаковываем там, где они смешиваются, в каждом ветвлении заново: в полном
                 // виде они не лежат в регистрах, пока считаются скала и дорога.
                 var soil_c = vec3<f32>(0.0);
                 ph.n = n;
                 if turf_w > 0.0 || verge_w > 0.0 {
-                    let grass = photo_unpack(grass_p);
-                    let soil = photo_unpack(soil_p);
+                    let grass = ground_layer(got.grass, got.rough, G_GRASS);
+                    let soil = ground_layer(got.soil, got.rough, G_SOIL);
                     let g_col = retint(grass.albedo, mean, base_a, tint) * mix(vec3<f32>(1.0), vec3<f32>(1.05, 1.02, 0.9), smoothstep(0.4, 0.85, fbm(wp.xz * 0.02, 0.02))) * mix(vec3<f32>(0.215, 0.185, 0.36), vec3<f32>(0.42, 0.42, 0.68), carpet);
                     // Сухая почва под травой — тёмная, с прозеленью: светлая соломенная земля спорила
                     // с зелёной травой и пересвечивала кадр.
@@ -1870,8 +2283,8 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 let peb_gap = 1.0 - smoothstep(0.02, 0.14, peb.y - peb.x);
 
                 if bare_w > 0.0 {
-                    let soil = photo_unpack(soil_p);
-                    let gravel = photo_unpack(gravel_p);
+                    let soil = ground_layer(got.soil, got.rough, G_SOIL);
+                    let gravel = ground_layer(got.gravel, got.rough, G_GRAVEL);
                     let bare_c = mix(mix(vec3<f32>(dot(soil.albedo, vec3<f32>(0.3, 0.6, 0.1))), soil.albedo, 0.45) * vec3<f32>(0.33, 0.32, 0.3), gravel.albedo * vec3<f32>(0.5, 0.5, 0.49), scree);
                     // На крутом проекция сверху растягивает рисунок земли полосами вдоль склона. Там
                     // рисунок берём со скалы (она снята с трёх сторон и не тянется): выходит плотный
@@ -1956,10 +2369,9 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                         // (40 и 130 м), а на горных склонах камень темнее, чем у моря.
                         let mk = smoothstep(40.0, 160.0, dist);
                         if mk > 0.01 {
-                            let ma = photo_triplanar(side, side, 1.0 / 40.0, 1.0 / 40.0, wp, wp_dx, wp_dy, n, 0.0, 1.0);
-                            let mb = photo_triplanar(side, side, 1.0 / 130.0, 1.0 / 130.0, wp.zyx + vec3<f32>(51.0, 0.0, 17.0), wp_dx.zyx, wp_dy.zyx, n.zyx, 0.0, 1.0);
+                            let big = ground_big(9, 1.0 / 40.0, 1.0 / 130.0, vec2<f32>(51.0, 17.0), wp, n);
                             let lw = vec3<f32>(0.3, 0.59, 0.11);
-                            let ml = sqrt(dot(ma.albedo, lw) * dot(mb.albedo, lw)) / max(dot(surfaces[sidx].photo_mean_b.rgb, lw), 0.02);
+                            let ml = sqrt(dot(big.a, lw) * dot(big.b, lw)) / max(dot(surfaces[sidx].photo_mean_b.rgb, lw), 0.02);
                             rock_cc *= mix(1.0, clamp(ml, 0.5, 1.6), mk * 0.85);
                         }
                         rock_cc *= mix(1.0, 0.8, smoothstep(110.0, 260.0, wp.y));
@@ -1990,13 +2402,9 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                     ph.albedo = mix(ph.albedo, mix(ph.albedo, soil_c * 1.15, 0.55), verge * 0.65);
                 }
                 if road_w > 0.0 {
-                    // Фото утоптанной земли (Ground109, слой L_EARTH = 6); рельеф — только на самой дороге.
-                    let gate0 = pom_gate;
-                    pom_gate = gate0 * (1.0 - smoothstep(-0.2, 0.6, rd.x));
-                    let dirt = photo_top(6, 1.0 / 3.0, wp + vec3<f32>(5.0, 0.0, 11.0), wp_dx, wp_dy, n, relief);
-                    pom_gate = gate0;
-                    let soil = photo_unpack(soil_p);
-                    let gravel = photo_unpack(gravel_p);
+                    let dirt = ground_layer(got.dirt, got.rough, G_DIRT);
+                    let soil = ground_layer(got.soil, got.rough, G_SOIL);
+                    let gravel = ground_layer(got.gravel, got.rough, G_GRAVEL);
                     // Колеи: две полосы, укатанные колёсами, — светлее и глаже; ось и края — с сором
                     // и сухой травой, темнее. Колея местами сходит на нет (там чаще ходят пешком).
                     var rut = 0.0;
@@ -2027,7 +2435,7 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                     ph.rough = mix(ph.rough, mix(mix(dirt.rough, gravel.rough, grav), 0.86, rut * 0.5), on_road);
                 }
                 if beach > 0.0 {
-                    let gravel = photo_unpack(gravel_p);
+                    let gravel = ground_layer(got.gravel, got.rough, G_GRAVEL);
                     ph.albedo = mix(ph.albedo, gravel.albedo, beach);
                     ph.n = normalize(mix(ph.n, gravel.n, beach));
                     ph.rough = mix(ph.rough, gravel.rough * 0.7, beach);
@@ -2043,7 +2451,7 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
                 if under > 0.0 {
                     let grain = fbm(wp.xz * 11.0 + vec2<f32>(wp.y, 3.0), 11.0);
                     // Галька в зеленоватом налёте.
-                    let gravel = photo_unpack(gravel_p);
+                    let gravel = ground_layer(got.gravel, got.rough, G_GRAVEL);
                     var sea_c = gravel.albedo * vec3<f32>(0.74, 0.78, 0.64);
                     var sea_n = gravel.n;
                     var sea_r = gravel.rough * 0.8;
@@ -2136,33 +2544,22 @@ fn surface_body(in: VertexOutput, pbr: PbrInput) -> SurfaceOut {
 }
 @if(!SURF_SPLIT || SURF_FAR1 || SURF_FAR2) {
             if surface.far.x > 0.5 {
-                // Горы: альпийские луга выше леса, серая скала, снег, бор вдали. Вблизи —
-                // фото снега и сланца (слои snow, alprock в surface_layers.rs), вдали — их средний цвет.
-                var snow_s: Photo;
-                var rock_s: Photo;
+                // Горы: альпийские луга выше леса, серая скала, снег, бор вдали. Вблизи — фото снега и
+                // сланца (слои snow, alprock в surface_layers.rs), вдали — их средний цвет.
+                var snow_s = Photo(vec3<f32>(0.566, 0.573, 0.576), n, 0.7);
+                var rock_s = Photo(vec3<f32>(0.078, 0.073, 0.062), n, 0.9);
                 // Крупный рисунок скалы — в двух масштабах (60 и 170 м, со сдвигом), чтобы на
                 // склонах не проступал повтор одного фото пятнами.
-                let macro_a = photo_triplanar(40, 40, 1.0 / 60.0, 1.0 / 60.0, wp, wp_dx, wp_dy, n, 0.0, 1.0);
-                let macro_b = photo_triplanar(40, 40, 1.0 / 170.0, 1.0 / 170.0, wp.zyx + vec3<f32>(37.0, 0.0, 91.0), wp_dx.zyx, wp_dy.zyx, n.zyx, 0.0, 1.0);
-                var macro_s = macro_a;
-                macro_s.albedo = sqrt(macro_a.albedo * macro_b.albedo);
-                macro_s.n = normalize(macro_a.n + macro_b.n.zyx);
-                snow_s.albedo = vec3<f32>(0.566, 0.573, 0.576);
-                snow_s.n = n;
-                snow_s.rough = 0.7;
-                rock_s.albedo = vec3<f32>(0.078, 0.073, 0.062);
-                rock_s.n = n;
-                rock_s.rough = 0.9;
+                let big = ground_big(40, 1.0 / 60.0, 1.0 / 170.0, vec2<f32>(37.0, 91.0), wp, n);
 @if(!SURF_SPLIT || SURF_FAR1) {
-                // Снег и сланец бывают только на высоте (`far_alpine`): ниже их фото не читаем.
                 if surface.far.x < 1.5 && wp.y > SNOW_MIN_Y {
-                    snow_s = photo_top(39, 1.0 / 3.0, wp, wp_dx, wp_dy, n, relief);
+                    snow_s = ground_layer(got.snow, got.rough, G_SNOW);
                 }
                 if surface.far.x < 1.5 && wp.y > SLATE_MIN_Y {
-                    rock_s = photo_triplanar(40, 40, 1.0 / 5.0, 1.0 / 5.0, wp, wp_dx, wp_dy, n, relief, 0.5);
+                    rock_s = ground_layer(got.slate, got.rough, G_SLATE);
                 }
 }
-                far_alpine(&ph, wp, n, far_forest, snow_s, rock_s, macro_s);
+                far_alpine(&ph, wp, n, far_forest, snow_s, rock_s, sqrt(big.a * big.b));
             }
 }
             color = ph.albedo;
