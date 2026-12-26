@@ -1,4 +1,4 @@
-//! Участки травы и водорослей вокруг камеры: каких не хватает и какие уже далеко. Сами участки строят
+//! Участки травы, водорослей и горного леса вокруг камеры: каких не хватает и какие уже далеко. Сами участки строят
 //! фоновые потоки.
 //!
 //! Раньше их строил сам кадр, по три раз в 0,2 с, и три участка занимали до 40 мс: на бегу по степи игра
@@ -21,13 +21,12 @@ pub struct Area {
     pub radius: f32,
     /// Докуда они густые.
     pub dense: f32,
+    /// Сколько участков строится сразу при 60 кадрах в секунду (кадр длиннее — больше).
+    pub at_once: f32,
 }
 
 /// Насколько дальше границы густоты участок перестраивается, м: на самой границе он не меняется туда-сюда.
 const SLACK: f32 = 6.0;
-
-/// Сколько участков строится сразу при 60 кадрах в секунду (кадр длиннее — больше).
-const AT_ONCE: f32 = 3.0;
 
 impl Area {
     fn distance(&self, k: Key, eye: Vec2) -> f32 {
@@ -40,20 +39,23 @@ impl Area {
     }
 }
 
-/// Участки одного вида растений.
-#[derive(Default)]
-pub struct Patches {
+/// Участки одного вида растений; `T` — то, что фоновый поток строит для участка.
+pub struct Patches<T> {
     /// Что стоит: сущность (нет — здесь ничего не растёт) и густой ли участок.
     standing: HashMap<Key, (Option<Entity>, bool)>,
-    building: Vec<(Key, bool, Task<Option<Mesh>>)>,
+    building: Vec<(Key, bool, Task<Option<T>>)>,
 }
 
-impl Patches {
-    /// Раз в кадр: готовые участки — на место, дальние — убрать, недостающие — в работу. `eye` — над какой
-    /// точкой земли камера (`None` — участки не нужны), `seconds` — сколько длился кадр, `build` строит
-    /// участок по номеру и густоте.
+impl<T> Default for Patches<T> {
+    fn default() -> Self {
+        Self { standing: HashMap::new(), building: Vec::new() }
+    }
+}
+
+impl Patches<Mesh> {
+    /// [`Patches::follow`], когда участок — один меш без тени.
     #[allow(clippy::too_many_arguments)]
-    pub fn follow<M: Material>(
+    pub fn follow_meshes<M: Material>(
         &mut self,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
@@ -63,10 +65,28 @@ impl Patches {
         seconds: f32,
         build: impl Fn(Key, bool) -> Option<Mesh> + Clone + Send + 'static,
     ) {
+        self.follow(commands, area, eye, seconds, build, |commands, mesh| {
+            commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone()), Transform::IDENTITY, NotShadowCaster)).id()
+        });
+    }
+}
+
+impl<T: Send + 'static> Patches<T> {
+    /// Раз в кадр: готовые участки — на место, дальние — убрать, недостающие — в работу. `eye` — над какой
+    /// точкой земли камера (`None` — участки не нужны), `seconds` — сколько длился кадр, `build` строит
+    /// участок по номеру и густоте, `place` ставит готовый.
+    pub fn follow(
+        &mut self,
+        commands: &mut Commands,
+        area: &Area,
+        eye: Option<Vec2>,
+        seconds: f32,
+        build: impl Fn(Key, bool) -> Option<T> + Clone + Send + 'static,
+        mut place: impl FnMut(&mut Commands, T) -> Entity,
+    ) {
         let near = |k: Key| eye.is_some_and(|eye| area.keeps(k, eye));
         for (k, dense, task) in self.building.extract_if(.., |b| b.2.is_finished()) {
-            let mesh = block_on(task).filter(|_| near(k));
-            let new = mesh.map(|m| commands.spawn((Mesh3d(meshes.add(m)), MeshMaterial3d(material.clone()), Transform::IDENTITY, NotShadowCaster)).id());
+            let new = block_on(task).filter(|_| near(k)).map(|built| place(commands, built));
             // Прежний участок уходит в том же кадре, в каком встаёт новый: голой земли между ними нет.
             if let Some((Some(old), _)) = self.standing.insert(k, (new, dense)) {
                 commands.entity(old).despawn();
@@ -80,7 +100,7 @@ impl Patches {
             stays
         });
         let Some(eye) = eye else { return };
-        let room = (AT_ONCE * (seconds * 60.0).clamp(1.0, 12.0)) as usize;
+        let room = (area.at_once * (seconds * 60.0).clamp(1.0, 12.0)) as usize;
         for (k, dense) in self.missing(area, eye).into_iter().take(room.saturating_sub(self.building.len())) {
             let build = build.clone();
             self.building.push((k, dense, AsyncComputeTaskPool::get().spawn(async move { build(k, dense) })));
@@ -114,14 +134,14 @@ impl Patches {
 mod tests {
     use super::*;
 
-    const AREA: Area = Area { side: 16.0, radius: 72.0, dense: 30.0 };
+    const AREA: Area = Area { side: 16.0, radius: 72.0, dense: 30.0, at_once: 3.0 };
 
     /// Участки ставит система, как в игре; `Eye` — где камера.
     #[derive(Resource)]
     struct Eye(Option<Vec2>);
 
     #[derive(Resource, Default)]
-    struct Field(Patches);
+    struct Field(Patches<Mesh>);
 
     fn field() -> App {
         let mut app = App::new();
@@ -130,7 +150,7 @@ mod tests {
         app.add_systems(Update, |mut commands: Commands, mut field: ResMut<Field>, mut meshes: ResMut<Assets<Mesh>>, eye: Res<Eye>| {
             // На восточных участках ничего не растёт.
             let build = |k: Key, _: bool| (k.0 < 3).then(|| Mesh::from(Rectangle::new(1.0, 1.0)));
-            field.0.follow(&mut commands, &mut meshes, &Handle::<StandardMaterial>::default(), &AREA, eye.0, 0.0, build);
+            field.0.follow_meshes(&mut commands, &mut meshes, &Handle::<StandardMaterial>::default(), &AREA, eye.0, 0.0, build);
         });
         app
     }
@@ -157,7 +177,7 @@ mod tests {
     #[test]
     fn nearest_patches_come_first() {
         let eye = Vec2::new(-5.0, 130.0);
-        let todo = Patches::default().missing(&AREA, eye);
+        let todo = Patches::<Mesh>::default().missing(&AREA, eye);
         let d: Vec<f32> = todo.iter().map(|t| AREA.distance(t.0, eye)).collect();
         assert!(d.is_sorted() && *d.last().unwrap() <= AREA.radius, "{d:?}");
         assert!(todo.iter().zip(&d).all(|(t, d)| t.1 == (*d < AREA.dense)));

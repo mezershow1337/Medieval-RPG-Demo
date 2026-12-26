@@ -145,12 +145,12 @@ pub fn weed_at(g: Ground, depth: f32, patch: f32, clump: f32, roll: f32) -> Opti
 
 const CHUNK: f32 = 12.0;
 /// До какого расстояния от камеры растут заросли (под водой видно метров на 25).
-const AREA: Area = Area { side: CHUNK, radius: 44.0, dense: 0.0 };
+const AREA: Area = Area { side: CHUNK, radius: 44.0, dense: 0.0, at_once: 3.0 };
 const STEP: f32 = 0.42;
 
 #[derive(Resource, Default)]
 struct Weeds {
-    patches: Patches,
+    patches: Patches<Mesh>,
     material: Option<Handle<SeaLifeMaterial>>,
 }
 
@@ -330,7 +330,7 @@ fn update_weeds(
     // Высоко над морем зарослей всё равно не видно.
     let eye = (cam.y <= WATER_Y + 40.0).then(|| cam.xz());
     let build = |k, _| if chunk_has_sea(k) { weed_chunk(k) } else { None };
-    patches.follow(&mut commands, &mut meshes, material, &AREA, eye, time.delta_secs(), build);
+    patches.follow_meshes(&mut commands, &mut meshes, material, &AREA, eye, time.delta_secs(), build);
 }
 
 #[cfg(test)]

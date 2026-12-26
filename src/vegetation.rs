@@ -682,32 +682,19 @@ fn spawn_plants(
     let trees = models.iter().map(|(k, list)| (*k, list.iter().map(|m| (m.lod0.clone(), m.bark.clone(), m.leaf.clone(), m.height)).collect())).collect();
     let lib = PlantModels { models, rocks, fruit_mats };
     let mut counts: HashMap<PlantKind, usize> = HashMap::new();
-    let mut cells: HashMap<(i32, i32, u8), PlantCell> = HashMap::new();
+    let mut cells: HashMap<(i32, i32, u8), (f32, Vec<Plant>)> = HashMap::new();
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
         let (bucket, reach) = reach_bucket(plant_reach(plant));
         let key = ((plant.pos.x / CELL).floor() as i32, (plant.pos.z / CELL).floor() as i32, bucket);
-        let cell = cells.entry(key).or_insert_with(|| PlantCell {
-            min: Vec2::splat(f32::MAX),
-            max: Vec2::splat(f32::MIN),
-            reach,
-            near_reach: 0.0,
-            plants: Vec::new(),
-            far: Stage::default(),
-            near: Stage::default(),
-        });
-        let xz = plant.pos.xz();
-        cell.min = cell.min.min(xz);
-        cell.max = cell.max.max(xz);
-        cell.near_reach = cell.near_reach.max(plant_near_reach(plant));
-        cell.plants.push(plant.clone());
+        cells.entry(key).or_insert_with(|| (reach, Vec::new())).1.push(plant.clone());
     }
     // Ячейки: растения одной клетки карты с похожей дальностью. Сущности растений есть только
     // у ячеек в пределах своей дальности (`stream_plant_cells`): дальние не перебираются
     // каждый кадр проверками видимости, дальностей LOD и теней солнца и факелов.
     let n_cells = cells.len();
-    for (_, cell) in cells {
-        commands.spawn((Transform::IDENTITY, Visibility::Visible, cell));
+    for (reach, plants) in cells.into_values() {
+        commands.spawn(plant_cell(plants, reach, None));
     }
     debug!("растительность: {n_cells} ячеек по {CELL} м");
     commands.insert_resource(lib);
@@ -771,11 +758,22 @@ struct PlantCell {
     reach: f32,
     /// Докуда видна ближняя ступень хоть одного дерева ячейки (0 — деревьев нет).
     near_reach: f32,
+    /// Докуда рисовать импостеры (`None` — по росту дерева).
+    far_end: Option<f32>,
     plants: Vec<Plant>,
     /// Все растения; у деревьев — дальняя ступень.
     far: Stage,
     /// Ближние ступени деревьев.
     near: Stage,
+}
+
+/// Ячейка с этими растениями: `reach` — ближе скольких метров они уже могут быть видны, `far_end` — докуда
+/// рисовать импостеры деревьев (`None` — по их росту).
+pub fn plant_cell(plants: Vec<Plant>, reach: f32, far_end: Option<f32>) -> impl Bundle {
+    let roots = || plants.iter().map(|p| p.pos.xz());
+    let (min, max) = (roots().fold(Vec2::MAX, Vec2::min), roots().fold(Vec2::MIN, Vec2::max));
+    let near_reach = plants.iter().map(plant_near_reach).fold(0.0, f32::max);
+    (Transform::IDENTITY, Visibility::Visible, PlantCell { min, max, reach, near_reach, far_end, plants, far: default(), near: default() })
 }
 
 /// Одна ступень растений ячейки.
@@ -846,16 +844,20 @@ fn stream_plant_cells(
     let mut budget = PLANTS_PER_FRAME;
     unsettled.retain(|e| cells.get_mut(*e).is_ok_and(|(e, mut cell)| cell.settle(&mut commands, e, &lib, &meshes.herbs, &mut budget)));
     let now = time.elapsed_secs();
-    if now < *next {
-        return;
+    let look = now >= *next;
+    if look {
+        *next = now + 0.25;
     }
-    *next = now + 0.25;
     let Some(cam) = crate::graphics::active_camera(&cameras) else { return };
     // `MRPG_PLANT_CELLS=0` — все растения всегда (сравнить картинку и скорость).
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var("MRPG_PLANT_CELLS").is_ok_and(|v| v == "0"));
     let c = cam.translation().xz();
     for (e, mut cell) in &mut cells {
+        // Новая ячейка очереди не ждёт: лес в горах прибывает по нескольку участков за кадр.
+        if !look && !cell.is_added() {
+            continue;
+        }
         // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка живёт дольше).
         let d = if all { 0.0 } else { (c.clamp(cell.min, cell.max) - c).length() };
         if !cell.look(&mut commands, d) {
@@ -929,7 +931,7 @@ impl PlantCell {
                     stage.entities.push(h.id());
                     continue;
                 }
-                spawn_plant_parts(commands, lib, plant, None, parts, &mut |p| stage.entities.push(p));
+                spawn_plant(commands, lib, plant, self.far_end, parts, &mut |p| stage.entities.push(p));
             }
             stage.done = end;
             if stage.entities.len() > made {
@@ -1024,7 +1026,7 @@ fn dress_plant_slots(mut commands: Commands, plants: Option<Res<PlantMeshes>>, s
     }
 }
 
-/// Модели растений, готовые к расстановке (их же берёт лес вокруг игрока в горах).
+/// Модели растений, готовые к расстановке.
 #[derive(Resource)]
 pub struct PlantModels {
     models: HashMap<PlantKind, Vec<TreeModel>>,
@@ -1032,22 +1034,17 @@ pub struct PlantModels {
     fruit_mats: VineFruitMaterials,
 }
 
-/// Ставит одно растение (сущности — по LOD). `far_end` — докуда рисовать импостер (по
-/// умолчанию — по росту растения); `out` получает каждую созданную сущность.
-pub fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, out: &mut dyn FnMut(Entity)) {
-    spawn_plant_parts(commands, lib, plant, far_end, PlantParts::All, out);
-}
-
-/// Какие ступени дерева ставить: все, только ближние (LOD0, LOD1, грозди) или только дальнюю
-/// (импостер). Камни — целиком в дальней.
+/// Какие ступени дерева ставить: ближние (LOD0, LOD1, грозди) или дальнюю (импостер). Камни — целиком в
+/// дальней.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PlantParts {
-    All,
     Near,
     Far,
 }
 
-fn spawn_plant_parts(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, parts: PlantParts, out: &mut dyn FnMut(Entity)) {
+/// Ставит ступень одного растения. `far_end` — докуда рисовать импостер (по умолчанию — по росту растения);
+/// `out` получает каждую созданную сущность.
+fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, parts: PlantParts, out: &mut dyn FnMut(Entity)) {
     if plant.kind == PlantKind::Rock {
         if parts == PlantParts::Near {
             return;
@@ -1093,10 +1090,8 @@ fn spawn_plant_parts(commands: &mut Commands, lib: &PlantModels, plant: &Plant, 
     let near = VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false };
     let mid = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
     let far = VisibilityRange { start_margin: d1..d1 + 15.0, end_margin: d2..d2 + 30.0, use_aabb: false };
-    if parts != PlantParts::Near {
-        spawn_plant_far(commands, m, t, far, out);
-    }
     if parts == PlantParts::Far {
+        spawn_plant_far(commands, m, t, far, out);
         return;
     }
     out(commands.spawn((Mesh3d(m.lod0.0.clone()), MeshMaterial3d(m.bark.clone()), t, near.clone())).id());
@@ -1166,11 +1161,11 @@ fn update_wind(clock: Option<Res<crate::world_clock::WorldClock>>, wind: Option<
 /// Сторона участка травы, м.
 const GRASS_CHUNK: f32 = 16.0;
 /// До какого расстояния от камеры растёт трава и докуда она густая.
-const GRASS: Area = Area { side: GRASS_CHUNK, radius: 72.0, dense: 30.0 };
+const GRASS: Area = Area { side: GRASS_CHUNK, radius: 72.0, dense: 30.0, at_once: 3.0 };
 
 #[derive(Resource, Default)]
 struct Grass {
-    patches: Patches,
+    patches: Patches<Mesh>,
     material: Option<Handle<FoliageMaterial>>,
 }
 
@@ -1226,7 +1221,7 @@ fn update_grass(
     });
     let level = colliders.clone();
     let build = move |k, dense| grass_chunk(k, dense, &level);
-    patches.follow(&mut commands, &mut meshes, material, &GRASS, Some(cam.translation().xz()), time.delta_secs(), build);
+    patches.follow_meshes(&mut commands, &mut meshes, material, &GRASS, Some(cam.translation().xz()), time.delta_secs(), build);
 }
 
 fn hash2(x: i32, z: i32, s: u32) -> f32 {
@@ -1491,7 +1486,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(PlantModels { models: HashMap::from([(PlantKind::Fir, vec![tree])]), rocks: Vec::new(), fruit_mats });
         app.insert_resource(PlantMeshes { herbs, trees: HashMap::new() }).init_resource::<Time>().add_systems(Update, stream_plant_cells);
-        app.world_mut().spawn(PlantCell { min: Vec2::ZERO, max: Vec2::ZERO, reach, near_reach, plants, far: default(), near: default() });
+        app.world_mut().spawn(plant_cell(plants, reach, None));
         let eye = app.world_mut().spawn((Camera3d::default(), Camera::default(), GlobalTransform::default())).id();
         // Издали у дерева одна сущность, вблизи — ещё четыре; трав 200, деревьев 400.
         let (far, near) = (600, 1600);
