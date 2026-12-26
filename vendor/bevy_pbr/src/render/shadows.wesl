@@ -50,6 +50,10 @@ fn fetch_point_shadow(
     // If soft shadows are enabled, use the PCSS path. Cubemaps assume a
     // left-handed coordinate space, so we have to flip the z-axis when
     // sampling.
+    // Medieval RPG patch: `soft_shadow_size` is always zero without the `experimental_pbr_pcss`
+    // feature, so the branch is left out here and below. It was never taken, but its 6.5 KB lay in the
+    // middle of every lit shader, and the GPU's instruction cache holds 32 KB.
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_cubemap_pcss(
             frag_ls * flip_z,
@@ -111,6 +115,7 @@ fn fetch_spot_shadow(
 
     // If soft shadows are enabled, use the PCSS path.
     let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
             shadow_uv,
@@ -199,6 +204,7 @@ fn sample_directional_cascade(
     let texel_size = (*cascade).texel_size;
 
     // If soft shadows are enabled, use the PCSS path.
+    @if(PCSS_SAMPLERS_AVAILABLE)
     if ((*light).soft_shadow_size > 0.0) {
         return sample_shadow_map_pcss(
             light_local.xy,
@@ -231,38 +237,34 @@ fn fetch_directional_shadow(
     // Medieval RPG patch: the cascade is sampled inside the loop that looks for it. There its index
     // is the same for every pixel of the wave, and the matrix and the bounds are read once for all of
     // them. After the loop the index differed from pixel to pixel as far as the GPU could tell, and
-    // each pixel made five buffer reads of its own.
-    var shadow = 1.0;
+    // each pixel made five buffer reads of its own. The blend with the next cascade is the next turn
+    // of the same loop, so the sampling code is there once and not twice.
+    var shadow = 0.0;
+    // The part of the shadow that the cascades so far leave to the next ones.
+    var left = 1.0;
     for (var i: u32 = 0u; i < (*light).num_cascades; i = i + 1u) {
         let this_far_bound = (*light).cascades[i].far_bound;
         if (-view_z < this_far_bound) {
-            shadow = sample_directional_cascade(
+            var part = left;
+            // Blend with the next cascade, if there is one.
+            if (i + 1u < (*light).num_cascades) {
+                let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
+                part *= 1.0 - clamp((-view_z - next_near_bound) / (this_far_bound - next_near_bound), 0.0, 1.0);
+            }
+            shadow += part * sample_directional_cascade(
                 light_id,
                 i,
                 frag_position,
                 surface_normal,
                 frag_coord_xy,
             );
-
-            // Blend with the next cascade, if there is one.
-            let next_cascade_index = i + 1u;
-            if (next_cascade_index < (*light).num_cascades) {
-                let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
-                if (-view_z >= next_near_bound) {
-                    let next_shadow = sample_directional_cascade(
-                        light_id,
-                        next_cascade_index,
-                        frag_position,
-                        surface_normal,
-                        frag_coord_xy,
-                    );
-                    shadow = mix(shadow, next_shadow, (-view_z - next_near_bound) / (this_far_bound - next_near_bound));
-                }
+            left -= part;
+            if (left <= 0.0) {
+                break;
             }
-            break;
         }
     }
-    return shadow;
+    return shadow + left;
 }
 
 fn cascade_debug_visualization(

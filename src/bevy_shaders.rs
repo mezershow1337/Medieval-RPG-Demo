@@ -92,7 +92,9 @@ pub fn draws_vignette() -> bool {
 pub struct BevyShadersPlugin;
 
 impl Plugin for BevyShadersPlugin {
-    fn build(&self, _app: &mut App) {}
+    fn build(&self, app: &mut App) {
+        app.add_observer(no_spot_lights);
+    }
 
     // В `finish`: шейдеры Bevy к этому времени уже вшиты, а конвейеры ещё не собирались.
     fn finish(&self, app: &mut App) {
@@ -113,6 +115,12 @@ impl Plugin for BevyShadersPlugin {
             }
         }
     }
+}
+
+/// Прожекторов в игре нет, и расчёт их света в шейдеры не входит (`SPOT_LIGHTS` в `pbr_functions.wesl`
+/// из `vendor/bevy_pbr`). Если прожектор появится, он молча не светил бы.
+fn no_spot_lights(event: On<Add<SpotLight>>) {
+    error!("Прожектор {} не светит: включите в шейдерах `SPOT_LIGHTS` (vendor/bevy_pbr/src/render/pbr_functions.wesl)", event.entity);
 }
 
 /// Текст шейдера, вшитого в программу.
@@ -250,7 +258,11 @@ const LIGHTING_EDITS: &[(&str, &str)] = &[
         var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
 
         var shadow: f32 = 1.0;
-        if (any(light_contrib != vec3<f32>(0.0)) && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+        var mrpg_shaded = any(light_contrib != vec3<f32>(0.0));
+        // Эту же тень берёт свечение дымки (`fog_shadow`).
+        @if(FOG_SHADOW_FROM_LIGHT && DISTANCE_FOG)
+        mrpg_shaded = mrpg_shaded || (i == 0u && fog_needs_shadow(in.world_position.xyz, view_bindings::lights.directional_lights[i].direction_to_light));
+        if (mrpg_shaded && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {",
     ),
     (

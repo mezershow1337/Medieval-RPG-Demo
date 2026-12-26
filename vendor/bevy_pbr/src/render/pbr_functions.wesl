@@ -514,6 +514,9 @@ fn apply_pbr_lighting(
     }
 
     // Spot lights (direct)
+    // Medieval RPG patch: the game has none (`no_spot_lights` in `src/bevy_shaders.rs` watches for
+    // it), and the loop that never ran took 2 KB of every lit shader.
+    @if(SPOT_LIGHTS)
     for (var i: u32 = clusterable_object_index_ranges.first_spot_light_index_offset;
             i < clusterable_object_index_ranges.first_rect_light_index_offset;
             i = i + 1u) {
@@ -602,6 +605,11 @@ fn apply_pbr_lighting(
                 && (view_bindings::lights.directional_lights[i].flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
             shadow = shadows::fetch_directional_shadow(i, in.world_position, in.world_normal, view_z, in.frag_coord.xy);
             shadow *= in.directional_shadow_factor;
+        }
+
+        @if(FOG_SHADOW_FROM_LIGHT)
+        if i == 0u {
+            fog_shadow = shadow;
         }
 
         @if(CONTACT_SHADOWS && DEPTH_PREPASS)
@@ -862,6 +870,21 @@ fn apply_pbr_lighting(
     return output_color;
 }
 
+// Medieval RPG patch: the shadow of the first directional light, as the light loop of
+// `apply_pbr_lighting` has read it. A shader that lights all of its pixels sets
+// `FOG_SHADOW_FROM_LIGHT`, and the glow of the fog takes the shadow from here: reading it again cost
+// a second copy of the sampling code in every such shader.
+@if(FOG_SHADOW_FROM_LIGHT)
+var<private> fog_shadow: f32 = 1.0;
+
+// Whether the glow of the fog at this point depends on the shadow (the conditions of `apply_fog`).
+@if(FOG_SHADOW_FROM_LIGHT && DISTANCE_FOG)
+fn fog_needs_shadow(world_position: vec3<f32>, direction_to_light: vec3<f32>) -> bool {
+    let view_to_world = world_position - view_bindings::view.world_position.xyz;
+    let clear = view_bindings::fog.mode == mesh_view_types::FOG_MODE_LINEAR && length(view_to_world) <= view_bindings::fog.be.x;
+    return !clear && view_bindings::fog.directional_light_color.a > 0.0 && dot(view_to_world, direction_to_light) > 0.0;
+}
+
 @if(DISTANCE_FOG)
 fn apply_fog(
     fog_params: mesh_view_types::Fog,
@@ -911,6 +934,11 @@ fn apply_fog(
             // Medieval RPG patch: where there is no glow (looking away from the light) there is
             // nothing to attenuate.
             var shadow: f32 = 1.0;
+            @if(FOG_SHADOW_FROM_LIGHT)
+            if i == 0u {
+                shadow = fog_shadow;
+            }
+            @if(!FOG_SHADOW_FROM_LIGHT)
             if (any(scattering_contribution > vec3<f32>(0.0)) && (light.flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
                 shadow = shadows::fetch_directional_shadow(i, fragment_world_position_vec4, view_direction_normal, view_z, frag_coord_xy);
             }

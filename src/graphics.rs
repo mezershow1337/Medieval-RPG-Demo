@@ -619,6 +619,10 @@ impl SurfaceKey {
         let mut defs = vec!["SURF_SPLIT".into(), kind.into()];
         if self.far {
             defs.push("SURF_FARX".into());
+        } else {
+            // Светом Bevy освещена каждая точка такой поверхности, и тень солнца для свечения дымки
+            // уже прочитана: вторая выборка в шейдере не нужна.
+            defs.push("FOG_SHADOW_FROM_LIGHT".into());
         }
         if self.far_draw == FarDraw::Screen {
             defs.push("SURF_SCREEN".into());
