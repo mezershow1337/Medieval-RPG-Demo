@@ -272,11 +272,16 @@ fn ripples(p: vec2<f32>, t: f32) -> vec2<f32> {
     let b = vec2<f32>(q.x * 1.5, q.y * 3.9) - vec2<f32>(t * 0.27, -t * 0.4);
     // Третья, мелкая октава: без неё вода у ног гладкая, как масло.
     let d = vec2<f32>(q.x * 3.6, q.y * 8.5) + vec2<f32>(t * 0.5, t * 0.75);
-    let h0 = vnoise(a) + vnoise(b) * 0.5 + vnoise(d) * 0.2;
-    let hx = vnoise(a + vec2<f32>(e * 0.375, 0.0)) + vnoise(b + vec2<f32>(e * 0.94, 0.0)) * 0.5 + vnoise(d + vec2<f32>(e * 2.25, 0.0)) * 0.2;
-    let hz = vnoise(a + vec2<f32>(0.0, e * 1.06)) + vnoise(b + vec2<f32>(0.0, e * 2.44)) * 0.5 + vnoise(d + vec2<f32>(0.0, e * 5.3)) * 0.2;
-    let g = vec2<f32>(hx - h0, hz - h0) / e;
+    // Октавы по одной: все девять значений шума разом занимали семьдесят регистров, и видеокарта вела вдвое
+    // меньше точек воды сразу.
+    let g = (ripple_slope(a, e * 0.375, e * 1.06) + ripple_slope(b, e * 0.94, e * 2.44) * 0.5 + ripple_slope(d, e * 2.25, e * 5.3) * 0.2) / e;
     return c * g.x + w * g.y;
+}
+
+// Насколько одна октава ряби выше в шаге по x и по z.
+fn ripple_slope(p: vec2<f32>, x: f32, z: f32) -> vec2<f32> {
+    let h = vnoise(p);
+    return vec2<f32>(vnoise(p + vec2<f32>(x, 0.0)) - h, vnoise(p + vec2<f32>(0.0, z)) - h);
 }
 
 // Поглощение света в воде, 1/м (красный — сильнее всего): вода Понта зеленовато-синяя.
