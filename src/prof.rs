@@ -260,7 +260,8 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ProfLayer {
             }
         });
         if ms >= due && g.next_dump_ms.compare_exchange(due, ms + WINDOW_SECS * 1000, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            dump(ms);
+            // Сводка пишется десятки миллисекунд: в своём потоке она не растягивает спан, который её застал.
+            let _ = std::thread::Builder::new().name("prof".into()).spawn(move || dump(ms));
         }
     }
 }
