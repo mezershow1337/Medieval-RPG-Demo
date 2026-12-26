@@ -4,7 +4,8 @@
 // Днём кучевые облака объёмные. Их рисует отдельный проход (cloud_map.wesl) в карту всего
 // неба — понемногу, полоска за кадр; купол эту карту только читает. Поэтому облака почти
 // ничего не стоят в кадре и не рябят. Пока рисуется новая карта, облака в прежней плывут:
-// купол сдвигает взгляд на тот путь, что ветер прошёл с момента её снимка. На закате и ночью —
+// купол сдвигает взгляд на тот путь, что ветер прошёл с момента её снимка. Готовая карта
+// сменяет прежнюю плавно, поэтому смены не видно. На закате и ночью —
 // прежние облака из sky_common.wesl (закаты не трогаем); между ними плавный переход по
 // высоте солнца.
 
@@ -36,16 +37,47 @@ var<uniform> cloud_dome: CloudDome;
 var mountain_map: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(5)
 var mountain_map_sampler: sampler;
+// Прежняя карта облаков, пока новая её сменяет. origin: xyz — откуда снята, w — время, когда на
+// смену ей пришла новая; drift: xy — сколько ветер унёс облака с её снимка до снимка новой.
+struct CloudBefore {
+    origin: vec4<f32>,
+    drift: vec4<f32>,
+}
+@group(constants::MATERIAL_BIND_GROUP) @binding(6)
+var cloud_map_before: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(7)
+var<uniform> cloud_before: CloudBefore;
+
+// За сколько секунд новая карта сменяет прежнюю (`FADE_SECS` в cloud_map.rs).
+const CLOUD_FADE: f32 = 0.7;
 
 // Высота, на которой сдвиг облаков ветром пересчитывается в сдвиг взгляда (низ облаков —
 // то, что видно с земли).
 const CLOUD_REF_Y: f32 = 1500.0;
 
-// Сколько ветер унёс облака к этому кадру (время шейдеров идёт по кругу в час).
+// Сколько секунд прошло с `then` (время шейдеров идёт по кругу в час).
+fn since(then: f32) -> f32 {
+    let dt = globals.time - then;
+    return select(dt, dt + 3600.0, dt < -1800.0);
+}
+
+// Сколько ветер унёс облака к этому кадру.
 fn cloud_drift() -> vec3<f32> {
-    let dt = globals.time - cloud_dome.wind.z;
-    let d = cloud_dome.drift.xy + cloud_dome.wind.xy * select(dt, dt + 3600.0, dt < -1800.0);
+    let d = cloud_dome.drift.xy + cloud_dome.wind.xy * since(cloud_dome.wind.z);
     return vec3<f32>(d.x, 0.0, d.y);
+}
+
+// Карта в направлении `to` от точки съёмки. Пять отсчётов крестом: мелкое зерно карты (случайный
+// сдвиг шагов луча) сглаживается.
+fn cloud_taps(map: texture_2d<f32>, to: vec3<f32>) -> vec4<f32> {
+    let uv = dome_uv(normalize(to));
+    let px = 0.7 / vec2<f32>(textureDimensions(map));
+    var v = textureSampleLevel(map, cloud_map_sampler, uv, 0.0) * 0.36;
+    v += textureSampleLevel(map, cloud_map_sampler, uv + px, 0.0) * 0.16;
+    v += textureSampleLevel(map, cloud_map_sampler, uv - px, 0.0) * 0.16;
+    v += textureSampleLevel(map, cloud_map_sampler, uv + vec2<f32>(px.x, -px.y), 0.0) * 0.16;
+    v += textureSampleLevel(map, cloud_map_sampler, uv + vec2<f32>(-px.x, px.y), 0.0) * 0.16;
+    return v;
 }
 
 // Объёмные кучевые из карты: rgb — свет облаков (уже умноженный на непрозрачность), a —
@@ -57,14 +89,11 @@ fn volumetric_clouds(dir: vec3<f32>) -> vec4<f32> {
     let cam = view.world_position;
     let t = (CLOUD_REF_Y - cam.y) / max(dir.y, 0.03);
     let p = cam + dir * t + cloud_drift();
-    let uv = dome_uv(normalize(p - cloud_dome.origin.xyz));
-    // Пять отсчётов крестом: мелкое зерно карты (случайный сдвиг шагов луча) сглаживается.
-    let px = 0.7 / vec2<f32>(textureDimensions(cloud_map));
-    var v = textureSampleLevel(cloud_map, cloud_map_sampler, uv, 0.0) * 0.36;
-    v += textureSampleLevel(cloud_map, cloud_map_sampler, uv + px, 0.0) * 0.16;
-    v += textureSampleLevel(cloud_map, cloud_map_sampler, uv - px, 0.0) * 0.16;
-    v += textureSampleLevel(cloud_map, cloud_map_sampler, uv + vec2<f32>(px.x, -px.y), 0.0) * 0.16;
-    v += textureSampleLevel(cloud_map, cloud_map_sampler, uv + vec2<f32>(-px.x, px.y), 0.0) * 0.16;
+    var v = cloud_taps(cloud_map, p - cloud_dome.origin.xyz);
+    let k = since(cloud_before.origin.w) / CLOUD_FADE;
+    if k < 1.0 {
+        v = mix(cloud_taps(cloud_map_before, p + vec3<f32>(cloud_before.drift.x, 0.0, cloud_before.drift.y) - cloud_before.origin.xyz), v, max(k, 0.0));
+    }
     // В карте свет записан с множителем 0,4 (яркие кромки ярче единицы).
     return vec4<f32>(v.rgb * 2.5 * 1.2, v.a);
 }

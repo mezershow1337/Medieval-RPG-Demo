@@ -49,6 +49,11 @@ pub struct SkyMaterial {
     #[texture(4)]
     #[sampler(5)]
     pub mountains: Handle<Image>,
+    /// Прежняя карта облаков: новая сменяет её плавно (`cloud_map.rs`).
+    #[texture(6)]
+    pub clouds_before: Handle<Image>,
+    #[uniform(7)]
+    pub before: crate::cloud_map::CloudBefore,
 }
 
 impl Material for SkyMaterial {

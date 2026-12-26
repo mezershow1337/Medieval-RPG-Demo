@@ -1341,7 +1341,14 @@ fn setup_environment(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, m
     let sun = m.sun.normalize();
     commands.spawn((
         Mesh3d(meshes.add(sky_mesh(SKY_RADIUS))),
-        MeshMaterial3d(skies.add(SkyMaterial { sky: m.sky_uniform(), clouds: images.add(Image::default()), dome: default(), mountains: images.add(Image::default()) })),
+        MeshMaterial3d(skies.add(SkyMaterial {
+            sky: m.sky_uniform(),
+            clouds: images.add(Image::default()),
+            dome: default(),
+            mountains: images.add(Image::default()),
+            clouds_before: images.add(Image::default()),
+            before: default(),
+        })),
         Transform::IDENTITY,
         SkyDome,
         NotShadowCaster,
