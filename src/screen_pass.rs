@@ -163,7 +163,8 @@ fn sharpen_to_screen(
         let new = ctx.render_device().create_bind_group("sharpen to screen", &cache.get_bind_group_layout(&sharpen.layout), &BindGroupEntries::sequential((frame, &sharpen.sampler, binding)));
         *group = Some((buffer, frame.id(), new));
     }
-    let (Some((_, _, group)), Some(screen)) = (group.as_ref(), target.out_texture_color_attachment(Some(LinearRgba::BLACK))) else { return };
+    let (Some((_, _, group)), Some(mut screen)) = (group.as_ref(), target.out_texture_color_attachment(Some(LinearRgba::BLACK))) else { return };
+    screen.ops.load = crate::glow::painted_over();
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

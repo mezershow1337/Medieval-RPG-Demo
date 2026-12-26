@@ -14,7 +14,6 @@ use bevy::camera::RenderTarget;
 use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, ShadowFilteringMethod, VolumetricFog};
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::pbr::ScreenSpaceAmbientOcclusion;
-use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::occlusion_culling::OcclusionCulling;
 use bevy::render::render_resource::TextureFormat;
@@ -514,11 +513,7 @@ fn apply_cameras(
         } else {
             ec.remove::<OcclusionCulling>();
         }
-        if settings.effects >= 1 {
-            ec.insert(Bloom { intensity: if m.day { 0.16 } else { 0.2 }, ..Bloom::NATURAL });
-        } else {
-            ec.remove::<Bloom>();
-        }
+        crate::glow::set(&mut ec, (settings.effects >= 1).then_some(if m.day { 0.16 } else { 0.2 }));
         if settings.effects >= 2 {
             ec.insert(ScreenSpaceAmbientOcclusion::default());
         } else {
