@@ -27,7 +27,10 @@ use bevy_render::{
         },
         *,
     },
-    renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{
+        keep_encoder_open, passes_overlap, RenderAdapter, RenderContext, RenderDevice, RenderQueue,
+        ViewQuery,
+    },
     sync_component::SyncComponentPlugin,
     sync_world::RenderEntity,
     texture::{CachedTexture, TextureCache},
@@ -84,7 +87,9 @@ impl Plugin for ScreenSpaceAmbientOcclusionPlugin {
 
         render_app.add_systems(
             Core3d,
-            ssao.after(Core3dSystems::Prepass)
+            (ssao_occlusion, ssao_denoise)
+                .chain()
+                .after(Core3dSystems::Prepass)
                 .before(Core3dSystems::MainPass),
         );
     }
@@ -181,7 +186,9 @@ impl ScreenSpaceAmbientOcclusionQualityLevel {
     }
 }
 
-fn ssao(
+/// Medieval RPG patch: the pass is split in two. Between them the shadow maps are drawn, while the
+/// occlusion is still being computed ([`passes_overlap`]).
+pub(crate) fn ssao_occlusion(
     view: ViewQuery<(
         &ExtractedCamera,
         &SsaoPipelineId,
@@ -197,7 +204,7 @@ fn ssao(
     let (
         Some(camera_size),
         Some(preprocess_depth_pipeline),
-        Some(spatial_denoise_pipeline),
+        Some(_),
         Some(ssao_pipeline),
     ) = (
         camera.physical_viewport_size,
@@ -208,6 +215,9 @@ fn ssao(
     else {
         return;
     };
+
+    // The shadow maps and the second part go into the same encoder.
+    keep_encoder_open(passes_overlap());
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
@@ -251,6 +261,42 @@ fn ssao(
         ssao_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(8), 1);
     }
 
+    command_encoder.pop_debug_group();
+    time_span.end(ctx.command_encoder());
+}
+
+/// The second part of [`ssao_occlusion`].
+pub(crate) fn ssao_denoise(
+    view: ViewQuery<(
+        &ExtractedCamera,
+        &SsaoPipelineId,
+        &SsaoBindGroups,
+        &ViewUniformOffset,
+    )>,
+    pipelines: Res<SsaoPipelines>,
+    pipeline_cache: Res<PipelineCache>,
+    mut ctx: RenderContext,
+) {
+    let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
+
+    keep_encoder_open(false);
+
+    let (Some(camera_size), Some(_), Some(spatial_denoise_pipeline), Some(_)) = (
+        camera.physical_viewport_size,
+        pipeline_cache.get_compute_pipeline(pipelines.preprocess_depth_pipeline),
+        pipeline_cache.get_compute_pipeline(pipelines.spatial_denoise_pipeline),
+        pipeline_cache.get_compute_pipeline(pipeline_id.0),
+    ) else {
+        return;
+    };
+
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "ssao_denoise");
+
+    let command_encoder = ctx.command_encoder();
+    command_encoder.push_debug_group("ssao_denoise");
+
     {
         let mut spatial_denoise_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some("ssao_spatial_denoise"),
@@ -275,7 +321,7 @@ fn ssao(
 }
 
 #[derive(Resource)]
-struct SsaoPipelines {
+pub(crate) struct SsaoPipelines {
     preprocess_depth_pipeline: CachedComputePipelineId,
     spatial_denoise_pipeline: CachedComputePipelineId,
 
@@ -453,7 +499,7 @@ impl FromWorld for SsaoPipelines {
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
-struct SsaoPipelineKey {
+pub(crate) struct SsaoPipelineKey {
     quality_level: ScreenSpaceAmbientOcclusionQualityLevel,
     temporal_jitter: bool,
 }

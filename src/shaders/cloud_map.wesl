@@ -7,7 +7,7 @@
 // солнца. Карта рисуется полосками, по нескольку строк за кадр (cloud_map.rs), поэтому шагов
 // можно не жалеть; купол неба (sky.wesl) её только читает.
 
-import medieval_rpg::shaders::sky_common::{SkyParams, horizon_color, dome_dir};
+import medieval_rpg::shaders::sky_common::{SkyParams, horizon_color, dome_dir, srgb_stored};
 
 // origin: xyz — откуда снимается карта (камера в начале круга);
 // wind: xy — на сколько метров ветер унёс облака, z — номер круга, w — сторона карты в точках;
@@ -58,19 +58,28 @@ fn cloud_density(p: vec3<f32>, wind: vec2<f32>, cover: f32, lod: f32, fine: bool
     let uv = (p.xz + wind) / CLOUD_TILE;
     // Карта погоды: крупные гряды и просветы между ними; где гряда — облака выше.
     let weather = textureSampleLevel(cloud_noise, cloud_sampler, uv * 0.23 + vec2<f32>(0.31, 0.57), 0.0).a;
-    var top = mix(0.25, 1.0, smoothstep(0.3, 0.8, weather));
+    let local = clamp(cover * mix(0.55, 1.3, weather), 0.0, 1.0);
+    let shape = textureSampleLevel(cloud_noise, cloud_sampler, uv, lod).r;
+    // Чистое небо — большинство шагов луча. Дальше `shape` только убывает (профиль не больше 1), и
+    // здесь пусто, какими бы ни были макушки: их не считаем.
+    if shape <= 1.0 - local {
+        return 0.0;
+    }
+    // К краям облако ниже (в разрезе — купол): иначе по краю висит тонкая отвесная «занавеска».
+    var top = mix(0.25, 1.0, smoothstep(0.3, 0.8, weather)) * mix(0.3, 1.0, sqrt(remap01(shape, 1.0 - local, 1.0 - local * 0.45)));
+    // Макушка ниже только убывает: выше неё пусто.
+    if h >= top {
+        return 0.0;
+    }
     // Макушки разной высоты: башни и провалы между ними, а не ровная «колбаса».
     let bump = textureSampleLevel(cloud_noise, cloud_sampler, uv * 3.1 + vec2<f32>(0.13, 0.71), lod).g;
     // Купол над каждой ячейкой шума: макушки круглые, а не конусами.
     top *= 1.0 - 0.55 * (1.0 - sqrt(clamp(1.0 - pow((1.0 - bump) / 0.6, 2.0), 0.0, 1.0)));
     // Днище плоское и резкое, макушка круглая.
-    let shape = textureSampleLevel(cloud_noise, cloud_sampler, uv, lod).r;
-    let local = clamp(cover * mix(0.55, 1.3, weather), 0.0, 1.0);
-    // К краям облако ниже (в разрезе — купол): иначе по краю висит тонкая отвесная «занавеска».
-    top *= mix(0.3, 1.0, sqrt(remap01(shape, 1.0 - local, 1.0 - local * 0.45)));
     let profile = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(top * 0.45, top, h));
     var d = remap01(shape * profile, 1.0 - local, 1.0 - local * 0.5);
-    if d <= 0.0 {
+    // Мелкий шум ниже выедает края не меньше чем на 0,06: что тоньше, пропадёт при любом шуме.
+    if d <= select(0.0, 0.06, fine) {
         return 0.0;
     }
     if fine {
@@ -178,13 +187,30 @@ fn volumetric_clouds(dir: vec3<f32>, s: SkyParams, frag: vec2<f32>) -> vec4<f32>
     return vec4<f32>(col * edge, (1.0 - trans) * edge);
 }
 
-@fragment
-fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let d = dome_dir(frag.xy / cloud.wind.w);
+// Точка карты: `at` — её середина.
+fn paint(at: vec2<f32>) -> vec4<f32> {
+    let d = dome_dir(at / cloud.wind.w);
     if d.w < 0.5 {
         return vec4<f32>(0.0);
     }
-    let v = volumetric_clouds(d.xyz, sky, frag.xy);
+    let v = volumetric_clouds(d.xyz, sky, at);
     // Свет пишем с множителем 0,4: в восьми битах помещаются кромки ярче единицы.
     return vec4<f32>(clamp(v.rgb * 0.4, vec3<f32>(0.0), vec3<f32>(1.0)), v.a);
+}
+
+@fragment
+fn fragment(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return paint(frag.xy);
+}
+
+// Полоска карты (sky_strips.rs): xy — её первая точка в карте, zw — в картинке, куда пишем.
+@group(1) @binding(0)
+var map: texture_storage_2d<rgba8unorm, write>;
+@group(1) @binding(1)
+var<uniform> strip: vec4<u32>;
+
+@compute @workgroup_size(8, 8)
+fn compute(@builtin(global_invocation_id) id: vec3<u32>) {
+    let at = id.xy + strip.xy;
+    textureStore(map, id.xy + strip.zw, srgb_stored(paint(vec2<f32>(at) + 0.5)));
 }

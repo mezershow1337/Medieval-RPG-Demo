@@ -1,14 +1,16 @@
-//! Дальние тени солнца рисуются через кадр — и остаются теми же.
+//! Дальние тени солнца рисуются не в каждом кадре — и остаются теми же.
 //!
 //! Тени солнца — карты глубины (каскады): ближние для первых метров кадра, дальние для улиц и крыш
-//! вдали. Дороже всех дальний — в его коробку попадает полгорода, — а от кадра к кадру в нём почти
+//! вдали. Дороже всех дальние — в их коробки попадает полгорода, — а от кадра к кадру в них почти
 //! ничего не меняется: дома стоят, и Bevy двигает карту только целыми её точками, так что стена
 //! ложится в те же точки карты, что и раньше.
 //!
-//! Поэтому дальний каскад рисуется в одном кадре, а в следующем берётся прежний: та же карта и та же
-//! матрица, с которой она нарисована. Тени всего, что стоит, те же до точки. Тень того, кто идёт,
-//! отстаёт на один кадр — на пару сантиметров; каскад начинается не ближе [`NEAR`], и там это
-//! меньше точки экрана.
+//! Поэтому дальние каскады рисуются по очереди: один в чётных кадрах, другой в нечётных, а в
+//! остальных берётся прежний — та же карта и та же матрица, с которой она нарисована. Тени всего,
+//! что стоит, те же до точки. Тень того, кто идёт, отстаёт на один кадр — на пару сантиметров;
+//! точка карты в таких каскадах не мельче [`TEXEL`], вдвое больше, и край тени размыт на несколько
+//! точек, так что отставание в карте не разглядеть. У самой дальней карты точка ещё крупнее, и она
+//! рисуется раз в четыре кадра: идущий и за три кадра проходит меньше половины её точки ([`turn`]).
 //!
 //! Прежний каскад годится, только если закрывает весь свой кусок нового кадра и в нём есть всё, что
 //! бросает туда тень (камера могла повернуться, [`Drawn::covers`]), — а нет, рисуется новый, как
@@ -23,16 +25,25 @@ use bevy::math::Vec3A;
 use bevy::pbr::{LightEntity, ViewLightEntities, ViewShadowBindings};
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_resource::TextureId;
 use bevy::render::renderer::render_system;
 use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::render::{Render, RenderApp, RenderSystems};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Каскад, кусок кадра которого начинается ближе, рисуется в каждом кадре, м. С этого расстояния шаг
-/// идущего человека за кадр (2 см) — меньше половины точки экрана.
-const NEAR: f32 = 25.0;
+/// Каскад с точкой карты мельче рисуется в каждом кадре, м: идущий человек за кадр сдвигается на
+/// 2–2,5 см — на полточки такой карты.
+const TEXEL: f32 = 0.05;
+/// Скорость идущего, м/с: по ней — сколько кадров может прожить карта.
+const WALK: f32 = 1.4;
+
+/// Раз в сколько кадров рисовать каскад с точкой карты `texel` м, если кадр длится `dt` с: на четвёртом
+/// кадре тень идущего должна отставать не больше чем на полточки.
+fn turn(texel: f32, dt: f32) -> usize {
+    if 3.0 * dt * WALK <= 0.5 * texel { 4 } else { 2 }
+}
 
 pub struct CascadeTurnsPlugin;
 
@@ -58,6 +69,16 @@ static OFF: AtomicBool = AtomicBool::new(false);
 /// Все каскады в каждом кадре, как раньше, — для снимка сравнения (`MRPG_TOUR_AB=far`).
 pub fn set_off(off: bool) {
     OFF.store(off, Ordering::Relaxed);
+}
+
+/// Сколько раз нарисован каждый каскад и за сколько кадров (для отчёта `MRPG_PERF`).
+static DRAWN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// В какой доле кадров с прошлого вопроса рисовался каждый каскад.
+pub fn take_drawn() -> [f32; 4] {
+    let frames = FRAMES.swap(0, Ordering::Relaxed).max(1);
+    DRAWN.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f32 / frames as f32)
 }
 
 /// Какие каскады в этом кадре прежние.
@@ -129,11 +150,12 @@ fn moved(from: &[Vec3A; 8], to: &[Vec3A; 8]) -> f32 {
     from.iter().zip(to).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max)
 }
 
-/// Каскады по очереди: чётные — в чётных кадрах, нечётные — в нечётных.
+/// Каскады по очереди: чётные — в чётных кадрах, нечётные — в нечётных (в каждом или через раз).
 fn take_turns(
+    time: Res<Time<Real>>,
     cams: Query<(&GlobalTransform, &Projection), With<Camera3d>>,
     mut lights: Query<(Entity, &DirectionalLight, &CascadeShadowConfig, &mut Cascades)>,
-    mut last: Local<HashMap<RetainedViewEntity, (Drawn, [Vec3A; 8], bool)>>,
+    mut last: Local<HashMap<RetainedViewEntity, (Drawn, [Vec3A; 8])>>,
     mut frame: Local<usize>,
     mut turns: ResMut<Turns>,
 ) {
@@ -154,27 +176,28 @@ fn take_turns(
                 continue;
             }
             for (i, cascade) in list.iter_mut().enumerate().skip(1) {
-                // Кусок кадра — тот же, по какому каскад строит Bevy.
-                let near = config.bounds[i - 1] * (1.0 - config.overlap_proportion);
-                if near < NEAR {
+                if cascade.texel_size < TEXEL {
                     continue;
                 }
+                // Кусок кадра — тот же, по какому каскад строит Bevy.
+                let near = config.bounds[i - 1] * (1.0 - config.overlap_proportion);
                 let corners = projection.get_frustum_corners(-near, -config.bounds[i]).map(|c| camera.affine().transform_point3a(c));
                 let k = key(light, view, i);
                 let old = before.remove(&k);
-                // Следующий кадр сдвинется примерно на столько же, что и этот.
-                let step = old.as_ref().map_or(0.0, |(_, at, _)| moved(at, &corners));
-                let margin = 0.5 + 2.0 * step.min(50.0);
+                // Следующие кадры сдвинутся примерно на столько же, что и этот; вдвое — про запас.
+                let step = old.as_ref().map_or(0.0, |(_, at)| moved(at, &corners));
+                let turn = turn(cascade.texel_size, time.delta_secs());
+                let margin = 0.5 + (2.0 * step * (turn - 1) as f32).min(100.0);
                 turns.margins.insert(k, margin);
                 let (drawn, held) = match old {
-                    Some((drawn, _, false)) if (*frame + i) % 2 == 1 && drawn.covers(&corners, cascade) => (drawn, true),
+                    Some((drawn, _)) if (*frame + i) % turn != 0 && drawn.covers(&corners, cascade) => (drawn, true),
                     _ => (Drawn::new(cascade, corners, margin), false),
                 };
                 *cascade = drawn.cascade.clone();
                 if held {
                     turns.held.insert(k);
                 }
-                last.insert(k, (drawn, corners, held));
+                last.insert(k, (drawn, corners));
             }
         }
     }
@@ -182,13 +205,17 @@ fn take_turns(
 
 /// Прежний каскад не рисуется: его карта с прошлого кадра цела. Список каскадов камеры читают только
 /// проходы теней (и отсечение мешей для них), а всё остальное для каскада уже сделано, как всегда.
+///
+/// Камеры — только те, что рисуют сейчас: у выключенной (с ней игра ждёт входа в город) списки теней
+/// остаются, и по ним выходило, что камер две, — а тогда прежние каскады рисовались заново.
 fn skip_held(
     turns: Res<Turns>,
-    mut cams: Query<(&mut ViewLightEntities, &ViewShadowBindings)>,
+    mut cams: Query<(&mut ViewLightEntities, &ViewShadowBindings), With<ExtractedCamera>>,
     views: Query<(&LightEntity, &ExtractedView)>,
     mut maps: Local<HashMap<(TextureId, usize), (RetainedViewEntity, Mat4)>>,
 ) {
     let before = std::mem::take(&mut *maps);
+    FRAMES.fetch_add(1, Ordering::Relaxed);
     // Слои карты у камер общие: вторая камера рисует в них же.
     let single = cams.iter().len() == 1;
     for (mut lights, bindings) in &mut cams {
@@ -199,6 +226,9 @@ fn skip_held(
             let now = (view.retained_view_entity, view.clip_from_world.unwrap_or_default());
             let held = single && turns.held.contains(&now.0) && before.get(&(texture, layer)) == Some(&now);
             maps.insert((texture, layer), now);
+            if let Some(n) = DRAWN.get(layer) {
+                n.fetch_add(u32::from(!held), Ordering::Relaxed);
+            }
             layer += 1;
             !held
         });
@@ -252,6 +282,15 @@ mod tests {
             let c = (ours.clip_from_cascade * ours.world_from_cascade.inverse()).project_point3a(p);
             assert!(b.distance(c) < 1e-4, "{b} {c}");
         }
+    }
+
+    /// Раз в четыре кадра — только карта, в которой отставание идущего мельче полуточки: самая дальняя
+    /// на высоких (26 см) и на средних (15 см, с 56 кадров в секунду), но не средняя на высоких (9 см).
+    #[test]
+    fn only_coarse_maps_live_four_frames() {
+        assert_eq!([60.0f32, 80.0].map(|fps| turn(0.265, 1.0 / fps)), [4, 4]);
+        assert_eq!([30.0f32, 60.0, 80.0].map(|fps| turn(0.15, 1.0 / fps)), [2, 4, 4]);
+        assert_eq!([60.0f32, 80.0].map(|fps| turn(0.089, 1.0 / fps)), [2, 2]);
     }
 
     /// Камера стоит или плавно поворачивается — прежний каскад годится почти всегда; прыгнула или

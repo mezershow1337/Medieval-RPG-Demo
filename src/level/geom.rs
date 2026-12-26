@@ -702,6 +702,12 @@ impl MeshBuilder {
     /// Нормали, UV, вариант текстуры и контактная тень вершин сохраняются; порядок
     /// треугольников внутри части — прежний.
     pub fn split_parts<K: Eq + std::hash::Hash + Copy>(&self, part: impl Fn(Vec3, Vec3) -> K) -> Vec<(K, MeshBuilder)> {
+        self.split_by(|things| things.iter().map(|(a, b, _)| part(*a, *b)).collect())
+    }
+
+    /// Как [`Self::split_parts`], но части раздаёт `parts`, видя все предметы сразу (рамка и число
+    /// треугольников, в порядке первых треугольников).
+    pub fn split_by<K: Eq + std::hash::Hash + Copy>(&self, parts: impl FnOnce(&[super::clusters::Thing]) -> Vec<K>) -> Vec<(K, MeshBuilder)> {
         let n = self.pos.len();
         let key = |p: [f32; 3]| ((p[0] * 2000.0).round() as i64, (p[1] * 2000.0).round() as i64, (p[2] * 2000.0).round() as i64);
         // Сварка по положению: у каждой вершины — номер «точки».
@@ -731,25 +737,31 @@ impl MeshBuilder {
                 }
             }
         }
-        // Рамка каждого куска.
-        let mut boxes: std::collections::HashMap<u32, (Vec3, Vec3)> = std::collections::HashMap::new();
+        // Номер куска по его корню; рамка и число треугольников каждого.
+        let mut thing_of = vec![u32::MAX; point_of.len()];
+        let mut things: Vec<super::clusters::Thing> = Vec::new();
         for t in self.idx.chunks_exact(3) {
-            let r = find(&mut parent, weld[t[0] as usize]);
-            let e = boxes.entry(r).or_insert((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)));
+            let k = &mut thing_of[find(&mut parent, weld[t[0] as usize]) as usize];
+            if *k == u32::MAX {
+                *k = things.len() as u32;
+                things.push((Vec3::MAX, Vec3::MIN, 0));
+            }
+            let e = &mut things[*k as usize];
             for &v in t {
                 let p = Vec3::from(self.pos[v as usize]);
                 e.0 = e.0.min(p);
                 e.1 = e.1.max(p);
             }
+            e.2 += 1;
         }
-        let part_of: std::collections::HashMap<u32, K> = boxes.into_iter().map(|(r, (a, b))| (r, part(a, b))).collect();
+        let part_of = parts(&things);
         // Раскладка треугольников по частям с переиндексацией вершин.
         let mut out: Vec<(K, MeshBuilder)> = Vec::new();
         let mut slot: std::collections::HashMap<K, usize> = std::collections::HashMap::new();
         let mut remap: Vec<(u32, u32)> = vec![(u32::MAX, 0); n];
         for t in self.idx.chunks_exact(3) {
             let r = find(&mut parent, weld[t[0] as usize]);
-            let k = part_of[&r];
+            let k = part_of[thing_of[r as usize] as usize];
             let s = *slot.entry(k).or_insert_with(|| {
                 out.push((k, MeshBuilder::default()));
                 out.len() - 1

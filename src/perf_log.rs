@@ -1,5 +1,6 @@
 //! Замер, где теряются кадры: `perf.txt` рядом с exe. Включается флагом `--perf`
-//! («Замер FPS.bat» в папке игры) или `MRPG_PERF=1`. Раз в 5 с пишет строку:
+//! («Замер FPS.bat» в папке игры) или `MRPG_PERF=1`. Раз в 5 с, а в обходе для снимков на каждом его
+//! месте (см. [`Place`]), пишет строку:
 //!
 //! - FPS и время кадра (среднее и худшее), сколько кадров выбилось из ровного хода и на что ушёл
 //!   худший из них;
@@ -23,7 +24,7 @@
 //! она и стоит (что бывает — см. `part_of`).
 
 use bevy::app::MainScheduleOrder;
-use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
+use bevy::diagnostic::{Diagnostic, DiagnosticPath, DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::ecs::entity::Entities;
 use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
@@ -85,15 +86,48 @@ pub fn own_frame() -> bool {
     OWN_FRAMES.load(Ordering::Relaxed) > 0
 }
 
+/// Обход для снимков (`shot_tour` в client.rs) сам говорит, когда камера стоит на месте. Отчёт раз в 5 с
+/// заставал её где придётся, и в нём было понемногу от двух соседних мест.
+enum Place {
+    /// Обхода нет или он ещё ждёт загрузки: отчёт раз в 5 с.
+    Any,
+    /// Камера встала: накопленное до этого не в счёт.
+    Start,
+    /// Копим до конца стоянки. И после неё, пока камера переезжает.
+    Stay,
+    /// Стоянка кончилась: пора писать отчёт. Внутри — имя места.
+    Done(String),
+}
+
+static PLACE: std::sync::Mutex<Place> = std::sync::Mutex::new(Place::Any);
+
+fn set_place(place: Place) {
+    if enabled() {
+        *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = place;
+    }
+}
+
+/// Со следующего кадра начинается замер нового места обхода.
+pub fn place_start() {
+    set_place(Place::Start);
+}
+
+/// Замер места окончен этим кадром.
+pub fn place_done(name: &str) {
+    set_place(Place::Done(name.to_string()));
+}
+
 /// Кадры мира отрисовки за отчёт, мс: части `RENDER_NAMES`, потом `SUBMIT_NAMES`.
 struct RenderFrames {
     count: u32,
     sum: [f32; RENDER_PARTS + SUBMIT_PARTS],
     longest: [f32; RENDER_PARTS + SUBMIT_PARTS],
+    /// Каждый кадр по порядку, мс: весь и самая долгая его часть.
+    all: Vec<(f32, usize, f32)>,
 }
 
 impl RenderFrames {
-    const NONE: Self = Self { count: 0, sum: [0.0; _], longest: [0.0; _] };
+    const NONE: Self = Self { count: 0, sum: [0.0; _], longest: [0.0; _], all: Vec::new() };
 }
 
 static RENDER_FRAMES: std::sync::Mutex<RenderFrames> = std::sync::Mutex::new(RenderFrames::NONE);
@@ -122,12 +156,41 @@ fn end_render() {
     if whole(&frame) > whole(&all.longest) {
         all.longest = frame;
     }
+    let part = (0..RENDER_PARTS).max_by(|a, b| frame[*a].total_cmp(&frame[*b])).unwrap_or(0);
+    all.all.push((whole(&frame), part, frame[part]));
+}
+
+/// Долгие кадры (в полтора раза дольше обычного): номер по порядку, сколько длился и что о нём скажет `why`. По
+/// номерам видно, идут ли они через равные промежутки или только в начале места.
+fn slow_frames(what: &str, times: &[f32], why: impl Fn(usize) -> String) -> String {
+    let mut sorted = times.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let Some(usual) = sorted.get(sorted.len() / 2).copied() else { return String::new() };
+    let slow: Vec<usize> = (0..times.len()).filter(|i| times[*i] > usual * 1.5).collect();
+    if slow.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("  Долгие кадры, {what} ({} из {}, обычный {usual:.1} мс):", slow.len(), times.len());
+    for i in slow.into_iter().take(12) {
+        out += &format!("  №{i} {:.1} ({})", times[i], why(i));
+    }
+    out + "\n"
 }
 
 /// Метки видеокарты в проходах (`MRPG_PERF_GPU=0` — без них).
 fn gpu_marks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("MRPG_PERF_GPU").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Среднее за кадр. Среднее Bevy — за раз, когда проход шёл, и проход, который идёт не в каждом
+/// кадре (полоски карт неба, дальняя карта теней), выглядел в несколько раз дороже, чем есть.
+/// `frames` — проход, который идёт в каждом кадре: по нему видно, сколько кадров прошло.
+fn per_frame(d: &Diagnostic, frames: Option<&Diagnostic>) -> Option<f64> {
+    let Some(frames) = frames else { return d.average() };
+    let since = frames.measurements().next()?.time;
+    let sum: f64 = d.measurements().filter(|m| m.time >= since).map(|m| m.value).sum();
+    Some(sum / frames.measurements().count() as f64)
 }
 
 /// Чем видеокарта занята между проходами и сколько групп привязок собрано заново, строками
@@ -249,14 +312,16 @@ type PartMarks = (
     Has<MeshMaterial3d<crate::sky::WaterMaterial>>,
     Has<crate::detail_lod::DetailLod>,
     Has<MeshMaterial3d<StandardMaterial>>,
+    Has<crate::person_shadow::ShadowStep>,
 );
 
-/// Часть сцены: купол неба, люди и звери (всё со скелетом), трава и деревья, вода, мелочь уровня,
-/// вещи с обычным материалом, остальное — стены, крыши и земля.
-fn part_of((sky, skinned, foliage, water, decor, plain): (bool, bool, bool, bool, bool, bool)) -> &'static str {
+/// Часть сцены: купол неба, люди и звери (всё со скелетом), плитки города для дальних теней, трава
+/// и деревья, вода, мелочь уровня, вещи с обычным материалом, остальное — стены, крыши и земля.
+fn part_of((sky, skinned, foliage, water, decor, plain, shadow_only): (bool, bool, bool, bool, bool, bool, bool)) -> &'static str {
     match () {
         _ if sky => "sky",
         _ if skinned => "people",
+        _ if shadow_only => "tiles",
         _ if foliage => "foliage",
         _ if water => "water",
         _ if decor => "decor",
@@ -279,52 +344,79 @@ fn count_triangles(mut events: MessageReader<AssetEvent<Mesh>>, meshes: Res<Asse
     }
 }
 
-/// Из каких частей сцены складываются треугольники в поле зрения камеры и каких мешей в них
-/// больше всего.
+/// Из каких частей сцены складываются треугольники в поле зрения камеры и в картах теней солнца и
+/// каких мешей в них больше всего.
 #[derive(bevy::ecs::system::SystemParam)]
 struct PartCensus<'w, 's> {
     triangles: Res<'w, MeshTriangles>,
     assets: Res<'w, AssetServer>,
     surfaces: Option<Res<'w, Assets<crate::graphics::SurfaceMaterial>>>,
-    cams: Query<'w, 's, (&'static bevy::camera::visibility::VisibleEntities, &'static Camera), With<Camera3d>>,
+    cams: Query<'w, 's, (Entity, &'static bevy::camera::visibility::VisibleEntities, &'static Camera), With<Camera3d>>,
+    sun: Query<'w, 's, &'static bevy::camera::visibility::CascadesVisibleEntities>,
     meshes: Query<'w, 's, CensusMesh>,
 }
 
 type CensusMesh = (&'static Mesh3d, Option<&'static Name>, Option<&'static MeshMaterial3d<crate::graphics::SurfaceMaterial>>, &'static GlobalTransform, PartMarks);
 
+/// Сколько мешей и треугольников у чего-нибудь.
+type Sums<K> = std::collections::HashMap<K, (usize, u64)>;
+
+/// Меши одного вида (камеры или каскада теней): по частям сцены, по видам мешей и поштучно.
+#[derive(Default)]
+struct Census {
+    parts: Sums<&'static str>,
+    kinds: Sums<String>,
+    heaviest: Vec<(u64, String, Vec3)>,
+}
+
 impl PartCensus<'_, '_> {
-    fn line(&self) -> String {
-        let mut parts: std::collections::HashMap<&str, (usize, u64)> = default();
-        let mut kinds: std::collections::HashMap<String, (usize, u64)> = default();
-        let mut heaviest: Vec<(u64, String, Vec3)> = Vec::new();
-        for (visible, _) in self.cams.iter().filter(|(_, c)| c.is_active) {
-            for (mesh, name, surface, at, marks) in self.meshes.iter_many(visible.entities.values().flatten()).flatten() {
-                let triangles = u64::from(self.triangles.0.get(&mesh.0.id()).copied().unwrap_or(0));
-                // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть
-                // сцены и узор поверхности (`params.x` материала).
-                let part = part_of(marks);
-                let pattern = surface.and_then(|m| self.surfaces.as_ref()?.get(&m.0)).map(|m| m.extension.params.x);
-                let kind = match (self.assets.get_path(mesh.0.id()), name, pattern) {
-                    (Some(path), _, _) => path.to_string(),
-                    (None, Some(name), _) => name.to_string(),
-                    (None, None, Some(pattern)) => format!("{part}:{pattern}"),
-                    _ => part.to_string(),
-                };
-                heaviest.push((triangles, kind.clone(), at.translation()));
-                for sum in [parts.entry(part).or_default(), kinds.entry(kind).or_default()] {
-                    sum.0 += 1;
-                    sum.1 += triangles;
-                }
+    fn add<'a>(&self, census: &mut Census, entities: impl Iterator<Item = &'a Entity>) {
+        for (mesh, name, surface, at, marks) in self.meshes.iter_many(entities).flatten() {
+            let triangles = u64::from(self.triangles.0.get(&mesh.0.id()).copied().unwrap_or(0));
+            // Вид меша: файл модели, имя предмета или, если нет ни того, ни другого, часть
+            // сцены и узор поверхности (`params.x` материала).
+            let part = part_of(marks);
+            let pattern = surface.and_then(|m| self.surfaces.as_ref()?.get(&m.0)).map(|m| m.extension.params.x);
+            let kind = match (self.assets.get_path(mesh.0.id()), name, pattern) {
+                (Some(path), _, _) => path.to_string(),
+                (None, Some(name), _) => name.to_string(),
+                (None, None, Some(pattern)) => format!("{part}:{pattern}"),
+                _ => part.to_string(),
+            };
+            census.heaviest.push((triangles, kind.clone(), at.translation()));
+            for sum in [census.parts.entry(part).or_default(), census.kinds.entry(kind).or_default()] {
+                sum.0 += 1;
+                sum.1 += triangles;
             }
         }
-        fn list<K: std::fmt::Display>(sums: std::collections::HashMap<K, (usize, u64)>, top: usize) -> String {
+    }
+
+    fn line(&self) -> String {
+        fn list<K: std::fmt::Display>(sums: Sums<K>, top: usize) -> String {
             let mut sums: Vec<_> = sums.into_iter().collect();
             sums.sort_by_key(|(_, (_, t))| std::cmp::Reverse(*t));
             sums.iter().take(top).map(|(name, (n, t))| format!("  {name} {n} / {:.0}", *t as f32 / 1000.0)).collect()
         }
-        heaviest.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
-        let single: String = heaviest.iter().take(12).map(|(t, kind, at)| format!("  {kind} {:.0} [{:.0} {:.0} {:.0}]", *t as f32 / 1000.0, at.x, at.y, at.z)).collect();
-        format!("  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n  Самые тяжёлые меши (тыс. треугольников, место):{single}\n", list(parts, 9), list(kinds, 24))
+        let mut seen = Census::default();
+        let mut cascades: Vec<Census> = Vec::new();
+        for (camera, visible, _) in self.cams.iter().filter(|(_, _, c)| c.is_active) {
+            self.add(&mut seen, visible.entities.values().flatten());
+            for (i, list) in self.sun.iter().filter_map(|s| s.entities.get(&camera)).flat_map(|l| l.iter().enumerate()) {
+                cascades.resize_with(cascades.len().max(i + 1), Census::default);
+                self.add(&mut cascades[i], list.entities.iter());
+            }
+        }
+        seen.heaviest.sort_by_key(|(t, ..)| std::cmp::Reverse(*t));
+        let single: String = seen.heaviest.iter().take(12).map(|(t, kind, at)| format!("  {kind} {:.0} [{:.0} {:.0} {:.0}]", *t as f32 / 1000.0, at.x, at.y, at.z)).collect();
+        let mut out = format!(
+            "  В поле зрения камеры, мешей / тыс. треугольников:{}\n  Больше всего треугольников у:{}\n  Самые тяжёлые меши (тыс. треугольников, место):{single}\n",
+            list(seen.parts, 9),
+            list(seen.kinds, 24)
+        );
+        for (i, c) in cascades.into_iter().enumerate() {
+            out += &format!("  Тени солнца, каскад {i}, мешей / тыс. треугольников:{}  из них{}\n", list(c.parts, 9), list(c.kinds, 14));
+        }
+        out
     }
 }
 
@@ -446,16 +538,19 @@ impl MaterialCensus<'_, '_> {
     }
 }
 
-/// Накопленное за 5 с.
+/// Накопленное с прошлого отчёта.
 #[derive(Default)]
 struct Acc {
     secs: f32,
-    /// Все кадры, мс.
+    /// Все кадры, мс: от показа до показа.
     times: Vec<f32>,
+    /// Кадры мира по порядку: весь, от начала до начала следующего, и его части, мс. Долгий кадр мира виден на
+    /// экране двумя кадрами позже, так что с `times` они не совпадают.
+    world: Vec<(f32, [f32; 3])>,
     main: [f32; 3],
-    /// Части прошлого кадра мира: `delta_secs` — про него, а отметки уже про этот.
-    prev: [f32; 3],
-    /// Худший кадр, мс, и части мира в нём.
+    /// Начало прошлого кадра мира (мкс) и его части: сейчас идёт уже следующий.
+    prev: (u64, [f32; 3]),
+    /// Худший кадр мира, мс, и части в нём.
     worst: (f32, [f32; 3]),
     header: bool,
     dumped: bool,
@@ -468,7 +563,7 @@ fn path() -> Option<std::path::PathBuf> {
 #[allow(clippy::too_many_arguments)]
 fn write_report(
     time: Res<Time<Real>>,
-    store: Res<DiagnosticsStore>,
+    mut store: ResMut<DiagnosticsStore>,
     all: &Entities,
     settings: Option<Res<crate::settings::Settings>>,
     clock: Option<Res<crate::world_clock::WorldClock>>,
@@ -481,23 +576,52 @@ fn write_report(
     parts: PartCensus,
     mut acc: Local<Acc>,
 ) {
-    let prev = std::mem::replace(&mut acc.prev, laps(&MAIN));
+    let start = MAIN[0].load(Ordering::Relaxed);
+    let (since, parts_of_last) = std::mem::replace(&mut acc.prev, (start, laps(&MAIN)));
     if own_frame() {
         OWN_FRAMES.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    let ms = time.delta_secs() * 1000.0;
-    if ms > acc.worst.0 {
-        acc.worst = (ms, prev);
+    let world = (start.saturating_sub(since) as f32 / 1000.0, parts_of_last);
+    if world.0 > acc.worst.0 {
+        acc.worst = world;
     }
     acc.secs += time.delta_secs();
-    acc.times.push(ms);
-    acc.main.iter_mut().zip(prev).for_each(|(s, v)| *s += v);
-    if acc.secs < 5.0 {
-        return;
-    }
+    acc.times.push(time.delta_secs() * 1000.0);
+    acc.world.push(world);
+    acc.main.iter_mut().zip(world.1).for_each(|(s, v)| *s += v);
+    let place = {
+        let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
+        match &*place {
+            Place::Any if acc.secs < 5.0 => return,
+            Place::Any => String::new(),
+            Place::Stay => return,
+            Place::Start => {
+                *place = Place::Stay;
+                *acc = Acc { header: acc.header, dumped: acc.dumped, prev: acc.prev, ..default() };
+                *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = RenderFrames::NONE;
+                crate::cascade_turns::take_drawn();
+                gpu_gaps_lines();
+                store.iter_mut().for_each(Diagnostic::clear_history);
+                return;
+            }
+            Place::Done(name) => {
+                let name = format!("  {name}");
+                *place = Place::Stay;
+                name
+            }
+        }
+    };
+    let store = &*store;
     let render = std::mem::replace(&mut *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()), RenderFrames::NONE);
     let render_mean = render.sum.map(|v| v / render.count.max(1) as f32);
+    let slow = slow_frames("мир", &acc.world.iter().map(|w| w.0).collect::<Vec<_>>(), |i| {
+        let (whole, [before, update, after]) = acc.world[i];
+        format!("Update {update:.1}, PostUpdate {after:.1}, ждал {:.1}", whole - before - update - after)
+    }) + &slow_frames("отрисовка", &render.all.iter().map(|f| f.0).collect::<Vec<_>>(), |i| {
+        let (_, part, ms) = render.all[i];
+        format!("{} {ms:.1}", RENDER_NAMES[part])
+    });
     acc.times.sort_by(f32::total_cmp);
     let n = acc.times.len() as f32;
     let mut out = String::new();
@@ -532,7 +656,7 @@ fn write_report(
     let hour = clock.map_or(0.0, |c| c.hour());
     let at = crate::graphics::active_camera(&cams).map(|t| t.translation()).unwrap_or_default();
     out += &format!(
-        "t {:.0} с  FPS {:.1}  кадр {:.1} мс (худший {:.0})  час {:.1}  место ({:.0}, {:.0}, {:.0})\n",
+        "t {:.0} с  FPS {:.1}  кадр {:.1} мс (худший {:.0})  час {:.1}  место ({:.0}, {:.0}, {:.0}){place}\n",
         time.elapsed_secs(),
         n / acc.secs,
         acc.secs * 1000.0 / n,
@@ -556,6 +680,7 @@ fn write_report(
         out += &format!("  {name} {v:.1}");
     }
     out += " мс\n";
+    out += &slow;
     out += &format!("  ЦП мир: PreUpdate {:.1}  Update {:.1}  PostUpdate {:.1} мс\n", acc.main[0] / n, acc.main[1] / n, acc.main[2] / n);
     out += "  ЦП отрисовка:";
     for (name, v) in RENDER_NAMES.iter().zip(&render_mean) {
@@ -570,12 +695,13 @@ fn write_report(
     }
     out += " мс\n";
     // Проходы видеокарты: верхний уровень (без вложенных), дорогие первыми.
+    let frames = store.get(&DiagnosticPath::from_components(["render", "main_opaque_pass_3d", "elapsed_gpu"]));
     let mut gpu: Vec<(String, f64)> = store
         .iter()
         .filter_map(|d| {
             let p = d.path().as_str();
             let name = p.strip_prefix("render/")?.strip_suffix("/elapsed_gpu")?;
-            Some((name.to_string(), d.average()?))
+            Some((name.to_string(), per_frame(d, frames)?))
         })
         .collect();
     gpu.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -589,7 +715,7 @@ fn write_report(
     }
     out += "\n";
     // Сколько геометрии и точек экрана прошло через проход: по ним видно, во что он упирается.
-    let stat = |pass: &str, what: &str| store.get(&bevy::diagnostic::DiagnosticPath::from_components(["render", pass, what])).and_then(|d| d.average()).unwrap_or(0.0) / 1000.0;
+    let stat = |pass: &str, what: &str| store.get(&DiagnosticPath::from_components(["render", pass, what])).and_then(|d| per_frame(d, frames)).unwrap_or(0.0) / 1000.0;
     out += "  Вершин / треугольников → после отсечения / точек, тыс.:";
     for (name, _) in &gpu {
         let [v, t, clipped, f] = ["vertex_shader_invocations", "clipper_invocations", "clipper_primitives_out", "fragment_shader_invocations"].map(|what| stat(name, what));
@@ -598,6 +724,8 @@ fn write_report(
         }
     }
     out += "\n";
+    let [c0, c1, c2, c3] = crate::cascade_turns::take_drawn();
+    out += &format!("  Тени солнца, в какой доле кадров рисуется каскад: {c0:.2} {c1:.2} {c2:.2} {c3:.2}\n");
     out += &gpu_gaps_lines();
     let mut cpu: Vec<(String, f64)> = store
         .iter()
@@ -628,8 +756,41 @@ fn write_report(
         }
     }
     let (header, dumped) = (acc.header, acc.dumped);
-    *acc = Acc { header, dumped, ..default() };
+    *acc = Acc { header, dumped, prev: acc.prev, ..default() };
     own_work();
     WANT_DRAWS.store(true, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::diagnostic::DiagnosticMeasurement;
+
+    /// Долгие кадры — с номерами по порядку; ровный ряд строки не даёт.
+    #[test]
+    fn slow_frames_are_numbered() {
+        let mut times = vec![10.0; 20];
+        (times[7], times[13]) = (16.0, 31.0);
+        let text = slow_frames("мир", &times, |i| format!("кадр {i}"));
+        assert_eq!(text, "  Долгие кадры, мир (2 из 20, обычный 10.0 мс):  №7 16.0 (кадр 7)  №13 31.0 (кадр 13)\n");
+        assert!(slow_frames("мир", &[10.0, 12.0, 11.0], |_| String::new()).is_empty());
+        assert!(slow_frames("мир", &[], |_| String::new()).is_empty());
+    }
+
+    /// Проход раз в четыре кадра по 2 мс — это полмиллисекунды на кадр, а не две.
+    #[test]
+    fn a_pass_that_skips_frames_counts_per_frame() {
+        let start = std::time::Instant::now();
+        let every = |n: u64, value: f64| {
+            let mut d = Diagnostic::new(DiagnosticPath::new("x")).with_max_history_length(40);
+            for k in (0..200u64).filter(|k| k % n == 0) {
+                d.add_measurement(DiagnosticMeasurement { time: start + std::time::Duration::from_millis(k * 16), value });
+            }
+            d
+        };
+        let main = every(1, 5.0);
+        assert_eq!(per_frame(&main, Some(&main)), Some(5.0));
+        assert_eq!(per_frame(&every(4, 2.0), Some(&main)), Some(0.5));
+        assert_eq!(per_frame(&every(4, 2.0), None), Some(2.0));
+    }
+}

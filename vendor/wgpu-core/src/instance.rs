@@ -941,6 +941,17 @@ impl Adapter {
             return Err(RequestDeviceError::LimitsExceeded(failed));
         }
 
+        // Medieval RPG patch: with the statistics of the shaders, if they are wanted.
+        #[cfg(all(vulkan, feature = "std"))]
+        if let Some(open) = crate::shader_info::open(
+            self.raw.adapter.as_ref(),
+            desc.required_features,
+            &desc.required_limits,
+            &desc.memory_hints,
+        ) {
+            return self.create_device_and_queue_from_hal(open, &desc, instance_flags);
+        }
+
         let open = unsafe {
             self.raw.adapter.open(
                 desc.required_features,

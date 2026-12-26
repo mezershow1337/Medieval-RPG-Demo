@@ -412,7 +412,7 @@ impl Plugin for GraphicsPlugin {
         // Узлы дальней земли — один код для предпрохода и основного прохода.
         bevy::shader::load_shader_library!(app, "shaders/far_land.wesl");
         bevy::shader::load_shader_library!(app, "shaders/far_air.wesl");
-        app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin));
+        app.add_plugins((crate::cloud_map::CloudMapPlugin, crate::mountain_map::MountainMapPlugin, crate::water_sky::WaterSkyPlugin));
         app.add_plugins((
             // Поверхности рисуются материалами видов с общей таблицей (`surface_table`).
             crate::surface_table::SurfaceTablePlugin,
@@ -569,10 +569,20 @@ pub enum SurfaceKind {
     /// Процедурный узор (без фото или мозаика).
     #[default]
     Procedural,
-    /// Узоры по развёртке: знамя, черепица, солома, брёвна, завеса, металл, вода, угли, икона.
+    /// Узоры по развёртке без фото: знамя, вода, угли.
     Uv,
-    /// Фотоматериал: кладка, штукатурка, дерево, плиты, полотно, керамика, ковёр.
+    /// Узоры по развёртке с фото: черепица, солома, брёвна, завеса, икона. Запасного рисунка без
+    /// фото в этом варианте нет: он не исполнялся, но занимал регистры, и видеокарта вела вдвое
+    /// меньше точек разом.
+    UvPhoto,
+    /// Металл с фото: железо, бронза, свинец, золото. Отдельно: остальным известно заранее, что они
+    /// не металл, и света им считать меньше.
+    Metal,
+    /// Фотоматериал: кладка, штукатурка, дерево, плиты, полотно, ковёр.
     Photo,
+    /// Гончарная посуда: фотоматериал со следами круга по развёртке. Отдельно от остальных: из-за
+    /// развёртки стенам не хватало двух регистров до четвёртой волны.
+    Pottery,
     /// Рельеф с фото у города (трава, земля, скала, дороги, берег, дно).
     Terrain,
     /// Дальняя земля вблизи: рельеф с фото и горы.
@@ -581,17 +591,31 @@ pub enum SurfaceKind {
     FarPlain,
 }
 
+impl SurfaceKind {
+    /// Такую поверхность шейдер считает неметаллом, не глядя в таблицу (`metallic` в surface.wesl):
+    /// когда это известно заранее, расчёту света нужно на девять чисел меньше.
+    pub(crate) fn never_metal(self) -> bool {
+        !matches!(self, Self::Procedural | Self::Uv | Self::Metal)
+    }
+}
+
 impl From<&SurfaceExt> for SurfaceKey {
     fn from(m: &SurfaceExt) -> Self {
         // Ровно те же условия, что в surface.wesl (`uv_kind`, `photo_kind`, `surface.far.x`).
         let kind = (m.params.x + 0.5) as i32;
         let uv = UV_KINDS.contains(&kind);
-        let photo = !uv && m.photo.x >= 0.0 && kind != 17;
+        let photo = m.photo.x >= 0.0 && kind != 17;
         let far = m.far.x;
         let kind = if uv {
-            SurfaceKind::Uv
+            match (photo, kind) {
+                (false, _) => SurfaceKind::Uv,
+                (true, 7) => SurfaceKind::Metal,
+                (true, _) => SurfaceKind::UvPhoto,
+            }
         } else if !photo {
             SurfaceKind::Procedural
+        } else if kind == 32 {
+            SurfaceKind::Pottery
         } else if kind != 19 {
             SurfaceKind::Photo
         } else if far < 0.5 {
@@ -610,15 +634,28 @@ impl SurfaceKey {
     pub(crate) fn shader_defs(self) -> Vec<bevy::shader::ShaderDefVal> {
         let kind = match self.kind {
             SurfaceKind::Procedural => "SURF_PROC",
-            SurfaceKind::Uv => "SURF_UV",
-            SurfaceKind::Photo => "SURF_PHOTO",
+            SurfaceKind::Uv | SurfaceKind::UvPhoto | SurfaceKind::Metal => "SURF_UV",
+            SurfaceKind::Photo | SurfaceKind::Pottery => "SURF_PHOTO",
             SurfaceKind::Terrain => "SURF_TERRAIN",
             SurfaceKind::FarNear => "SURF_FAR1",
             SurfaceKind::FarPlain => "SURF_FAR2",
         };
         let mut defs = vec!["SURF_SPLIT".into(), kind.into()];
+        if matches!(self.kind, SurfaceKind::UvPhoto | SurfaceKind::Metal) {
+            defs.push("SURF_UV_PHOTO".into());
+        }
+        if self.kind == SurfaceKind::Metal {
+            defs.push("SURF_METAL".into());
+        }
+        if self.kind == SurfaceKind::Pottery {
+            defs.push("SURF_POT".into());
+        }
         if self.far {
             defs.push("SURF_FARX".into());
+        } else {
+            // Светом Bevy освещена каждая точка такой поверхности, и тень солнца для свечения дымки
+            // уже прочитана: вторая выборка в шейдере не нужна.
+            defs.push("FOG_SHADOW_FROM_LIGHT".into());
         }
         if self.far_draw == FarDraw::Screen {
             defs.push("SURF_SCREEN".into());
@@ -659,6 +696,17 @@ impl MaterialExtension for SurfaceExt {
             && !fragment.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE"))
         {
             fragment.shader_defs.extend(key.bind_group_data.shader_defs());
+            // По имени вариант видно в отчёте драйвера (`MRPG_SHADER_INFO`, vendor/wgpu-core) и в отладчике.
+            let told = |name: &str| name.starts_with("SURF_") || ["VERTEX_COLORS", "VERTEX_UVS_B", "VISIBILITY_RANGE_DITHER", "MAY_DISCARD"].contains(&name);
+            let defs: Vec<&str> = fragment
+                .shader_defs
+                .iter()
+                .filter_map(|d| match d {
+                    bevy::shader::ShaderDefVal::Bool(name, true) if told(name) => Some(&**name),
+                    _ => None,
+                })
+                .collect();
+            descriptor.label = Some(format!("surface {}", defs.join(" ")).into());
         }
         Ok(())
     }
@@ -945,7 +993,7 @@ pub fn variant_push(variant: u8) -> f32 {
 
 /// Какие фотослои берёт материал: (горизонтальные грани, вертикальные, перекраска 0..1, сила нормалей).
 /// `None` — остаётся чисто процедурным (мозаика, листва, вода, угли, знамёна, лепестки).
-fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
+pub(crate) fn photo_layers(mat: Mat) -> Option<(u32, u32, f32, f32)> {
     use crate::surface_layers::*;
     Some(match mat {
         Mat::DarkStone => (L_ASHLAR, L_ASHLAR, 0.85, 1.0),
@@ -1341,7 +1389,14 @@ fn setup_environment(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, m
     let sun = m.sun.normalize();
     commands.spawn((
         Mesh3d(meshes.add(sky_mesh(SKY_RADIUS))),
-        MeshMaterial3d(skies.add(SkyMaterial { sky: m.sky_uniform(), clouds: images.add(Image::default()), dome: default(), mountains: images.add(Image::default()) })),
+        MeshMaterial3d(skies.add(SkyMaterial {
+            sky: m.sky_uniform(),
+            clouds: images.add(Image::default()),
+            dome: default(),
+            mountains: images.add(Image::default()),
+            clouds_before: images.add(Image::default()),
+            before: default(),
+        })),
         Transform::IDENTITY,
         SkyDome,
         NotShadowCaster,
@@ -1442,18 +1497,19 @@ fn log_fps(time: Res<Time<Real>>, clock: Option<Res<crate::world_clock::WorldClo
 
 // ---------- Камера и пост-обработка ----------
 
+/// Лёгкое затемнение углов кадра, как у объектива.
+pub const VIGNETTE: Vignette =
+    Vignette { intensity: 0.32, radius: 0.85, smoothness: 3.0, roundness: 1.0, center: Vec2::splat(0.5), edge_compensation: 1.0, color: Color::BLACK };
+
 fn setup_camera(event: On<Add<Camera3d>>, mut commands: Commands) {
     // Сглаживание, блум, SSAO, объёмный туман, дымка и дальность — по настройкам
     // (см. `settings::apply_cameras`).
     let m = mood();
-    commands.entity(event.entity).insert((
-        Hdr,
-        Tonemapping::TonyMcMapface,
-        color_grading(&m),
-        // Лёгкое затемнение углов кадра, как у объектива.
-        Vignette { intensity: 0.32, radius: 0.85, smoothness: 3.0, ..default() },
-        Msaa::Off,
-    ));
+    commands.entity(event.entity).insert((Hdr, Tonemapping::TonyMcMapface, color_grading(&m), Msaa::Off));
+    // Обычно углы темнеют в самом переводе цвета (см. `bevy_shaders`), без отдельного прохода.
+    if !crate::bevy_shaders::draws_vignette() {
+        commands.entity(event.entity).insert(VIGNETTE);
+    }
 }
 
 /// Дальняя дымка того же цвета, что горизонт неба (см. `Mood`). Не дальше дальности
@@ -1559,10 +1615,20 @@ mod tests {
             SurfaceKey::from(&m)
         };
         let near = SurfaceKey { kind: SurfaceKind::Uv, far: false, far_draw: FarDraw::Mesh };
-        assert_eq!(key(5.0, 3.0, 0.0), near);
+        assert_eq!(key(5.0, -1.0, 0.0), near);
+        assert_eq!(key(12.0, 3.0, 0.0), SurfaceKey { kind: SurfaceKind::UvPhoto, ..near });
+        assert_eq!(key(7.0, 15.0, 0.0), SurfaceKey { kind: SurfaceKind::Metal, ..near });
+        assert_eq!(key(7.0, -1.0, 0.0), near);
+        // Узоры без фото в вариантах с фото не собираются: слой, которому они нужны, туда не попадёт.
+        use crate::level::Mat;
+        for mat in [Mat::Banner, Mat::Water, Mat::Coals, Mat::Roof] {
+            assert!(super::photo_layers(mat).is_none(), "{mat:?}");
+        }
         assert_eq!(key(0.0, -1.0, 0.0).kind, SurfaceKind::Procedural);
         assert_eq!(key(0.0, 3.0, 0.0).kind, SurfaceKind::Photo);
         assert_eq!(key(17.0, 3.0, 0.0).kind, SurfaceKind::Procedural);
+        assert_eq!(key(32.0, 20.0, 0.0).kind, SurfaceKind::Pottery);
+        assert_eq!(key(32.0, -1.0, 0.0).kind, SurfaceKind::Procedural);
         assert_eq!(key(19.0, 0.0, 0.0), SurfaceKey { kind: SurfaceKind::Terrain, ..near });
         assert_eq!(key(19.0, 0.0, 1.0), SurfaceKey { kind: SurfaceKind::FarNear, far: true, ..near });
         assert_eq!(key(19.0, 0.0, 2.0), SurfaceKey { kind: SurfaceKind::FarPlain, far: true, ..near });
@@ -1575,6 +1641,30 @@ mod tests {
     fn terrain_layers_match_shader() {
         assert_eq!(L_SOIL, 8);
         assert_eq!(L_GRAVEL, 18);
+        // Номер фото и сторона плитки — в слове слоя (`ground_inv`): сторона в половинах метра, у слоёв со
+        // стенами — в двух метрах (рисунок скалы и сланца вдвое крупнее плитки).
+        let src = include_str!("shaders/surface.wesl");
+        for (word, layer) in [
+            ("W_GRASS", crate::surface_layers::L_GRASS),
+            ("W_SOIL", L_SOIL),
+            ("W_GRAVEL", L_GRAVEL),
+            ("W_ROCK", crate::surface_layers::L_ROCK),
+            ("W_DIRT", crate::surface_layers::L_EARTH),
+            ("W_SNOW", crate::surface_layers::L_SNOW),
+            ("W_SLATE", crate::surface_layers::L_ALPROCK),
+        ] {
+            assert!(src.contains(&format!("word = {word};")), "{word} не читается");
+            let text = src.split(&format!("const {word}: u32 = ")).nth(1).unwrap_or_else(|| panic!("нет {word}")).split(';').next().unwrap();
+            let bits = text.split(" | ").fold(0u32, |sum, part| {
+                let mut n = part.trim_matches(['(', ')']).split(" << ").map(|v| v.trim_end_matches('u').parse::<u32>().unwrap());
+                sum | n.next().unwrap() << n.next().unwrap_or(0)
+            });
+            assert_eq!(bits & 63, layer, "{word}: номер фото");
+            let walls = bits & (1 << 25) != 0;
+            let value = if walls { 0.5 } else { 2.0 } / (bits >> 28) as f32;
+            let want = if walls { 0.5 } else { 1.0 } / crate::surface_layers::LAYERS[layer as usize].meters;
+            assert!((value - want).abs() < 1e-6, "{word}: {value}, а плитка слоя — {want}");
+        }
         // Дороги в шейдере земли — слой утоптанной земли.
         assert_eq!(crate::surface_layers::L_EARTH, 6);
         assert_eq!(crate::level::roads::TILE + 2, crate::level::roads::SLOT);

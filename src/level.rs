@@ -13,6 +13,8 @@
 pub mod audit;
 mod castle;
 mod city;
+mod clusters;
+pub mod cover;
 /// Городская библиотека: план, пюпитры с книгами, служащие (для клиента и распорядка).
 pub(crate) use city::library;
 /// Претория комита: комнаты и места двора (для распорядка и разговоров).
@@ -24,6 +26,7 @@ pub mod mountains;
 pub use terrain::{CITY_RING, WORLD_HALF};
 mod terrain;
 pub mod roads;
+pub mod shadow_tiles;
 #[cfg(test)]
 mod view_census;
 #[cfg(test)]
@@ -1794,7 +1797,7 @@ const SHELL_CELL: f32 = 32.0;
 /// Как делить уровень на меши (переменные окружения — для замеров на ПК).
 #[derive(Clone, Copy, Debug)]
 struct DetailSplit {
-    /// Сторона клетки, м (`MRPG_DETAIL_CELL`, по умолчанию 16; 0 — не делить, как раньше).
+    /// Сторона клетки, м (`MRPG_DETAIL_CELL`, по умолчанию 32, без кучек — 16; 0 — не делить).
     cell: Option<f32>,
     /// Крупное — тоже по клеткам, [`SHELL_CELL`] (`MRPG_SHELL_CELL=0` — целыми участками и без
     /// копий для дали, как раньше).
@@ -1803,18 +1806,21 @@ struct DetailSplit {
     no_cpu_culling: bool,
     /// Упрощённые копии клеток для дали (`MRPG_LOD=0` — без них, как раньше), см. `detail_lod`.
     lod: bool,
+    /// Вещи клетки — ещё и по кучкам, чтобы спрятанного рисовалось меньше (`MRPG_CLUSTERS=0` —
+    /// клетка одним мешем), см. `clusters`.
+    cluster: bool,
 }
 
 impl DetailSplit {
     fn from_env() -> Self {
+        let no_cpu_culling = std::env::var("MRPG_NOCPUCULL").is_ok_and(|v| v.trim() == "1");
+        let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
         let cell = match std::env::var("MRPG_DETAIL_CELL").ok().and_then(|v| v.trim().parse::<f32>().ok()) {
             Some(c) if c <= 0.0 => None,
             Some(c) => Some(c.clamp(4.0, CHUNK)),
-            None => Some(16.0),
+            None => Some(if off("MRPG_CLUSTERS") { 16.0 } else { 32.0 }),
         };
-        let no_cpu_culling = std::env::var("MRPG_NOCPUCULL").is_ok_and(|v| v.trim() == "1");
-        let off = |name: &str| std::env::var(name).is_ok_and(|v| v.trim() == "0");
-        let s = DetailSplit { cell, shell: !off("MRPG_SHELL_CELL"), no_cpu_culling, lod: cell.is_some() && !off("MRPG_LOD") };
+        let s = DetailSplit { cell, shell: !off("MRPG_SHELL_CELL"), no_cpu_culling, lod: cell.is_some() && !off("MRPG_LOD"), cluster: !off("MRPG_CLUSTERS") };
         info!("Уровень по клеткам: {s:?}");
         s
     }
@@ -1833,12 +1839,26 @@ struct DecorMesh {
     lods: Vec<(f32, Option<Mesh>)>,
     /// Докуда от начала координат тянется клетка по осям, м (для выбора ступени, см. `detail_lod`).
     half: Vec3,
+    /// Крупное: стены, крыши и полы (предметы от [`SHELL_MIN`]).
+    shell: bool,
+    /// Рамки вещей в мире, по нескольку вместе (`cover`); пусто — одна общая.
+    things: Vec<(Vec3, Vec3)>,
 }
 
 /// Допуски ступеней упрощения клеток для дали, м: первая — из полной геометрии, каждая следующая —
 /// из предыдущей с остатком допуска. Ступень с допуском `e` видна только там, где `e` меньше
 /// полпикселя (`detail_lod`): при 1080 строках и обзоре 80° — с ~26, ~103, ~257 и ~643 м.
 const LOD_ERRORS: [f32; 4] = [0.02, 0.08, 0.2, 0.5];
+
+/// Допуски ступеней. В тестах их можно задать (`MRPG_LOD_STEPS=0.02,0.04,…`), чтобы сравнить наборы.
+fn lod_errors() -> Vec<f32> {
+    #[cfg(test)]
+    if let Ok(v) = std::env::var("MRPG_LOD_STEPS") {
+        return v.split(',').map(|e| e.trim().parse().unwrap()).collect();
+    }
+    LOD_ERRORS.to_vec()
+}
+
 /// Допуск нормали у упрощённой земли (длина разности единичных векторов), 0,01 ≈ 0,6°.
 const GROUND_NORMAL_DEV: f32 = 0.01;
 /// Клетки мельче (в треугольниках) не упрощаем: выигрыша почти нет, а мешей и памяти больше.
@@ -1877,7 +1897,21 @@ fn build_decor_meshes(decor: Vec<((Mat, Chunk), MeshBuilder)>, how: DetailSplit)
     }
     let shells = cells.keys().filter(|k| k.1).count();
     let details = cells.len() - shells;
-    out.extend(par_map(cells.into_iter().collect(), |((mat, shell, _, _), mb)| level_cell(mat, shell, mb, how.lod)));
+    let cells = par_map(cells.into_iter().collect(), |((mat, shell, _, _), mb): (CellKey, MeshBuilder)| {
+        // Земля — сплошной ковёр, делить нечего.
+        if !how.cluster || mat == Mat::Terrain {
+            return vec![level_cell(mat, shell, mb, how.lod)];
+        }
+        let mut things: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
+        let parts = mb.split_by(|all| {
+            let of = clusters::clusters(all);
+            things.resize_with(of.iter().max().map_or(0, |m| *m as usize + 1), Vec::new);
+            all.iter().zip(&of).for_each(|(t, k)| things[*k as usize].push((t.0, t.1)));
+            of
+        });
+        parts.into_iter().map(|(k, m)| DecorMesh { things: cover::heaps(std::mem::take(&mut things[k as usize])), ..level_cell(mat, shell, m, how.lod) }).collect()
+    });
+    out.extend(cells.into_iter().flatten());
     let steps: usize = out.iter().map(|m| m.lods.iter().filter(|(_, l)| l.is_some()).count()).sum();
     info!(
         "Меши декора: {pieces} кусков → {} мешей (клеток крупного {shells}, мелочи {details}, упрощённых копий {steps}), {:.2} с",
@@ -1906,7 +1940,7 @@ fn level_cell(mat: Mat, shell: bool, mb: MeshBuilder, lod: bool) -> DecorMesh {
         // Кустик зелени — десятки листьев вокруг одного стебля: издали это пятно, и ширина его
         // листьев порознь не сверяется. Земля — сплошной ковёр, тонкого в ней нет.
         let islands = (!matches!(mat, Mat::HerbGreen | Mat::HerbSilver | Mat::Terrain)).then(|| mb.islands());
-        for e in LOD_ERRORS {
+        for e in lod_errors() {
             let (done, src) = steps.last().map_or((0.0, mb.indices()), |(d, s)| (*d, s.as_slice()));
             // Землю шейдер красит по крутизне (трава, голая земля, скала) — ей допуск нормали строже.
             let normal_dev = if matches!(mat, Mat::Earth | Mat::Terrain) { GROUND_NORMAL_DEV } else { geom::LOD_NORMAL_DEV };
@@ -1917,7 +1951,7 @@ fn level_cell(mat: Mat, shell: bool, mb: MeshBuilder, lod: bool) -> DecorMesh {
         }
     }
     let lods = steps.into_iter().map(|(e, s)| (e, (!s.is_empty()).then(|| finish_mesh(mat, mb.picked(&s).0, origin)))).collect();
-    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb, origin), cell: true, lods, half }
+    DecorMesh { mat, origin, mesh: finish_mesh(mat, mb, origin), cell: true, lods, half, shell, things: Vec::new() }
 }
 
 /// Начало координат меша клетки с рамкой [a, b] — в целых метрах около середины. Тогда сдвиг
@@ -1953,7 +1987,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
 
 /// Неделимый кусок (весь участок), готовый к отправке в видеокарту.
 fn whole_piece(mat: Mat, mb: MeshBuilder) -> DecorMesh {
-    DecorMesh { mat, origin: Vec3::ZERO, mesh: finish_mesh(mat, mb, Vec3::ZERO), cell: false, lods: Vec::new(), half: Vec3::ZERO }
+    DecorMesh { mat, origin: Vec3::ZERO, mesh: finish_mesh(mat, mb, Vec3::ZERO), cell: false, lods: Vec::new(), half: Vec3::ZERO, shell: false, things: Vec::new() }
 }
 
 /// Меш декора из геометрии (в мировых координатах): сдвиг против мерцания, начало координат — в
@@ -2056,6 +2090,7 @@ pub fn spawn_level(
     mut flame_mats: ResMut<Assets<crate::graphics::FlameMaterial>>,
     mut smoke_mats: ResMut<Assets<crate::smoke::SmokeMaterial>>,
     mut window_mats: ResMut<Assets<StandardMaterial>>,
+    settings: Res<crate::settings::Settings>,
 ) {
     let layout = shared_full();
     commands.insert_resource(crate::vegetation::PendingPlants(layout.plants.clone()));
@@ -2088,8 +2123,19 @@ pub fn spawn_level(
     decor.sort_by_key(|(k, _)| *k);
     let mut materials: HashMap<Mat, Handle<crate::graphics::SurfaceMaterial>> = HashMap::new();
     let split = DetailSplit::from_env();
-    for part in build_decor_meshes(decor, split) {
+    let parts = build_decor_meshes(decor, split);
+    let tiles = shadow_tiles::start(&parts, settings.shadows);
+    let tiled = tiles.is_some();
+    if let Some(tiles) = tiles {
+        commands.insert_resource(tiles);
+    }
+    let covered = cover::enabled();
+    if covered {
+        commands.insert_resource(cover::SunCover::new(&parts));
+    }
+    for (id, part) in parts.into_iter().enumerate() {
         let mat = part.mat;
+        let in_tile = tiled && shadow_tiles::covers(&part);
         let handle = materials.entry(mat).or_insert_with(|| surfaces.add(crate::graphics::surface_material(mat))).clone();
         // Рамку для отсечения считаем заранее: после загрузки в видеокарту копии меша в памяти не будет.
         let aabb = bevy::camera::primitives::MeshAabb::get_aabb(&part.mesh);
@@ -2100,6 +2146,12 @@ pub fn spawn_level(
         }
         if matches!(mat, Mat::Coals | Mat::Water) {
             e.insert(NotShadowCaster);
+        }
+        if in_tile {
+            e.insert(shadow_tiles::InShadowTile);
+        }
+        if covered {
+            e.insert(cover::InTown(id as u32));
         }
         if part.cell {
             // Клетка с одной-двумя мелочами сама мала, и `settings::detail_ranges` прятала бы её
@@ -2550,7 +2602,7 @@ mod look_tests {
         }
         let key = |t: [Vec3; 3]| t.map(|p| p.to_array().map(f32::to_bits));
         let mut before: Vec<_> = mb.triangles().map(key).collect();
-        let how = DetailSplit { cell: Some(16.0), shell: true, no_cpu_culling: false, lod: true };
+        let how = DetailSplit { cell: Some(16.0), shell: true, no_cpu_culling: false, lod: true, cluster: true };
         let parts = build_decor_meshes(vec![((Mat::Earth, (4, -7)), mb)], how);
         assert!(parts.len() > 10 && parts.iter().all(|p| p.cell), "клеток {}", parts.len());
         let mut after = Vec::new();

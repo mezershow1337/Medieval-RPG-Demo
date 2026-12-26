@@ -1,5 +1,6 @@
 //! Отчёт о видеопамяти: `vram.txt` рядом с exe. Включается вместе с замером FPS (`--perf`,
-//! `MRPG_PERF=1`) или отдельно `MRPG_VRAM=1`. Раз в 5 с пишет:
+//! `MRPG_PERF=1`) или отдельно `MRPG_VRAM=1` (`MRPG_VRAM=0` — замер FPS без него: на программном
+//! рендере отчёт занимает все кадры). Раз в 5 с пишет:
 //!
 //! - сколько видеопамяти выделено через wgpu (Vulkan и DX12) и сколько из неё занято;
 //! - самые крупные группы выделений по меткам (текстуры, буферы мешей, тени, скины);
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 
 /// Включён ли отчёт.
 pub fn enabled() -> bool {
-    crate::perf_log::enabled() || std::env::var_os("MRPG_VRAM").is_some_and(|v| v != "0")
+    std::env::var_os("MRPG_VRAM").map_or_else(crate::perf_log::enabled, |v| v != "0")
 }
 
 pub struct VramReportPlugin;

@@ -67,10 +67,22 @@ fn fragment(
         let mesh_flags = in.mesh_flags;
 @else
         let mesh_flags = mesh[in.instance_index].flags;
-        let is_logically_front = pbr_functions::winding_corrected_front_facing(mesh_flags, is_front);
+        var is_logically_front = pbr_functions::winding_corrected_front_facing(mesh_flags, is_front);
+        var vertex_normal = in.world_normal;
+@if(VERTEX_TANGENTS)
+        var vertex_tangent = in.world_tangent;
+        // Medieval RPG patch: the back face of skinned cloth is shaded as a mirrored second
+        // layer, see `pbr.wesl`.
+@if(SKINNED)
+        if !is_logically_front {
+            is_logically_front = true;
+            vertex_normal = -vertex_normal;
+            @if(VERTEX_TANGENTS)
+            vertex_tangent.w = -vertex_tangent.w;
+        }
 
         let world_normal = pbr_functions::prepare_world_normal(
-            in.world_normal,
+            vertex_normal,
             double_sided,
             is_logically_front,
         );
@@ -123,7 +135,7 @@ fn fragment(
                 uv,
                 bias.mip_bias,
             ).rgb;
-        let TBN = pbr_functions::calculate_tbn_mikktspace(normal, in.world_tangent);
+        let TBN = pbr_functions::calculate_tbn_mikktspace(normal, vertex_tangent);
 
         normal = pbr_functions::apply_normal_mapping(
             flags,

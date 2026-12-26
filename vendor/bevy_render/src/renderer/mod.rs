@@ -7,8 +7,8 @@ mod wgpu_wrapper;
 
 pub use bind_group_cache::{take_bind_group_stats, BindGroupStats};
 pub use render_context::{
-    share_encoder, stop_sharing_encoder, CurrentView, FlushCommands, PendingCommandBuffers,
-    RenderContext, RenderContextState, ViewQuery,
+    keep_encoder_open, passes_overlap, share_encoder, stop_sharing_encoder, CurrentView,
+    FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
 pub use render_device::*;
 

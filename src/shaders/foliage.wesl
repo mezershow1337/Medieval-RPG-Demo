@@ -152,9 +152,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 @if(VISIBILITY_RANGE_DITHER)
     visibility_range_dither(in.position, in.visibility_range_dither);
     var pbr_input = pbr_input_from_standard_material(in, is_front);
+    // Листва, трава и кора — не металл, сами не светятся и толщины не имеют (vegetation.rs,
+    // `foliage_material`). Когда это известно заранее, расчёту света нужно на тринадцать чисел меньше, и
+    // видеокарта ведёт в полтора раза больше точек разом.
+    pbr_input.material.metallic = 0.0;
+    pbr_input.material.emissive = vec4<f32>(0.0, 0.0, 0.0, pbr_input.material.emissive.a);
+    pbr_input.material.thickness = 0.0;
     // Прозрачность до отсечения: по ней видно, где веточка плотная, а где просвет.
     let leaf_a = pbr_input.material.base_color.a;
     pbr_input.material.base_color = alpha_discard(pbr_input.material.flags, pbr_input.material.alpha_cutoff, pbr_input.material.base_color);
+    // Что не отсечено, то непрозрачно: полупрозрачной листвы нет.
+    pbr_input.material.base_color.a = 1.0;
 @if(VERTEX_OUTPUT_INSTANCE_INDEX) {
     if foliage.shade.x > 0.0 {
         // Объём кроны: низ и сердцевина темнее (туда не доходит свет неба), макушка и края

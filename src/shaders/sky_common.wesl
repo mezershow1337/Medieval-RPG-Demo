@@ -105,6 +105,12 @@ fn dome_dir(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(cos(e) * h.x, sin(e), cos(e) * h.y, step(r, 1.0));
 }
 
+// Цвет для картинки, которую читают с кодировкой sRGB, а пишут без неё (карты неба, sky_strips.rs).
+fn srgb_stored(c: vec4<f32>) -> vec4<f32> {
+    let curve = 1.055 * pow(c.rgb, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return vec4<f32>(select(curve, c.rgb * 12.92, c.rgb <= vec3<f32>(0.0031308)), c.a);
+}
+
 // Цвет горизонта (и дымки) в направлении `dir`: та же формула, что у тумана Bevy,
 // поэтому дальние стены и море уходят в дымку ровно того цвета, что и небо за ними.
 fn horizon_color(dir: vec3<f32>, s: SkyParams) -> vec3<f32> {
@@ -210,24 +216,29 @@ fn cloud_layer(dir: vec3<f32>, s: SkyParams, t: f32, hor: vec3<f32>, cum_k: f32)
     let moon_up = smoothstep(-0.02, 0.1, moon.y) * s.moon.w;
     let fade = (1.0 - smoothstep(0.0, 0.22, e)) * 0.55;
 
-    // ---- Кучевые ----
-    // День: белые кучевые с серыми днищами.
-    var day_c = mix(vec3<f32>(0.5, 0.55, 0.68), vec3<f32>(1.38, 1.36, 1.32), clamp(lit * 0.85 + thin * 0.25, 0.0, 1.0));
-    day_c += vec3<f32>(0.8, 0.7, 0.5) * pow(sd, 10.0) * thin;
-    // Закат: снизу облака подсвечены низким солнцем, сердцевины темнее, у солнца — золотая кромка.
-    let low_sun = twilight_light(dir, sun, e, 0.001);
-    var tw_c = tw_amb * (mix(0.9, 0.6, lit) * (1.0 - 0.8 * low_sun.w)) + low_sun.rgb * s.tint.w * mix(0.45, 1.0, lit * (0.35 + 0.65 * thin));
-    tw_c += vec3<f32>(4.0, 2.3, 1.0) * pow(sd, 9.0) * thin * 1.6 * up;
-    var c = mix(tw_c, day_c, d);
     // Ненастье: тяжёлые серые тучи.
     let grey = mix(vec3<f32>(0.34, 0.35, 0.38), vec3<f32>(0.62, 0.64, 0.68), lit * 0.6 + thin * 0.4) * mix(0.55, 1.0, d);
-    c = mix(c, grey, oc * 0.8);
-    // Ночь: тёмные облака, края серебрятся в лунном свете.
-    var night_c = mix(vec3<f32>(0.010, 0.012, 0.020), vec3<f32>(0.045, 0.052, 0.075), lit) * (0.6 + 0.8 * moon_up);
-    night_c += vec3<f32>(0.35, 0.38, 0.45) * pow(md, 12.0) * thin * moon_up;
-    c = mix(c, night_c, n);
-    // Дальние облака тонут в дымке горизонта.
-    c = mix(c, hor, fade);
+
+    // ---- Кучевые ----
+    // Где их нет (днём их рисует объёмный слой), красить нечего.
+    var c = vec3<f32>(0.0);
+    if cover > 0.0 {
+        // День: белые кучевые с серыми днищами.
+        var day_c = mix(vec3<f32>(0.5, 0.55, 0.68), vec3<f32>(1.38, 1.36, 1.32), clamp(lit * 0.85 + thin * 0.25, 0.0, 1.0));
+        day_c += vec3<f32>(0.8, 0.7, 0.5) * pow(sd, 10.0) * thin;
+        // Закат: снизу облака подсвечены низким солнцем, сердцевины темнее, у солнца — золотая кромка.
+        let low_sun = twilight_light(dir, sun, e, 0.001);
+        var tw_c = tw_amb * (mix(0.9, 0.6, lit) * (1.0 - 0.8 * low_sun.w)) + low_sun.rgb * s.tint.w * mix(0.45, 1.0, lit * (0.35 + 0.65 * thin));
+        tw_c += vec3<f32>(4.0, 2.3, 1.0) * pow(sd, 9.0) * thin * 1.6 * up;
+        c = mix(tw_c, day_c, d);
+        c = mix(c, grey, oc * 0.8);
+        // Ночь: тёмные облака, края серебрятся в лунном свете.
+        var night_c = mix(vec3<f32>(0.010, 0.012, 0.020), vec3<f32>(0.045, 0.052, 0.075), lit) * (0.6 + 0.8 * moon_up);
+        night_c += vec3<f32>(0.35, 0.38, 0.45) * pow(md, 12.0) * thin * moon_up;
+        c = mix(c, night_c, n);
+        // Дальние облака тонут в дымке горизонта.
+        c = mix(c, hor, fade);
+    }
 
     // ---- Пелена высококучевых: выше кучевых, гряды и мелкие барашки ----
     var deck = 0.0;

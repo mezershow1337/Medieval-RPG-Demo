@@ -53,7 +53,7 @@ pub fn outfit(c: Courtier, base: Outfit) -> Outfit {
             tunic_color: Color::srgb(0.60, 0.48, 0.20),
             beard: Beard::None,
             hair: Hair::Cropped,
-            shape: crate::appearance::Shape { rugged: -0.6, heavy: 0.5, round: 0.6, ..o.shape },
+            shape: crate::appearance::Shape { rugged: -0.3, heavy: 0.5, round: 0.6, ..o.shape },
             ..o
         },
         Courtier::Guard(_) => Outfit { head: HeadGear::Ridge, armor: BodyArmor::Mail, tunic_color: Color::srgb(0.85, 0.82, 0.74), ..o },

@@ -373,10 +373,16 @@ fn environment_map_light(
     let Ems = 1.0 - (F_ab.x + F_ab.y);
 
     let ms_dielectric = compute_multiscatter(F0_dielectric, F_ab, Ems, specular_occlusion);
-    let ms_metallic = compute_multiscatter(F0_metallic, F_ab, Ems, specular_occlusion);
 
-    let FssEss = mix(ms_dielectric.FssEss, ms_metallic.FssEss, metallic);
-    let FmsEms = mix(ms_dielectric.FmsEms, ms_metallic.FmsEms, metallic);
+    // Medieval RPG patch: the metallic half has no share in a surface that is not metal at all, which
+    // is almost every one.
+    var FssEss = ms_dielectric.FssEss;
+    var FmsEms = ms_dielectric.FmsEms;
+    if (metallic != 0.0) {
+        let ms_metallic = compute_multiscatter(F0_metallic, F_ab, Ems, specular_occlusion);
+        FssEss = mix(ms_dielectric.FssEss, ms_metallic.FssEss, metallic);
+        FmsEms = mix(ms_dielectric.FmsEms, ms_metallic.FmsEms, metallic);
+    }
     let kD = diffuse_color * ms_dielectric.Edss;
 
     if (!found_diffuse_indirect) {

@@ -21,17 +21,23 @@
 //! «пузыре» вокруг камеры, а когда игрок уходит, перелетают к нему ближе. Модели —
 //! `assets/models/fauna.glb` (собирает `tools/models/build_fauna.py`), у птицы две модели на
 //! одном скелете: в полёте и сидя. Позы считает код ниже.
+//!
+//! В файле у птицы до девятнадцати деталей (туловище, клюв, куски крыльев, каждый палец) и
+//! 4,3 тыс. треугольников, а птиц вокруг камеры больше сотни. Поэтому детали с одним материалом
+//! складываются в один меш ([`by_material`]), а вдали видны упрощённые копии (`item_lod`).
 
 use crate::level::WATER_Y;
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::{NoAutoAabb, VisibilityRange};
 use bevy::gltf::{Gltf, GltfMaterial, GltfMesh, GltfNode, GltfSkin};
 use bevy::light::NotShadowCaster;
+use bevy::mesh::VertexAttributeValues;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
 use bevy::pbr::gltf::standard_material_from_gltf_material;
 use bevy::prelude::*;
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::sync::Arc;
 
 pub const MODEL_PATH: &str = "models/fauna.glb";
 
@@ -210,7 +216,13 @@ fn parents(kind: Kind) -> &'static [Option<usize>] {
 #[derive(Resource)]
 struct ModelHandle(Handle<Gltf>);
 
-type Prim = (Handle<Mesh>, Handle<StandardMaterial>);
+/// Всё, что у модели из одного материала.
+struct Prim {
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    /// Размер самой крупной детали, м.
+    size: f32,
+}
 
 struct Model {
     /// Птица в полёте (или единственная модель зверя).
@@ -220,6 +232,48 @@ struct Model {
     bindposes: Handle<SkinnedMeshInverseBindposes>,
     /// Смещения костей от родителя в покое.
     rest: Vec<Vec3>,
+    /// Крайние позы для упрощённых копий.
+    poses: crate::item_lod::Posed,
+}
+
+/// Деталь видна не дальше стольких своих размеров: там она мельче четверти точки экрана (1080
+/// строк, обзор 80°). Глаз чайки — до 20 м.
+const SEEN: f32 = 2600.0;
+
+/// Складывает детали с одним материалом `K` в один меш; рядом с ним — размер самой крупной из них, м.
+fn by_material<K: PartialEq + Copy>(parts: &[(K, &Mesh)]) -> Vec<(K, Mesh, f32)> {
+    let alike = |a: &Mesh, b: &Mesh| a.attributes().map(|(a, _)| a.id).eq(b.attributes().map(|(b, _)| b.id));
+    let mut out: Vec<(K, Mesh, f32)> = Vec::new();
+    for (key, mesh) in parts {
+        let Some(VertexAttributeValues::Float32x3(pos)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { continue };
+        let (lo, hi) = pos.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), p| (lo.min(Vec3::from(*p)), hi.max(Vec3::from(*p))));
+        let size = (hi - lo).max_element();
+        match out.iter_mut().find(|(k, whole, _)| k == key && alike(whole, mesh)) {
+            Some((_, whole, most)) => {
+                whole.merge(mesh).expect("одинаковые атрибуты");
+                *most = most.max(size);
+            }
+            None => out.push((*key, (*mesh).clone(), size)),
+        }
+    }
+    out
+}
+
+/// Две крайние позы для упрощённых копий: каждый сустав согнут на 45°, соседние — в разные
+/// стороны; в одной позе вверх и вниз, в другой — вперёд и назад.
+fn sample_poses(parents: &[Option<usize>], rest: &[Vec3]) -> Arc<[Vec<Mat4>]> {
+    [Vec3::Z, Vec3::X]
+        .map(|axis| {
+            // Кость в позе, её место в покое и в какую сторону согнут сустав (корень — прямой).
+            let mut bones: Vec<(Mat4, Vec3, f32)> = Vec::with_capacity(rest.len());
+            for (parent, off) in parents.iter().zip(rest) {
+                let (at, still, bent) = parent.map_or((Mat4::IDENTITY, Vec3::ZERO, None), |p| (bones[p].0, bones[p].1, Some(bones[p].2)));
+                let side = bent.map_or(0.0, |b| if b > 0.0 { -1.0 } else { 1.0 });
+                bones.push((at * Mat4::from_rotation_translation(Quat::from_axis_angle(axis, side * FRAC_PI_4), *off), still + *off, side));
+            }
+            bones.into_iter().map(|(at, still, _)| at * Mat4::from_translation(-still)).collect()
+        })
+        .into()
 }
 
 #[derive(Resource)]
@@ -245,6 +299,7 @@ fn finish_models(
     gltf_materials: Res<Assets<GltfMaterial>>,
     skins: Res<Assets<GltfSkin>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let Some(handle) = handle else { return };
     if matches!(server.get_load_state(&handle.0), Some(bevy::asset::LoadState::Failed(_))) {
@@ -265,12 +320,13 @@ fn finish_models(
             mats.insert(h.id(), materials.add(sm));
         }
     }
-    let prims = |name: &str| -> Option<(Vec<Prim>, Handle<GltfSkin>)> {
+    let mut prims = |name: &str| -> Option<(Vec<Prim>, Handle<GltfSkin>)> {
         let node = nodes.get(gltf.named_nodes.get(name)?)?;
         let mesh = gltf_meshes.get(node.mesh.as_ref()?)?;
         let skin = node.skin.clone()?;
-        let list = mesh.primitives.iter().filter_map(|p| Some((p.mesh.clone(), mats.get(&p.material.as_ref()?.id())?.clone()))).collect();
-        Some((list, skin))
+        let parts: Vec<_> = mesh.primitives.iter().filter_map(|p| Some((p.material.as_ref()?.id(), meshes.get(&p.mesh)?))).collect();
+        let list = by_material(&parts);
+        Some((list.into_iter().filter_map(|(mat, mesh, size)| Some(Prim { mesh: meshes.add(mesh), material: mats.get(&mat)?.clone(), size })).collect(), skin))
     };
     let mut out = HashMap::new();
     for kind in Kind::ALL {
@@ -293,7 +349,8 @@ fn finish_models(
             warn!("скелет {}: {} костей вместо {}", kind.key(), rest.len(), parents(kind).len());
             continue;
         }
-        out.insert(kind, Model { fly, sit, bindposes: skin.inverse_bind_matrices.clone(), rest });
+        let poses = crate::item_lod::Posed(sample_poses(parents(kind), &rest));
+        out.insert(kind, Model { fly, sit, bindposes: skin.inverse_bind_matrices.clone(), rest, poses });
     }
     info!("Живность: загружено {} видов", out.len());
     commands.insert_resource(FaunaModels(out));
@@ -310,6 +367,8 @@ struct Body {
     rest: Vec<Vec3>,
     fly: Vec<Entity>,
     sit: Vec<Entity>,
+    /// Детали, что могут отбрасывать тень.
+    casters: Vec<Entity>,
     /// Повороты костей (кроме корня — его ведёт Transform особи).
     pose: Vec<Quat>,
     sitting: bool,
@@ -330,20 +389,25 @@ fn spawn_critters(mut commands: Commands, models: Res<FaunaModels>) {
                 commands.entity(parent).add_child(j);
                 joints.push(j);
             }
-            let range = kind.view_range();
-            let part = |commands: &mut Commands, (mesh, mat): &Prim| {
+            let mut casters = Vec::new();
+            let mut part = |commands: &mut Commands, prim: &Prim| {
+                let range = kind.view_range().min(prim.size * SEEN);
                 let mut p = commands.spawn((
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(mat.clone()),
+                    Mesh3d(prim.mesh.clone()),
+                    MeshMaterial3d(prim.material.clone()),
                     Transform::default(),
                     Visibility::Inherited,
                     SkinnedMesh { inverse_bindposes: model.bindposes.clone(), joints: joints.clone() },
                     kind.bounds(),
                     NoAutoAabb,
                     VisibilityRange { start_margin: 0.0..0.0, end_margin: range * 0.9..range, use_aabb: false },
+                    model.poses.clone(),
                 ));
-                if matches!(kind, Kind::Swallow | Kind::Bat | Kind::Jackdaw) {
+                // Тень глаза — внутри тени головы.
+                if range < kind.view_range() || matches!(kind, Kind::Swallow | Kind::Bat | Kind::Jackdaw) {
                     p.insert(NotShadowCaster);
+                } else {
+                    casters.push(p.id());
                 }
                 let id = p.id();
                 commands.entity(e).add_child(id);
@@ -355,7 +419,7 @@ fn spawn_critters(mut commands: Commands, models: Res<FaunaModels>) {
                 commands.entity(s).insert(Visibility::Hidden);
             }
             let pose = vec![Quat::IDENTITY; model.rest.len()];
-            commands.entity(e).insert(Body { joints, rest: model.rest.clone(), fly, sit, pose, sitting: false, shadow: true });
+            commands.entity(e).insert(Body { joints, rest: model.rest.clone(), fly, sit, casters, pose, sitting: false, shadow: true });
             if kind.is_bird() {
                 commands.entity(e).insert(Bird::new(kind, i as u64));
             } else {
@@ -880,9 +944,9 @@ fn live_birds(
         }
         // Тень — только у низко летящих и сидящих (см. `casts_shadow`).
         let shadow = casts_shadow(kind, sitting, b.pos.y - ground_or_water(b.pos.x, b.pos.z));
-        if body.shadow != shadow && !matches!(kind, Kind::Swallow | Kind::Bat | Kind::Jackdaw) {
+        if body.shadow != shadow {
             body.shadow = shadow;
-            for &e in body.fly.iter().chain(&body.sit) {
+            for &e in &body.casters {
                 if shadow {
                     commands.entity(e).remove::<NotShadowCaster>();
                 } else {
@@ -1597,6 +1661,56 @@ mod tests {
             } else {
                 assert!(json.contains(&format!("\"{}\"", kind.key())), "нет {}", kind.key());
             }
+        }
+    }
+
+    /// Модели из файла: (имя, материал, меш).
+    fn parts() -> Vec<(String, String, Mesh)> {
+        crate::person_lod::stats::person_meshes("assets/models/fauna.glb")
+    }
+
+    fn triangles(m: &Mesh) -> usize {
+        m.indices().unwrap().len() / 3
+    }
+
+    /// У каждого зверя после склейки — тело и глаза, и ни одна вершина не потерялась.
+    #[test]
+    fn parts_merge_into_body_and_eyes() {
+        let parts = parts();
+        let mut names: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
+        names.dedup();
+        assert_eq!(names.len(), 8 * 2 + 3);
+        for name in names {
+            let of: Vec<(&str, &Mesh)> = parts.iter().filter(|p| p.0 == name).map(|p| (p.1.as_str(), &p.2)).collect();
+            let whole = by_material(&of);
+            assert_eq!(whole.len(), 2, "{name}: {:?}", whole.iter().map(|w| w.0).collect::<Vec<_>>());
+            assert_eq!(whole.iter().map(|w| triangles(&w.1)).sum::<usize>(), of.iter().map(|p| triangles(p.1)).sum::<usize>());
+            assert_eq!(whole.iter().map(|w| w.1.count_vertices()).sum::<usize>(), of.iter().map(|p| p.1.count_vertices()).sum::<usize>());
+            for (mat, mesh, size) in &whole {
+                assert!(mesh.attributes().all(|(_, v)| v.len() == mesh.count_vertices()), "{name} {mat}");
+                assert!(mesh.indices().unwrap().iter().all(|i| i < mesh.count_vertices()));
+                // Глаз — до пары десятков метров, тело — докуда виден зверь.
+                assert_eq!(mat.contains("eye"), *size < 0.05, "{name} {mat}: {size} м");
+            }
+        }
+    }
+
+    /// Вдали звери легки: за сорок метров (допуск 32 мм) у птицы — сотня треугольников вместо четырёх
+    /// тысяч; дельфин больше человека, и ему нужно больше.
+    #[test]
+    fn far_animals_are_light() {
+        let parts = parts();
+        for (name, kind) in [("swallow.fly", Kind::Swallow), ("pigeon.sit", Kind::Pigeon), ("gull.fly", Kind::Gull), ("bottlenose", Kind::Bottlenose)] {
+            let of: Vec<(&str, &Mesh)> = parts.iter().filter(|p| p.0 == name).map(|p| (p.1.as_str(), &p.2)).collect();
+            let (_, body, _) = by_material(&of).into_iter().find(|w| !w.0.contains("eye")).unwrap();
+            // Кости — по весам: место сустава здесь неважно, важно, что позы их сгибают.
+            let rest = vec![Vec3::new(0.05, 0.0, 0.02); parents(kind).len()];
+            use crate::person_lod::{ERRORS, Shape, build};
+            let steps = build(&body, 0..ERRORS.len(), Shape::Solid, &sample_poses(parents(kind), &rest));
+            println!("{name}: {} → {:?}", triangles(&body), steps.iter().map(|s| (ERRORS[s.0 as usize], s.2)).collect::<Vec<_>>());
+            let far = steps.iter().rev().find(|s| ERRORS[s.0 as usize] <= 0.032).map_or(triangles(&body), |s| s.2);
+            let times = if kind.is_bird() { 20 } else { 3 };
+            assert!(far * times < triangles(&body), "{name}: 32 мм — {far} из {}", triangles(&body));
         }
     }
 

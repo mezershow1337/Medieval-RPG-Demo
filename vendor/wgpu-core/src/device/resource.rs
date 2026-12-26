@@ -4143,6 +4143,14 @@ impl Device {
                     }
                 },
             )?;
+        // Medieval RPG patch: see the file.
+        #[cfg(all(vulkan, feature = "std"))]
+        crate::shader_info::report(
+            self.raw(),
+            &raw,
+            desc.label.as_deref(),
+            &[crate::shader_info::COMPUTE],
+        );
 
         let immediate_slots_required =
             shader_module
@@ -5009,6 +5017,14 @@ impl Device {
                 },
             )?
         };
+        // Medieval RPG patch: see the file.
+        #[cfg(all(vulkan, feature = "std"))]
+        crate::shader_info::report(
+            self.raw(),
+            &raw,
+            desc.label.as_deref(),
+            crate::shader_info::render_stages(desc.fragment.is_some()),
+        );
 
         let pass_context = RenderPassContext {
             attachments: AttachmentData {

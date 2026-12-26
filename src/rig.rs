@@ -491,7 +491,7 @@ type Primitive = (Handle<Mesh>, Handle<StandardMaterial>, String, Vec<String>);
 #[derive(Resource)]
 pub struct CharacterModels {
     parts: HashMap<String, Vec<Primitive>>,
-    tinted: HashMap<(String, [u8; 4]), Handle<StandardMaterial>>,
+    tinted: HashMap<(AssetId<StandardMaterial>, [u8; 4]), Handle<StandardMaterial>>,
     bindposes: Handle<SkinnedMeshInverseBindposes>,
     pub blade: Handle<StandardMaterial>,
 }
@@ -587,11 +587,11 @@ pub fn person_bounds() -> Aabb {
 
 impl CharacterModels {
     /// Меши всех деталей (каждый по разу) для упрощённых ступеней людей: (меш, виден ли вблизи —
-    /// ближе `crowd_lod::SHELL_FAR`, виден ли дальше). Вблизи — сглаженные ступени `.lod0` и
+    /// ближе `crowd_lod::SHELL_FAR`, виден ли дальше, что за деталь). Вблизи — сглаженные ступени `.lod0` и
     /// детали без них, дальше — всё, кроме `.lod0` и верхних слоёв волос. Сначала дальние: их в
     /// толпе больше.
-    pub fn person_meshes(&self) -> Vec<(Handle<Mesh>, bool, bool)> {
-        let mut names: Vec<&String> = self.parts.keys().collect();
+    pub fn person_meshes(&self) -> Vec<(Handle<Mesh>, bool, bool, crate::person_lod::Shape)> {
+        let mut names: Vec<&String> = self.parts.keys().filter(|n| !n.contains('@')).collect();
         names.sort_by_key(|n| (n.ends_with(".lod0"), n.as_str()));
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
@@ -601,28 +601,69 @@ impl CharacterModels {
             for (mesh, _, mat_name, _) in &self.parts[name] {
                 let shell = crate::crowd_lod::PartLod::of(name.trim_end_matches(".lod0"), mat_name) == crate::crowd_lod::PartLod::Shell;
                 if seen.insert(mesh.id()) {
-                    out.push((mesh.clone(), !has_fine, !fine && !shell));
+                    out.push((mesh.clone(), !has_fine, !fine && !shell, crate::person_lod::Shape::of(name, mat_name)));
                 }
             }
         }
         out
     }
 
-    /// Создаёт примитивы детали как дочерние сущности. `skin` — суставы для скинованной детали.
-    /// `crowd` — деталь человека, которого ведёт ЛОД толпы: у детали с ближней ступенью
-    /// (подразделённая сетка `<имя>.lod0`) создаются обе, видна одна по расстоянию. Рука от
-    /// первого лица (`crowd = false`) всегда у камеры — у неё только ближняя ступень.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_part(&mut self, parent: &mut ChildSpawnerCommands, materials: &mut Assets<StandardMaterial>, name: &str, outfit: Option<&Outfit>, skin: Option<&[Entity]>, blade: bool, crowd: bool) {
+    /// Меш детали `name` для тени: сглаженная ступень, если она есть.
+    fn shadow_name(&self, name: &str) -> String {
         let fine = format!("{name}.lod0");
-        let has_fine = skin.is_some() && crate::crowd_lod::enabled() && self.parts.contains_key(&fine);
-        if !has_fine {
-            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, crowd, None);
-        } else if crowd {
-            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, crowd, Some(crate::crowd_lod::DetailStep::Near));
-            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, crowd, Some(crate::crowd_lod::DetailStep::Far));
+        if self.parts.contains_key(&fine) { fine } else { name.to_string() }
+    }
+
+    /// Примитивы детали `name`, которые есть в фигуре для тени (`person_shadow`): всё, что её
+    /// отбрасывает, кроме ткани, что ложится иначе, когда человек сидит.
+    fn shadow_prims(&self, name: &str) -> impl Iterator<Item = &Primitive> {
+        let casts = move |mat: &str, targets: &[String]| crate::crowd_lod::PartLod::of(name, mat).casts_shadow() && !targets.iter().any(|t| t == "sit");
+        self.parts.get(&self.shadow_name(name)).into_iter().flatten().filter(move |(_, _, mat, targets)| casts(mat, targets))
+    }
+
+    /// Меши всех деталей для фигур-теней: (меш, полупрозрачные ли это ленты).
+    pub fn shadow_meshes(&self) -> Vec<(Handle<Mesh>, bool)> {
+        let mut names: Vec<&str> = self.parts.keys().map(String::as_str).filter(|n| !n.contains('@') && !n.ends_with(".lod0") && *n != "body.trunk").collect();
+        names.sort_unstable();
+        names.into_iter().flat_map(|n| self.shadow_prims(n)).map(|(mesh, _, mat, _)| (mesh.clone(), mat.ends_with(".drape"))).collect()
+    }
+
+    /// Из чего собрать фигуру-тень человека в одежде `outfit`.
+    fn shadow_recipe(&self, outfit: &Outfit) -> crate::person_shadow::ShadowRecipe {
+        let weights = |targets: &[String]| targets.iter().map(|t| outfit.shape.weight(t)).collect();
+        crate::person_shadow::ShadowRecipe(outfit.layers().into_iter().flat_map(|n| self.shadow_prims(n)).map(|(mesh, _, _, targets)| (mesh.id(), weights(targets))).collect())
+    }
+
+    /// Деталь `name`, от которой осталось только то, что висит на костях одной руки
+    /// (`person_lod::on_bones`); собирается при первой надобности. Возвращает имя меша.
+    fn arm_part(&mut self, meshes: &mut Assets<Mesh>, name: &str, left: bool) -> String {
+        let fine = format!("{name}.lod0");
+        let whole = if crate::crowd_lod::enabled() && self.parts.contains_key(&fine) { fine } else { name.to_string() };
+        let part = format!("{whole}@{}", if left { "L" } else { "R" });
+        if let (false, Some(prims)) = (self.parts.contains_key(&part), self.parts.get(&whole)) {
+            let cut = |mesh: &Handle<Mesh>| match meshes.get(mesh) {
+                Some(m) => crate::person_lod::on_bones(m, &arm_bones(left)),
+                None => None,
+            };
+            let cuts: Vec<Option<Mesh>> = prims.iter().map(|p| cut(&p.0)).collect();
+            let prims = prims.clone().into_iter().zip(cuts).filter_map(|(p, m)| Some((meshes.add(m?), p.1, p.2, p.3))).collect();
+            self.parts.insert(part.clone(), prims);
+        }
+        part
+    }
+
+    /// Создаёт примитивы детали как дочерние сущности. `skin` — суставы человека, которого ведёт ЛОД
+    /// толпы: у детали с ближней ступенью (подразделённая сетка `<имя>.lod0`) создаются обе, видна
+    /// одна по расстоянию.
+    fn spawn_part(&mut self, parent: &mut ChildSpawnerCommands, materials: &mut Assets<StandardMaterial>, name: &str, outfit: Option<&Outfit>, skin: Option<&[Entity]>, blade: bool) {
+        use crate::crowd_lod::DetailStep;
+        let fine = format!("{name}.lod0");
+        let crowd = skin.is_some();
+        if crowd && crate::crowd_lod::enabled() && self.parts.contains_key(&fine) {
+            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, crowd, Some(DetailStep::Near));
+            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, crowd, Some(DetailStep::Far));
         } else {
-            self.spawn_prims(parent, materials, name, &fine, outfit, skin, blade, crowd, None);
+            self.spawn_prims(parent, materials, name, name, outfit, skin, blade, crowd, None);
         }
     }
 
@@ -652,7 +693,7 @@ impl CharacterModels {
                 continue;
             }
             let mat = match outfit.and_then(|o| o.tint(&mat_name)) {
-                Some(c) => self.tint(materials, &mat_name, &mat, c),
+                Some(c) => self.tint(materials, &mat, c),
                 None => mat,
             };
             let mut e = parent.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Transform::default()));
@@ -693,8 +734,8 @@ impl CharacterModels {
         }
     }
 
-    fn tint(&mut self, materials: &mut Assets<StandardMaterial>, name: &str, base: &Handle<StandardMaterial>, color: Color) -> Handle<StandardMaterial> {
-        let key = (name.to_string(), color.to_srgba().to_u8_array());
+    fn tint(&mut self, materials: &mut Assets<StandardMaterial>, base: &Handle<StandardMaterial>, color: Color) -> Handle<StandardMaterial> {
+        let key = (base.id(), color.to_srgba().to_u8_array());
         if let Some(h) = self.tinted.get(&key) {
             return h.clone();
         }
@@ -721,7 +762,7 @@ fn finish_models(
     gltf_meshes: Res<Assets<GltfMesh>>,
     gltf_materials: Res<Assets<GltfMaterial>>,
     gltf_skins: Res<Assets<GltfSkin>>,
-    meshes: Res<Assets<Mesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     // Файл доспехов необязателен: если его нет (не собран), загружаем только людей.
@@ -736,6 +777,8 @@ fn finish_models(
         return;
     };
     let mut by_handle: HashMap<AssetId<GltfMaterial>, (Handle<StandardMaterial>, String)> = HashMap::new();
+    // Те же материалы, видимые с обеих сторон: для ткани, от которой остался один слой.
+    let mut two_sided: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>> = HashMap::new();
     let fallback = materials.add(Color::srgb(0.6, 0.6, 0.6));
     let mut parts = HashMap::new();
     for gltf in handle.0.iter().filter_map(|h| gltfs.get(h)) {
@@ -753,7 +796,17 @@ fn finish_models(
                 .primitives
                 .iter()
                 .map(|p| {
-                    let (mat, mat_name) = p.material.as_ref().and_then(|m| by_handle.get(&m.id()).cloned()).unwrap_or((fallback.clone(), String::new()));
+                    let (mut mat, mat_name) = p.material.as_ref().and_then(|m| by_handle.get(&m.id()).cloned()).unwrap_or((fallback.clone(), String::new()));
+                    if let Some(layer) = meshes.get(&p.mesh).and_then(crate::person_lod::one_layer) {
+                        let _ = meshes.insert(p.mesh.id(), layer);
+                        mat = two_sided
+                            .entry(mat.id())
+                            .or_insert_with(|| {
+                                let base = materials.get(&mat).cloned().unwrap_or_default();
+                                materials.add(StandardMaterial { double_sided: true, cull_mode: None, ..base })
+                            })
+                            .clone();
+                    }
                     let targets = meshes.get(&p.mesh).filter(|m| m.try_has_morph_targets().unwrap_or(true)).and_then(|m| m.try_morph_target_names().ok().flatten()).map(|n| n.to_vec()).unwrap_or_default();
                     (p.mesh.clone(), mat, mat_name, targets)
                 })
@@ -762,7 +815,7 @@ fn finish_models(
         }
     }
     let blade = by_handle.values().find(|(_, n)| n == "blade").map(|(h, _)| h.clone()).unwrap_or(fallback);
-    info!("Модели людей загружены: {} деталей", parts.len());
+    info!("Модели людей загружены: {} деталей, ткань одним слоем: материалов {}", parts.len(), two_sided.len());
     commands.insert_resource(CharacterModels { parts, tinted: HashMap::new(), bindposes: skin.inverse_bind_matrices.clone(), blade });
     commands.remove_resource::<ModelsHandle>();
 }
@@ -890,28 +943,30 @@ fn dress(world: &mut World, list: &[Entity]) {
     // хукам и наблюдателям новых сущностей ресурсы могут понадобиться.
     let queue = world.try_resource_scope(|world, mut models: Mut<CharacterModels>| {
         world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
-            let mut queue = bevy::ecs::world::CommandQueue::default();
-            let mut commands = Commands::new(&mut queue, world);
-            for &e in list {
-                // Сущность исчезла в этом кадре — собирать не для кого.
-                let Ok(ent) = world.get_entity(e) else { continue };
-                let want = wants(ent);
-                if let Some((outfit, legs_only)) = want.rig {
-                    rig_body(&mut commands, &mut models, &mut materials, e, outfit, legs_only);
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut queue = bevy::ecs::world::CommandQueue::default();
+                let mut commands = Commands::new(&mut queue, world);
+                for &e in list {
+                    // Сущность исчезла в этом кадре — собирать не для кого.
+                    let Ok(ent) = world.get_entity(e) else { continue };
+                    let want = wants(ent);
+                    if let Some((outfit, legs_only)) = want.rig {
+                        rig_body(&mut commands, &mut models, &mut materials, e, outfit, legs_only);
+                    }
+                    if let Some(kind) = want.weapon {
+                        rig_weapon(&mut commands, &mut models, &mut materials, e, kind);
+                    }
+                    if let Some(kind) = want.shield {
+                        rig_shield(&mut commands, &mut models, &mut materials, e, kind);
+                    }
+                    if let Some((outfit, left)) = want.arm {
+                        let outfit = outfit.unwrap_or_else(|| Outfit::for_actor(ActorKind::Player, my_id));
+                        rig_view_arm(&mut commands, &mut models, &mut materials, &mut meshes, e, outfit, left);
+                    }
                 }
-                if let Some(kind) = want.weapon {
-                    rig_weapon(&mut commands, &mut models, &mut materials, e, kind);
-                }
-                if let Some(kind) = want.shield {
-                    rig_shield(&mut commands, &mut models, &mut materials, e, kind);
-                }
-                if let Some((outfit, left)) = want.arm {
-                    let outfit = outfit.unwrap_or_else(|| Outfit::for_actor(ActorKind::Player, my_id));
-                    rig_view_arm(&mut commands, &mut models, &mut materials, e, outfit, left);
-                }
-            }
-            drop(commands);
-            queue
+                drop(commands);
+                queue
+            })
         })
     });
     if let Some(mut queue) = queue {
@@ -929,10 +984,15 @@ fn rig_body(commands: &mut Commands, models: &mut CharacterModels, materials: &m
     }
     commands.entity(e).with_children(|p| {
         for layer in outfit.layers().into_iter().filter(|l| !legs_only || is_leg_layer(l)) {
-            models.spawn_part(p, materials, layer, Some(&outfit), Some(&joints), false, true);
+            models.spawn_part(p, materials, layer, Some(&outfit), Some(&joints), false);
         }
     });
-    commands.entity(e).remove::<NeedsRig>().insert((Rig { joints }, RigPose::default(), RigBulk(outfit.shape.heavy)));
+    let mut root = commands.entity(e);
+    root.remove::<(NeedsRig, crate::person_shadow::ShadowFigure)>().insert((Rig { joints }, RigPose::default(), RigBulk(outfit.shape.heavy)));
+    // Видимые ноги своего тела тени не бросают.
+    if crate::person_shadow::enabled() && !legs_only {
+        root.insert(models.shadow_recipe(&outfit));
+    }
 }
 
 fn rig_weapon(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, e: Entity, kind: WeaponKind) {
@@ -941,8 +1001,8 @@ fn rig_weapon(commands: &mut Commands, models: &mut CharacterModels, materials: 
         return;
     };
     commands.entity(e).remove::<NeedsWeapon>().with_children(|w| {
-        models.spawn_part(w, materials, &format!("{name}.blade"), None, None, true, false);
-        models.spawn_part(w, materials, &format!("{name}.hilt"), None, None, false, false);
+        models.spawn_part(w, materials, &format!("{name}.blade"), None, None, true);
+        models.spawn_part(w, materials, &format!("{name}.hilt"), None, None, false);
     });
 }
 
@@ -952,12 +1012,17 @@ fn rig_shield(commands: &mut Commands, models: &mut CharacterModels, materials: 
         ShieldKind::Round => "shield_round",
     };
     commands.entity(e).remove::<NeedsShield>().with_children(|s| {
-        models.spawn_part(s, materials, &format!("{name}.body"), None, None, false, false);
-        models.spawn_part(s, materials, &format!("{name}.boss"), None, None, false, false);
+        models.spawn_part(s, materials, &format!("{name}.body"), None, None, false);
+        models.spawn_part(s, materials, &format!("{name}.boss"), None, None, false);
     });
 }
 
-fn rig_view_arm(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, e: Entity, outfit: Outfit, left: bool) {
+/// Кости руки: плечо, предплечье, кисть.
+fn arm_bones(left: bool) -> [Bone; 3] {
+    if left { [Bone::UpperArmL, Bone::ForearmL, Bone::HandL] } else { [Bone::UpperArmR, Bone::ForearmR, Bone::HandR] }
+}
+
+fn rig_view_arm(commands: &mut Commands, models: &mut CharacterModels, materials: &mut Assets<StandardMaterial>, meshes: &mut Assets<Mesh>, e: Entity, outfit: Outfit, left: bool) {
     // Настоящие только плечо, предплечье и кисть своей стороны; остальные кости — одна
     // сущность с нулевым масштабом у плеча, всё, что на них висит, схлопывается в точку.
     let mut arm = [Entity::PLACEHOLDER; 3];
@@ -970,14 +1035,15 @@ fn rig_view_arm(commands: &mut Commands, models: &mut CharacterModels, materials
     let hidden = commands.spawn((Transform::from_scale(Vec3::ZERO), Visibility::default())).id();
     commands.entity(arm[0]).add_child(hidden);
     let mut joints = [hidden; BONES];
-    let bones = if left { [Bone::UpperArmL, Bone::ForearmL, Bone::HandL] } else { [Bone::UpperArmR, Bone::ForearmR, Bone::HandR] };
-    for (bone, joint) in bones.into_iter().zip(arm) {
+    for (bone, joint) in arm_bones(left).into_iter().zip(arm) {
         joints[bone as usize] = joint;
     }
     commands.entity(e).with_children(|p| {
         for layer in outfit.layers() {
             if layer.starts_with("body.hands") || layer.starts_with("tunic") || matches!(layer, "mail" | "lamellar" | "gambeson" | "gloves" | "vambraces") {
-                models.spawn_part(p, materials, layer, Some(&outfit), Some(&joints), false, false);
+                // Рука всегда у камеры: у неё только ближняя ступень, без ЛОДа толпы.
+                let part = models.arm_part(meshes, layer, left);
+                models.spawn_prims(p, materials, layer, &part, Some(&outfit), Some(&joints), false, false, None);
             }
         }
     });
@@ -1032,6 +1098,11 @@ fn apply_poses(rigs: Query<(&Rig, &RigPose, Option<&RigBulk>), Changed<RigPose>>
 }
 
 impl Rig {
+    /// Скин меша на этом скелете.
+    pub fn skin(&self, models: &CharacterModels) -> SkinnedMesh {
+        SkinnedMesh { inverse_bindposes: models.bindposes.clone(), joints: self.joints.to_vec() }
+    }
+
     /// Сущность сустава: к ней можно прицепить вещь (ножны к тазу, крест к груди).
     pub fn joint(&self, bone: Bone) -> Entity {
         self.joints[bone as usize]
@@ -1428,7 +1499,7 @@ pub struct ApplyPoseSet;
 impl Plugin for RigPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BladeTints>()
-            .add_plugins(crate::crowd_lod::CrowdLodPlugin)
+            .add_plugins((crate::crowd_lod::CrowdLodPlugin, crate::person_shadow::PersonShadowPlugin))
             .add_systems(Startup, load_models)
             .add_systems(Update, finish_models.run_if(resource_exists::<ModelsHandle>))
             .add_systems(PostUpdate, (apply_look_tints, keep_view_arm_drawn.before(crate::settings::SettingsSet)))

@@ -200,6 +200,12 @@ impl BakedCommands {
         }
 
         for (buffer, mut ranges) in uninitialized_ranges_per_buffer.into_values() {
+            // Medieval RPG patch: an earlier command buffer has already filled it. Nothing to clear
+            // means no barrier either: the GPU would wait at it for no reason.
+            if ranges.is_empty() {
+                continue;
+            }
+
             // Collapse touching ranges.
             ranges.sort_by_key(|r| r.start);
             for i in (1..ranges.len()).rev() {

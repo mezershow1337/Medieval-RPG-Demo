@@ -161,8 +161,15 @@ pub fn outfit(role: Role, seed: u64) -> Outfit {
             beard: Beard::None,
             brows: [Brows::Thin, Brows::Arched, Brows::Natural][(h(9) * 3.0) as usize % 3],
             tunic_color: dyed,
-            // Мягкие черты, тоньше кость.
-            shape: Shape { rugged: -0.8, longnose: plain.shape.longnose.min(0.3) - 0.3, square: plain.shape.square.min(0.0) - 0.4, brow: 0.0, heavy: plain.shape.heavy * 0.5, ..plain.shape },
+            // Мягкие черты, тоньше кость. Нижние пределы — чтобы подбородок не уходил в шею.
+            shape: Shape {
+                rugged: -0.3,
+                longnose: (plain.shape.longnose - 0.3).clamp(-0.6, 0.0),
+                square: (plain.shape.square - 0.4).clamp(-0.8, -0.4),
+                brow: 0.0,
+                heavy: plain.shape.heavy * 0.5,
+                ..plain.shape
+            },
             ..plain
         },
         Role::Child => Outfit {

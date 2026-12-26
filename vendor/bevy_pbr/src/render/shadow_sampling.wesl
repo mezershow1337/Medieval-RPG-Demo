@@ -183,24 +183,20 @@ fn sample_shadow_map_jimenez_fourteen(
     let uv_offset_scale = calculate_uv_offset_scale_jimenez_fourteen(texel_size, blur_size);
 
     // https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare (slides 120-135)
-    let sample_offset0 = (rotation_matrix * utils::SPIRAL_OFFSET_0_) * uv_offset_scale;
-    let sample_offset1 = (rotation_matrix * utils::SPIRAL_OFFSET_1_) * uv_offset_scale;
-    let sample_offset2 = (rotation_matrix * utils::SPIRAL_OFFSET_2_) * uv_offset_scale;
-    let sample_offset3 = (rotation_matrix * utils::SPIRAL_OFFSET_3_) * uv_offset_scale;
-    let sample_offset4 = (rotation_matrix * utils::SPIRAL_OFFSET_4_) * uv_offset_scale;
-    let sample_offset5 = (rotation_matrix * utils::SPIRAL_OFFSET_5_) * uv_offset_scale;
-    let sample_offset6 = (rotation_matrix * utils::SPIRAL_OFFSET_6_) * uv_offset_scale;
-    let sample_offset7 = (rotation_matrix * utils::SPIRAL_OFFSET_7_) * uv_offset_scale;
+    // Medieval RPG patch: the axes of the spiral are rotated and scaled once, instead of rotating and
+    // scaling each of the eight offsets: the same points for a third of the instructions.
+    let ax = rotation_matrix[0] * uv_offset_scale;
+    let ay = rotation_matrix[1] * uv_offset_scale;
 
     var sum = 0.0;
-    sum += sample_shadow_map_hardware(light_local + sample_offset0, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset1, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset2, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset3, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset4, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset5, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset6, depth, array_index);
-    sum += sample_shadow_map_hardware(light_local + sample_offset7, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ax * utils::SPIRAL_OFFSET_0_.x + ay * utils::SPIRAL_OFFSET_0_.y, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ay * utils::SPIRAL_OFFSET_1_.y, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ax * utils::SPIRAL_OFFSET_2_.x + ay * utils::SPIRAL_OFFSET_2_.y, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ax * utils::SPIRAL_OFFSET_3_.x, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ax * utils::SPIRAL_OFFSET_4_.x + ay * utils::SPIRAL_OFFSET_4_.y, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ay * utils::SPIRAL_OFFSET_5_.y, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ax * utils::SPIRAL_OFFSET_6_.x + ay * utils::SPIRAL_OFFSET_6_.y, depth, array_index);
+    sum += sample_shadow_map_hardware(light_local + ax * utils::SPIRAL_OFFSET_7_.x, depth, array_index);
     return sum / 8.0;
 }
 
@@ -465,45 +461,25 @@ fn sample_shadow_cubemap_jittered(
 ) -> f32 {
     let rotation_matrix = random_rotation_matrix(frag_coord_xy, temporal);
 
-    let sample_offset0 = rotation_matrix * utils::SPIRAL_OFFSET_0_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset1 = rotation_matrix * utils::SPIRAL_OFFSET_1_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset2 = rotation_matrix * utils::SPIRAL_OFFSET_2_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset3 = rotation_matrix * utils::SPIRAL_OFFSET_3_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset4 = rotation_matrix * utils::SPIRAL_OFFSET_4_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset5 = rotation_matrix * utils::SPIRAL_OFFSET_5_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset6 = rotation_matrix * utils::SPIRAL_OFFSET_6_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-    let sample_offset7 = rotation_matrix * utils::SPIRAL_OFFSET_7_ *
-        POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
-
     // Create an orthonormal basis so we can apply a 2D sampling pattern to a
     // cubemap.
     let basis = orthonormalize(normalize(light_local)) * scale * distance_to_light;
 
+    // Medieval RPG patch: the axes of the spiral are rotated and laid on the basis once, instead of
+    // doing it for each of the eight offsets.
+    let ax = (basis[0] * rotation_matrix[0].x + basis[1] * rotation_matrix[0].y) * POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
+    let ay = (basis[0] * rotation_matrix[1].x + basis[1] * rotation_matrix[1].y) * POINT_SHADOW_TEMPORAL_OFFSET_SCALE;
+
     var sum: f32 = 0.0;
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset0, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset1, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset2, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset3, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset4, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset5, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset6, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    sum += sample_shadow_cubemap_at_offset(
-        sample_offset7, 0.125, basis[0], basis[1], light_local, depth, light_id);
-    return sum;
+    sum += sample_shadow_cubemap_hardware(light_local + ax * utils::SPIRAL_OFFSET_0_.x + ay * utils::SPIRAL_OFFSET_0_.y, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ay * utils::SPIRAL_OFFSET_1_.y, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ax * utils::SPIRAL_OFFSET_2_.x + ay * utils::SPIRAL_OFFSET_2_.y, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ax * utils::SPIRAL_OFFSET_3_.x, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ax * utils::SPIRAL_OFFSET_4_.x + ay * utils::SPIRAL_OFFSET_4_.y, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ay * utils::SPIRAL_OFFSET_5_.y, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ax * utils::SPIRAL_OFFSET_6_.x + ay * utils::SPIRAL_OFFSET_6_.y, depth, light_id);
+    sum += sample_shadow_cubemap_hardware(light_local + ax * utils::SPIRAL_OFFSET_7_.x, depth, light_id);
+    return sum / 8.0;
 }
 
 fn sample_shadow_cubemap(

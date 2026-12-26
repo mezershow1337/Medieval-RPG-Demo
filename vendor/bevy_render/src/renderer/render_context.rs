@@ -1,6 +1,6 @@
 use crate::diagnostic::internal::DiagnosticsRecorder;
 use crate::render_phase::TrackedRenderPass;
-use crate::render_resource::{CommandEncoder, RenderPassDescriptor};
+use crate::render_resource::{Buffer, CommandEncoder, RenderPassDescriptor};
 use crate::renderer::{wgpu_wrapper, RenderDevice};
 use alloc::borrow::Cow;
 use bevy_derive::{Deref, DerefMut};
@@ -72,6 +72,8 @@ struct SharedEncoder {
     total: Duration,
     /// How much goes into one encoder: a share of the `total` of the last frame.
     limit: Duration,
+    /// Not to close the encoder now, see [`keep_encoder_open`].
+    keep: bool,
 }
 
 impl SharedEncoder {
@@ -105,6 +107,28 @@ pub fn share_encoder(last: Duration) {
 pub fn stop_sharing_encoder(pending: &mut PendingCommandBuffers) -> Duration {
     pending.take_shared();
     SHARED.take().map_or(Duration::ZERO, |shared| shared.total)
+}
+
+/// Medieval RPG patch: while `keep` is on, the common encoder is not cut into pieces. Between two
+/// encoders wgpu waits for everything the first one still computes and the second one reads, and
+/// passes that are meant to overlap on the GPU ([`passes_overlap`]) would not.
+pub fn keep_encoder_open(keep: bool) {
+    SHARED.with_borrow_mut(|shared| {
+        if let Some(shared) = shared {
+            shared.keep = keep;
+        }
+    });
+}
+
+/// Medieval RPG patch: whether heavy compute work (ambient occlusion, the maps of the sky) runs on
+/// the GPU at the same time as passes that only draw depth.
+///
+/// Depth passes are limited by the fixed-function part of the GPU: triangle setup, rasterization,
+/// depth test. Its shader cores are almost idle meanwhile. A compute dispatch that isn't separated
+/// from them by a barrier takes these idle cores. `MRPG_OVERLAP=0` brings back the order of Bevy.
+pub fn passes_overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MRPG_OVERLAP").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
@@ -303,7 +327,7 @@ impl RenderContextState {
             if let Some(encoder) = self.0.command_encoder.take() {
                 shared.open = Some(encoder);
             }
-            if shared.spent > shared.limit {
+            if shared.spent > shared.limit && !shared.keep {
                 shared.close();
             }
         });
@@ -382,6 +406,25 @@ impl<'w, 's> RenderContext<'w, 's> {
     pub fn command_encoder(&mut self) -> &mut CommandEncoder {
         self.ensure_device();
         self.state.command_encoder(self.system_name.as_str())
+    }
+
+    /// Medieval RPG patch: puts buffers that compute shaders have just written into the state in
+    /// which draws use them: `indirect` as draw parameters, `read` as read-only storage.
+    ///
+    /// wgpu would do it anyway, but only at the first pass that uses a buffer, and there the GPU
+    /// would wait for all the compute work recorded in between.
+    pub fn prepare_for_draws<'a>(
+        &mut self,
+        indirect: impl Iterator<Item = &'a Buffer>,
+        read: impl Iterator<Item = &'a Buffer>,
+    ) {
+        let to = |state| move |buffer: &'a Buffer| wgpu::BufferTransition { buffer: &**buffer, state };
+        self.command_encoder().transition_resources(
+            indirect
+                .map(to(wgpu::BufferUses::INDIRECT))
+                .chain(read.map(to(wgpu::BufferUses::STORAGE_READ_ONLY))),
+            core::iter::empty(),
+        );
     }
 
     /// Begins a tracked render pass with the given descriptor.

@@ -49,6 +49,11 @@ pub struct SkyMaterial {
     #[texture(4)]
     #[sampler(5)]
     pub mountains: Handle<Image>,
+    /// Прежняя карта облаков: новая сменяет её плавно (`cloud_map.rs`).
+    #[texture(6)]
+    pub clouds_before: Handle<Image>,
+    #[uniform(7)]
+    pub before: crate::cloud_map::CloudBefore,
 }
 
 impl Material for SkyMaterial {
@@ -107,6 +112,10 @@ pub struct WaterExt {
     #[texture(106)]
     #[sampler(107)]
     pub mountains: Option<Handle<Image>>,
+    /// Небо без объёмных облаков и гор (water_sky.rs).
+    #[texture(108)]
+    #[sampler(109)]
+    pub sky: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for WaterExt {
@@ -149,6 +158,7 @@ pub fn water_material(m: &Mood, map: Option<Handle<Image>>, full: bool) -> Water
             clouds: None,
             dome: default(),
             mountains: None,
+            sky: None,
         },
     }
 }
@@ -500,6 +510,13 @@ mod tests {
         assert_eq!(f32_to_f16(0.5), 0x3800);
         assert_eq!(f32_to_f16(2.0), 0x4000);
         assert_eq!(f32_to_f16(0.0), 0);
+    }
+
+    /// Карта неба не повёрнута: шейдер света (`bevy_shaders.rs`) читает её без поворота.
+    #[test]
+    fn sky_map_is_not_rotated() {
+        let env = SkyEnvironment { diffuse: Handle::default(), specular: Handle::default() };
+        assert_eq!(sky_environment_light(&env, &crate::graphics::mood()).rotation, Quat::IDENTITY);
     }
 
     /// На закате горизонт со стороны солнца ярче и теплее, чем с противоположной,

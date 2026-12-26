@@ -8,7 +8,7 @@ import package::{
         mesh_functions,
         skinning,
         morph,
-        morph::{morph_position, morph_normal, morph_tangent},
+        morph::{morph_position, morph_normal, morph_tangent, morph_use, morph_descriptors, morph_targets},
         mesh_view_bindings::view,
         view_transformations::position_world_to_clip,
     },
@@ -17,7 +17,36 @@ import package::{
 @if(DEFERRED_PREPASS)
 import package::render::rgb9e5;
 
-@if(MORPH_TARGETS)
+// Medieval RPG patch: the shape of this frame and the position in the last one, in one pass over
+// the targets in use, see `morph.wesl`.
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+struct MorphedVertex {
+    vertex: UncompressedVertex,
+    prev_position: vec3<f32>,
+}
+
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+fn morph_vertex_and_prev(vertex_in: UncompressedVertex, instance_index: u32) -> MorphedVertex {
+    var out: MorphedVertex;
+    out.vertex = vertex_in;
+    out.prev_position = vertex_in.position;
+    let vertex_index = vertex_in.index - mesh[instance_index].first_vertex_index;
+    let descriptor = morph_descriptors[mesh[instance_index].morph_descriptor_index];
+    for (var i: u32 = 0u; i < descriptor.weight_count; i ++) {
+        let target_use = morph_use(descriptor, i);
+        let at = descriptor.targets_offset + target_use.target_index * descriptor.vertex_count + vertex_index;
+        let shift = morph_targets[at].position;
+        out.vertex.position += target_use.weight * shift;
+        out.prev_position += target_use.prev_weight * shift;
+        @if(VERTEX_NORMALS)
+        out.vertex.normal += target_use.weight * morph_targets[at].normal;
+        @if(VERTEX_TANGENTS)
+        out.vertex.tangent += vec4(target_use.weight * morph_targets[at].tangent, 0.0);
+    }
+    return out;
+}
+
+@if(MORPH_TARGETS && SKINS_USE_UNIFORM_BUFFERS)
 // The instance_index parameter must match vertex_in.instance_index. This is a work around for a wgpu dx12 bug.
 // See https://github.com/gfx-rs/naga/issues/2416
 fn morph_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> UncompressedVertex  {
@@ -41,7 +70,7 @@ fn morph_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> Uncompres
     return vertex;
 }
 
-@if(MORPH_TARGETS)
+@if(MORPH_TARGETS && SKINS_USE_UNIFORM_BUFFERS)
 /// Returns the morphed position of the given vertex from the previous frame.
 ///
 /// This function is used for motion vector calculation, and, as such, it doesn't
@@ -71,9 +100,13 @@ fn morph_prev_vertex(vertex_in: UncompressedVertex, instance_index: u32) -> Unco
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let uncompressed_vertex_no_morph = decompress_vertex(vertex_no_morph, vertex_no_morph.instance_index);
-@if(MORPH_TARGETS)
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+    let morphed = morph_vertex_and_prev(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+    var vertex = morphed.vertex;
+@if(MORPH_TARGETS && SKINS_USE_UNIFORM_BUFFERS)
     var vertex = morph_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
-@else
+@if(!MORPH_TARGETS)
     var vertex = uncompressed_vertex_no_morph;
 
     let mesh_world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
@@ -131,12 +164,11 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @if(MOTION_VECTOR_PREPASS) {
 
     // Take morph targets into account.
-@if(MORPH_TARGETS && HAS_PREVIOUS_MORPH)
-    let prev_vertex = morph_prev_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
-@elif(MORPH_TARGETS)
-    let prev_vertex = uncompressed_vertex_no_morph;
-@else   // MORPH_TARGETS
-    let prev_vertex = uncompressed_vertex_no_morph;
+    var prev_vertex = uncompressed_vertex_no_morph;
+@if(MORPH_TARGETS && !SKINS_USE_UNIFORM_BUFFERS)
+    prev_vertex.position = morphed.prev_position;
+@if(MORPH_TARGETS && SKINS_USE_UNIFORM_BUFFERS && HAS_PREVIOUS_MORPH)
+    prev_vertex = morph_prev_vertex(uncompressed_vertex_no_morph, vertex_no_morph.instance_index);
 
     // Take skinning into account.
 @if(SKINNED && HAS_PREVIOUS_SKIN)

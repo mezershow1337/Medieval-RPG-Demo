@@ -10,12 +10,10 @@
 //! Source code base on SSRT3 implementation
 //! https://github.com/cdrinmatane/SSRT3
 
-import bevy_render::maths::fast_acos;
-
 import bevy_render::{
     view::View,
     globals::Globals,
-    maths::{PI, HALF_PI},
+    maths::PI,
 };
 
 @group(0) @binding(0) var preprocessed_depth: texture_2d<f32>;
@@ -58,6 +56,12 @@ fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>) -> f32 
     let depth_bottom = depths_bottom_right.x;
     let depth_right = depths_bottom_right.z;
 
+    // Medieval RPG patch: the sky has no edges to keep (its depth is zero, and so was the scale below).
+    if depth_center <= 0.0 {
+        textureStore(depth_differences, pixel_coordinates, vec4<u32>(0u));
+        return depth_center;
+    }
+
     // Calculate the depth differences (large differences represent object edges)
     var edge_info = vec4<f32>(depth_left, depth_right, depth_top, depth_bottom) - depth_center;
     let slope_left_right = (edge_info.y - edge_info.x) * 0.5;
@@ -86,49 +90,49 @@ fn load_normal_view_space(uv_normals: vec2<f32>) -> vec3<f32> {
     return view_from_world * world_normal;
 }
 
-fn reconstruct_view_space_position(depth: f32, uv: vec2<f32>) -> vec3<f32> {
-    let clip_xy = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - 2.0 * uv.y);
-    let t = view.view_from_clip * vec4<f32>(clip_xy, depth, 1.0);
-    let view_xyz = t.xyz / t.w;
-    return view_xyz;
+// Medieval RPG patch: the same occlusion as in Bevy with half the arithmetic. The shader is all
+// arithmetic (18 samples per pixel, two horizon angles each), and on a 1920x1080 screen it was one of
+// the longest passes of the frame.
+//
+// - A view-space position is a ray through the pixel times the distance along the view axis
+//   (`near / depth`, the projection is perspective with an infinite reversed depth), so the inverse
+//   projection matrix is not needed for every sample.
+// - The slice angles come from dot products with vectors found once per pixel. The view vector has
+//   length one, so the back face of a sample needs no second difference vector and no `normalize`.
+// - Angles are counted in units of PI from the start: they are only used as fractions of the half circle.
+// - Where nothing is drawn (sky) nothing is computed.
+
+/// Polynomial approximation of `acos(x) / PI` (`fast_acos` in bevy_render::maths).
+fn fast_acos_over_pi(x: f32) -> f32 {
+    let a = abs(x);
+    let res = (0.5 - 0.0498419184 * a) * sqrt(saturate(1.0 - a));
+    return select(1.0 - res, res, x >= 0.0);
 }
 
-fn load_and_reconstruct_view_space_position(uv: vec2<f32>, sample_mip_level: f32) -> vec3<f32> {
-    let depth = textureSampleLevel(preprocessed_depth, linear_clamp_sampler, uv, sample_mip_level).r;
-    return reconstruct_view_space_position(depth, uv);
-}
-
-fn updateSectors(
-    min_horizon: f32,
-    max_horizon: f32,
-    samples_per_slice: f32,
-    bitmask: u32,
-) -> u32 {
-    let start_horizon = u32(min_horizon * samples_per_slice);
-    let angle_horizon = u32(ceil((max_horizon - min_horizon) * samples_per_slice));
-
-    return insertBits(bitmask, 0xFFFFFFFFu, start_horizon, angle_horizon);
-}
-
-fn processSample(
+/// Sectors of the slice covered by one sample, as bits. `depth` is the raw depth of the sample.
+fn occluded_sectors(
     delta_position: vec3<f32>,
+    depth: f32,
     view_vec: vec3<f32>,
     sampling_direction: f32,
-    n: vec2<f32>,
+    n: f32,
     samples_per_slice: f32,
-    bitmask: ptr<function, u32>,
-) {
-    let delta_position_back_face = delta_position - view_vec * settings.thickness;
+) -> u32 {
+    // The back face is `thickness` further along the view vector: `delta_position - view_vec * thickness`.
+    let front_dot = dot(delta_position, view_vec);
+    let back_dot = front_dot - settings.thickness;
+    let front_sq = dot(delta_position, delta_position);
+    let back_sq = front_sq - settings.thickness * (front_dot + back_dot);
 
-    var front_back_horizon = vec2(
-        fast_acos(dot(normalize(delta_position), view_vec)),
-        fast_acos(dot(normalize(delta_position_back_face), view_vec)),
-    );
+    let front = saturate(n - sampling_direction * fast_acos_over_pi(front_dot * inverseSqrt(front_sq)));
+    let back = saturate(n - sampling_direction * fast_acos_over_pi(back_dot * inverseSqrt(max(back_sq, 1e-10))));
+    let min_horizon = select(front, back, sampling_direction >= 0.0);
+    let max_horizon = select(back, front, sampling_direction >= 0.0);
 
-    front_back_horizon = saturate(fma(vec2(sampling_direction), -front_back_horizon * (1.0 / PI), n));
-    front_back_horizon = select(front_back_horizon.xy, front_back_horizon.yx, sampling_direction >= 0.0);
-
-    *bitmask = updateSectors(front_back_horizon.x, front_back_horizon.y, samples_per_slice, *bitmask);
+    let start_horizon = u32(min_horizon * samples_per_slice);
+    let angle_horizon = u32(ceil((max_horizon - min_horizon) * samples_per_slice));
+    // Nothing is drawn at the sample: it occludes nothing.
+    return select(0u, ((1u << angle_horizon) - 1u) << start_horizon, depth > 0.0);
 }
 
 @compute
@@ -140,39 +144,58 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let pixel_coordinates = vec2<i32>(global_id.xy);
     let uv = (vec2<f32>(pixel_coordinates) + 0.5) / view.viewport.zw;
 
-    var pixel_depth = calculate_neighboring_depth_differences(pixel_coordinates);
-    pixel_depth += 0.00001; // Avoid depth precision issues
+    let drawn_depth = calculate_neighboring_depth_differences(pixel_coordinates);
+    if drawn_depth <= 0.0 {
+        textureStore(ambient_occlusion, pixel_coordinates, vec4<f32>(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    let pixel_depth = drawn_depth + 0.00001; // Avoid depth precision issues
 
-    let pixel_position = reconstruct_view_space_position(pixel_depth, uv);
+    let projection = view.clip_from_view;
+    let near = projection[3][2];
+    // View-space ray of a point of the screen, one unit along the view axis: `uv * ray_scale + ray_offset`.
+    let ray_scale = vec2<f32>(2.0, -2.0) / vec2<f32>(projection[0][0], projection[1][1]);
+    let pixel_ray = uv * ray_scale + (projection[2].xy + vec2<f32>(-1.0, 1.0)) / vec2<f32>(projection[0][0], projection[1][1]);
+    let pixel_distance = near / pixel_depth;
+    let pixel_position = pixel_ray * pixel_distance;
+
     let normals_size = vec2<f32>(textureDimensions(normals));
     let uv_normals = (vec2<f32>(pixel_coordinates) + 0.5 + view.viewport.xy) / normals_size;
     let pixel_normal = load_normal_view_space(uv_normals);
-    let view_vec = normalize(-pixel_position);
+    let view_vec = normalize(vec3<f32>(-pixel_ray, 1.0));
 
     let noise = load_noise(pixel_coordinates);
     let safe_radius = max(settings.radius, 0.0001);
-    let sample_scale = (-0.5 * safe_radius * view.clip_from_view[0][0]) / pixel_position.z;
+    let sample_scale = 0.5 * safe_radius * projection[0][0] / pixel_distance;
 
-    var visibility = 0.0;
+    let normal_dot_view = dot(pixel_normal, view_vec);
+    let normal_sq = dot(pixel_normal, pixel_normal);
+    let view_cross_normal = cross(view_vec, pixel_normal).xy;
+
     var occluded_sample_count = 0u;
     for (var slice_t = 0.0; slice_t < slice_count; slice_t += 1.0) {
         let slice = slice_t + noise.x;
         let phi = (PI / slice_count) * slice;
         let omega = vec2<f32>(cos(phi), sin(phi));
 
-        let direction = vec3<f32>(omega.xy, 0.0);
-        let orthographic_direction = direction - (dot(direction, view_vec) * view_vec);
-        let axis = cross(direction, view_vec);
-        let projected_normal = pixel_normal - axis * dot(pixel_normal, axis);
-        let projected_normal_length = length(projected_normal);
+        // direction = vec3(omega, 0), axis = cross(direction, view_vec): perpendicular to both, so
+        // dot(pixel_normal, axis) = dot(direction, cross(view_vec, pixel_normal)) and
+        // |axis|^2 = 1 - direction_dot_view^2.
+        // The projected normal is pixel_normal - axis * normal_dot_axis.
+        let direction_dot_view = dot(omega, view_vec.xy);
+        let normal_dot_axis = dot(omega, view_cross_normal);
+        let projected_normal_sq = normal_sq - normal_dot_axis * normal_dot_axis * (1.0 + direction_dot_view * direction_dot_view);
 
-        let sign_norm = sign(dot(orthographic_direction, projected_normal));
-        let cos_norm = saturate(dot(projected_normal, view_vec) / projected_normal_length);
-        let n = vec2((HALF_PI - sign_norm * fast_acos(cos_norm)) * (1.0 / PI));
+        let sign_norm = sign(dot(omega, pixel_normal.xy) - direction_dot_view * normal_dot_view);
+        let cos_norm = saturate(normal_dot_view * inverseSqrt(max(projected_normal_sq, 1e-10)));
+        let n = 0.5 - sign_norm * fast_acos_over_pi(cos_norm);
 
         var bitmask = 0u;
 
         let sample_mul = vec2<f32>(omega.x, -omega.y) * sample_scale;
+        let ray_mul = sample_mul * ray_scale;
+        // * view.viewport.zw gets us from [0, 1] to [0, viewport_size], which is needed for this to get the correct mip levels
+        let mip_offset = log2(length(sample_mul * view.viewport.zw)) - 3.3; // https://github.com/GameTechDev/XeGTAO#memory-bandwidth-bottleneck
         for (var sample_t = 0.0; sample_t < samples_per_slice_side; sample_t += 1.0) {
             var sample_noise = (slice_t + sample_t * samples_per_slice_side) * 0.6180339887498948482;
             sample_noise = fract(noise.y + sample_noise);
@@ -181,22 +204,24 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
             s *= s; // https://github.com/GameTechDev/XeGTAO#sample-distribution
             let sample = s * sample_mul;
 
-            // * view.viewport.zw gets us from [0, 1] to [0, viewport_size], which is needed for this to get the correct mip levels
-            let sample_mip_level = clamp(log2(length(sample * view.viewport.zw)) - 3.3, 0.0, 5.0); // https://github.com/GameTechDev/XeGTAO#memory-bandwidth-bottleneck
-            let sample_position_1 = load_and_reconstruct_view_space_position(uv + sample, sample_mip_level);
-            let sample_position_2 = load_and_reconstruct_view_space_position(uv - sample, sample_mip_level);
+            let sample_mip_level = clamp(log2(s) + mip_offset, 0.0, 5.0);
+            let depth_1 = textureSampleLevel(preprocessed_depth, linear_clamp_sampler, uv + sample, sample_mip_level).r;
+            let depth_2 = textureSampleLevel(preprocessed_depth, linear_clamp_sampler, uv - sample, sample_mip_level).r;
+            let distance_1 = near / depth_1;
+            let distance_2 = near / depth_2;
 
-            let sample_difference_1 = sample_position_1 - pixel_position;
-            let sample_difference_2 = sample_position_2 - pixel_position;
+            let ray_step = s * ray_mul;
+            let sample_difference_1 = vec3<f32>((pixel_ray + ray_step) * distance_1 - pixel_position, pixel_distance - distance_1);
+            let sample_difference_2 = vec3<f32>((pixel_ray - ray_step) * distance_2 - pixel_position, pixel_distance - distance_2);
 
-            processSample(sample_difference_1, view_vec, -1.0, n, samples_per_slice_side * 2.0, &bitmask);
-            processSample(sample_difference_2, view_vec, 1.0, n, samples_per_slice_side * 2.0, &bitmask);
+            bitmask |= occluded_sectors(sample_difference_1, depth_1, view_vec, -1.0, n, samples_per_slice_side * 2.0);
+            bitmask |= occluded_sectors(sample_difference_2, depth_2, view_vec, 1.0, n, samples_per_slice_side * 2.0);
         }
 
         occluded_sample_count += countOneBits(bitmask);
     }
 
-    visibility = 1.0 - f32(occluded_sample_count) / (slice_count * 2.0 * samples_per_slice_side);
+    var visibility = 1.0 - f32(occluded_sample_count) / (slice_count * 2.0 * samples_per_slice_side);
 
     visibility = clamp(visibility, 0.03, 1.0);
 

@@ -198,12 +198,13 @@ pub fn run(start: crate::menu::Start) {
         .add_plugins(crate::gpu_upload::GpuUploadPlugin)
         .add_plugins(crate::tex_stream::TexStreamPlugin)
         .add_plugins(crate::mesh_bounds::MeshBoundsPlugin)
+        .add_plugins(crate::mesh_order::MeshOrderPlugin)
         .add_plugins(rig::RigPlugin)
         .add_plugins(crate::vegetation::VegetationPlugin)
         .add_plugins((crate::far_terrain::FarTerrainPlugin, crate::highland_flora::HighlandFloraPlugin))
         .add_plugins((crate::water::WaterPlugin, crate::swim::SwimPlugin, crate::sea_life::SeaLifePlugin, crate::seabed::SeabedPlugin, crate::wildlife::WildlifePlugin))
         .add_plugins(crate::static_bounds::StaticBoundsPlugin)
-        .add_plugins((crate::cascade_turns::CascadeTurnsPlugin, crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin))
+        .add_plugins((crate::cascade_turns::CascadeTurnsPlugin, crate::fast_cascades::FastCascadesPlugin, crate::fast_views::FastViewsPlugin, crate::depth_pyramid::DepthPyramidPlugin, crate::batch_lists::BatchListsPlugin, crate::sea_pass::SeaPassPlugin, crate::glow::GlowPlugin, crate::screen_pass::ScreenPassPlugin))
         .add_plugins((crate::bevy_shaders::BevyShadersPlugin, crate::shader_override::ShaderOverridePlugin))
         .add_plugins(crate::loot_client::LootClientPlugin)
         .add_plugins(crate::doors::DoorClientPlugin)
@@ -241,7 +242,7 @@ pub fn run(start: crate::menu::Start) {
         .insert_resource(NetState::default())
         .insert_resource(start)
         .add_plugins((crate::settings::SettingsPlugin, crate::detail_lod::DetailLodPlugin, crate::item_lod::ItemLodPlugin, crate::menu::MenuPlugin, crate::loading::LoadingPlugin))
-        .add_plugins(level::LevelCollidersPlugin)
+        .add_plugins((level::LevelCollidersPlugin, level::shadow_tiles::ShadowTilesPlugin, level::cover::CoverPlugin))
         .insert_resource(RemoteIndex::default())
         .init_resource::<crate::npc_motion::SnapClock>()
         .insert_resource(PlayerNames::default())
@@ -308,6 +309,8 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
 /// умолчанию 8), потом игра выходит.
 /// Одна загрузка уровня на много снимков: на программном рендере это минуты и гигабайты.
 /// `имя@часы:…` — снимок в другое время суток (`@75.5` — 03:30 четвёртых суток).
+/// `имя:…>vx,vz` — замер на ходу: камера едет с этой скоростью (м/с по осям X и Z), держась той же высоты над
+/// землёй, `>vx,vz,градусы` — и поворачивается (градусов в секунду).
 /// Рядом со снимками — `speed.txt`: FPS, средний, 99-й процентиль и худший кадр (мс) каждой точки,
 /// без первой трети стоянки (переезд камеры и подгрузка).
 #[allow(clippy::too_many_arguments)]
@@ -321,6 +324,7 @@ fn shot_tour(
     mut world_time: ResMut<Time<Virtual>>,
     scene: Option<Res<crate::settings::SceneTarget>>,
     mut speed: Local<SpotSpeed>,
+    mut set_off: Local<f32>,
 ) {
     // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
     // собираются минуту-другую, кадры тем временем идут быстро и пустые (чёрные снимки).
@@ -344,7 +348,7 @@ fn shot_tour(
     let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
     let (i, n, base) = &mut *state;
     *n += 1;
-    let Some(TourView { name, at, tf }) = views.get(*i) else {
+    let Some(view @ TourView { name, at, .. }) = views.get(*i) else {
         if *n > 12 {
             exit.write(AppExit::Success);
         }
@@ -352,33 +356,46 @@ fn shot_tour(
     };
     if *n == 1 {
         speed.0.clear();
+        *set_off = real.elapsed_secs();
     }
     for mut c in &mut cams {
-        *c = *tf;
+        *c = view.camera(real.elapsed_secs() - *set_off);
     }
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
     // Упрощённые копии людей и вещей или участки дальней земли ещё строятся или ждут выгрузки в
-    // видеокарту — снимать и мерить рано.
-    if crate::person_lod::building() || crate::item_lod::building() || crate::far_terrain::building() || crate::gpu_upload::uploads_pending() > 0 {
+    // видеокарту — снимать и мерить рано. На ходу новое строится всё время: это часть замера, ждём только
+    // перед стартом.
+    let building = crate::person_lod::building()
+        || crate::person_shadow::building()
+        || crate::item_lod::building()
+        || crate::far_terrain::building()
+        || level::shadow_tiles::building()
+        || level::cover::building()
+        || crate::gpu_upload::uploads_pending() > 0;
+    if building && (*n == 1 || !view.moves()) {
         *n = 0;
         return;
     }
     // Сменилось время — ждём дольше: свет неба пересчитывается в фоне.
     let changed = *i > 0 && at.is_some() && views[*i - 1].at != *at;
     let next: u32 = std::env::var("MRPG_TOUR_NEXT").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
-    // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди с исходными мешами,
-    // без упрощённых копий. `far` — то же про дальние горы (красят себя сами, а не лист во весь
-    // экран) и дальние тени (в каждом кадре). Между двумя снимками время мира стоит: люди на обоих
-    // снимках в тех же позах, и разница снимков — только от этого.
+    // `MRPG_TOUR_AB=1`: у каждой точки ещё снимок `<имя>_base.png` — люди, звери и вещи с
+    // исходными мешами, без упрощённых копий. `far` — то же про дальние горы (красят себя сами, а
+    // не лист во весь экран) и тени солнца (в каждом кадре, от самих мешей без плиток и вместе с
+    // тем, что закрыто крышами). Между двумя снимками время мира стоит: люди на обоих в тех же
+    // позах, и разница снимков — только от этого.
     let far = std::env::var("MRPG_TOUR_AB").is_ok_and(|v| v.trim() == "far");
     let set_base = |off: bool| {
         if far {
             crate::far_terrain::set_screen_off(off);
             crate::cascade_turns::set_off(off);
+            level::shadow_tiles::set_off(off);
+            level::cover::set_off(off);
         } else {
             crate::person_lod::set_off(off);
+            crate::item_lod::set_off(off);
         }
     };
     if *base {
@@ -402,15 +419,24 @@ fn shot_tour(
         world_time.unpause();
     }
     let hold = if *i == 0 { first } else if changed { next.max(16) } else { next };
+    // У пары и первый снимок — с замершего мира: сглаживание кадров на обоих успевает сойтись.
+    let pair = std::env::var_os("MRPG_TOUR_AB").is_some();
+    if pair && *n == hold {
+        world_time.pause();
+    }
+    let hold = if pair { hold + next } else { hold };
+    if *n == hold / 3 {
+        crate::perf_log::place_start();
+    }
     if *n > hold / 3 && !crate::perf_log::own_frame() {
         speed.0.push(real.delta_secs());
     }
     if *n >= hold {
         info!("обход: снимок {name}");
         speed.save(&format!("{dir}/speed.txt"), name);
+        crate::perf_log::place_done(name);
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(format!("{dir}/{name}.png")));
-        if std::env::var_os("MRPG_TOUR_AB").is_some() {
-            world_time.pause();
+        if pair {
             *base = true;
         } else {
             *i += 1;
@@ -419,11 +445,31 @@ fn shot_tour(
     }
 }
 
-/// Точка обхода: имя, время суток (с; `None` — как идёт) и камера.
+/// Точка обхода: имя, время суток (с; `None` — как идёт), камера, её скорость по земле (м/с) и поворот
+/// (радиан в секунду).
 struct TourView {
     name: String,
     at: Option<f64>,
     tf: Transform,
+    speed: Vec2,
+    turn: f32,
+}
+
+impl TourView {
+    fn moves(&self) -> bool {
+        self.speed != Vec2::ZERO || self.turn != 0.0
+    }
+
+    /// Камера через `t` секунд после старта: на той же высоте над землёй.
+    fn camera(&self, t: f32) -> Transform {
+        if !self.moves() {
+            return self.tf;
+        }
+        let from = self.tf.translation;
+        let to = from.xz() + self.speed * t;
+        let climb = crate::level::ground_y(to.x, to.y) - crate::level::ground_y(from.x, from.z);
+        Transform::from_translation(Vec3::new(to.x, from.y + climb, to.y)).with_rotation(Quat::from_rotation_y(self.turn * t) * self.tf.rotation)
+    }
 }
 
 /// Точки обхода: `MRPG_TOUR` или, если там `@файл`, — из файла (по точке на строку или через `;`):
@@ -444,6 +490,10 @@ fn tour_view(v: &str) -> Option<TourView> {
         None => (name, None),
     };
     let name = name.trim().to_string();
+    let (cam, go) = cam.split_once('>').unwrap_or((cam, ""));
+    let go: Vec<f32> = go.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let speed = go.get(..2).map_or(Vec2::ZERO, Vec2::from_slice);
+    let turn = go.get(2).map_or(0.0, |d| d.to_radians());
     // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
     if let Some(rest) = cam.strip_prefix('@') {
         let t: Vec<&str> = rest.split(',').map(str::trim).collect();
@@ -453,7 +503,7 @@ fn tour_view(v: &str) -> Option<TourView> {
             return None;
         }
         let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
-        return Some(TourView { name, at, tf });
+        return Some(TourView { name, at, tf, speed, turn });
     }
     let t: Vec<&str> = cam.split(',').map(str::trim).collect();
     let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
@@ -467,7 +517,7 @@ fn tour_view(v: &str) -> Option<TourView> {
         }
     }
     let tf = Transform::from_xyz(f[0], f[1], f[2]).looking_at(Vec3::new(f[3], f[4], f[5]), Vec3::Y);
-    Some(TourView { name, at, tf })
+    Some(TourView { name, at, tf, speed, turn })
 }
 
 /// Кадры (с) на точке обхода.
@@ -478,9 +528,12 @@ impl SpotSpeed {
     /// Строка в файл: имя, FPS, средний, 99-й процентиль и худший кадр (мс).
     fn save(&mut self, path: &str, name: &str) {
         use std::io::Write;
+        if self.0.is_empty() {
+            return;
+        }
         self.0.sort_by(f32::total_cmp);
-        let ms = 1000.0 * self.0.iter().sum::<f32>() / self.0.len().max(1) as f32;
-        let at = |share: f32| 1000.0 * self.0.get(((self.0.len() as f32 - 1.0) * share) as usize).copied().unwrap_or(0.0);
+        let ms = 1000.0 * self.0.iter().sum::<f32>() / self.0.len() as f32;
+        let at = |share: f32| 1000.0 * self.0[((self.0.len() as f32 - 1.0) * share) as usize];
         let line = format!("{name}\t{:.1}\t{ms:.2}\t{:.1}\t{:.1}\n", 1000.0 / ms.max(1e-3), at(0.99), at(1.0));
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
         if let Err(e) = file.and_then(|mut f| f.write_all(line.as_bytes())) {

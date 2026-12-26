@@ -7,11 +7,15 @@
 //! (`mountains::forest`, `far_alpine` в surface.wesl): издали видна тёмная полоса леса, а
 //! подошёл — те же деревья на том же месте. Расстановка детерминированная (от номера
 //! участка): у всех игроков и при каждом возвращении деревья те же.
+//!
+//! Расставляют участки фоновые потоки (`patches.rs`), а сами деревья заводит и убирает растительность, как в
+//! рощах старой карты (`vegetation::plant_cell`): понемногу, пока их не видно, и вдали — одним импостером.
+//! Раньше кадр ставил по три участка сразу, у каждого дерева все пять его ступеней, и на бегу у гор запинался.
 
 use crate::level::{PlantKind, mountains};
-use crate::vegetation::{PlantModels, spawn_plant};
+use crate::patches::{Area, Patches};
+use crate::vegetation::{PlantModels, plant_cell};
 use bevy::prelude::*;
-use std::collections::HashMap;
 
 /// Сторона участка, м.
 const TILE: f32 = 64.0;
@@ -21,8 +25,6 @@ const CELL: f32 = 7.0;
 const RADIUS: f32 = 760.0;
 /// Импостер дерева виден до сюда (полог на земле проступает с 620 м и полный к 820 м).
 const TREE_FAR: f32 = 780.0;
-/// Сколько участков засаживать за кадр.
-const PER_FRAME: usize = 3;
 
 pub struct HighlandFloraPlugin;
 
@@ -32,10 +34,15 @@ impl Plugin for HighlandFloraPlugin {
     }
 }
 
-#[derive(Default)]
-struct Tiles {
-    planted: HashMap<(i32, i32), Vec<Entity>>,
-    eye: Vec2,
+/// Какие участки нужны, если деревья видны до `radius` м: и те, что заходят в этот круг только краем.
+fn area(radius: f32) -> Area {
+    Area { side: TILE, radius: radius + TILE * 0.7, dense: 0.0, at_once: 12.0 }
+}
+
+/// Ближе этого деревья участка ставятся все разом (вход в игру, телепорт), дальше — понемногу. На ходу новый
+/// участок появляется чуть дальше (см. [`area`]).
+fn at_once(radius: f32) -> f32 {
+    radius - 5.0
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -118,64 +125,29 @@ pub fn tile_plants(t: (i32, i32)) -> Vec<crate::level::Plant> {
 
 fn stream(
     mut commands: Commands,
-    mut tiles: Local<Tiles>,
+    mut tiles: Local<Patches<Vec<crate::level::Plant>>>,
+    mut planted_for: Local<(f32, f32)>,
     lib: Option<Res<PlantModels>>,
     settings: Res<crate::settings::Settings>,
+    time: Res<Time>,
     eyes: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
 ) {
-    if !crate::far_terrain::far_active() {
-        // Дальнюю землю выключили в настройках — горный лес тоже убираем.
-        for (_, ents) in tiles.planted.drain() {
-            for e in ents {
-                commands.entity(e).despawn();
-            }
-        }
+    if lib.is_none() {
         return;
     }
-    let Some(lib) = lib else { return };
-    let Some(eye) = crate::graphics::active_camera(&eyes).map(|c| c.translation()) else { return };
+    let Some(eye) = crate::graphics::active_camera(&eyes).map(|c| c.translation().xz()) else { return };
     // Дальше купола неба деревьев не видно (там их закрывает дальняя земля, её полог крон
     // проступает раньше — `far_alpine`), так что и сажать их дальше незачем.
     let dome = crate::graphics::sky_dome_radius(&settings);
-    let radius = RADIUS.min(dome + 20.0);
-    let tree_far = TREE_FAR.min(dome);
-    let p = Vec2::new(eye.x, eye.z);
-    let center = |k: (i32, i32)| Vec2::new((k.0 as f32 + 0.5) * TILE, (k.1 as f32 + 0.5) * TILE);
-    // Убираем дальние участки.
-    if p.distance(tiles.eye) > 8.0 || tiles.planted.is_empty() {
-        tiles.eye = p;
-        let far: Vec<(i32, i32)> = tiles.planted.keys().copied().filter(|k| center(*k).distance(p) > radius + TILE * 1.5).collect();
-        for k in far {
-            for e in tiles.planted.remove(&k).unwrap_or_default() {
-                commands.entity(e).despawn();
-            }
-        }
-    }
-    // Сажаем недостающие, ближние — первыми.
-    let rect = crate::far_terrain::map_rect();
-    let r = (radius / TILE).ceil() as i32 + 1;
-    let (cx, cz) = ((p.x / TILE).floor() as i32, (p.y / TILE).floor() as i32);
-    let mut todo: Vec<((i32, i32), f32)> = Vec::new();
-    for dz in -r..=r {
-        for dx in -r..=r {
-            let k = (cx + dx, cz + dz);
-            let c = center(k);
-            let d = c.distance(p);
-            // Участки целиком внутри старой карты не трогаем.
-            let inside = c.x - TILE * 0.5 > rect.x && c.x + TILE * 0.5 < rect.y && c.y - TILE * 0.5 > rect.z && c.y + TILE * 0.5 < rect.w;
-            if d <= radius + TILE * 0.7 && !inside && !tiles.planted.contains_key(&k) {
-                todo.push((k, d));
-            }
-        }
-    }
-    todo.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (k, _) in todo.into_iter().take(PER_FRAME) {
-        let mut ents = Vec::new();
-        for plant in tile_plants(k) {
-            spawn_plant(&mut commands, &lib, &plant, Some(tree_far), &mut |e| ents.push(e));
-        }
-        tiles.planted.insert(k, ents);
-    }
+    let (radius, tree_far) = (RADIUS.min(dome + 20.0), TREE_FAR.min(dome));
+    // Дальности зашиты в ячейки: сменилась настройка — сажаем заново. Дальнюю землю выключили — горный лес
+    // тоже убираем.
+    let same = std::mem::replace(&mut *planted_for, (radius, tree_far)) == (radius, tree_far);
+    let eye = (same && crate::far_terrain::far_active()).then_some(eye);
+    let build = |k, _| Some(tile_plants(k)).filter(|plants| !plants.is_empty());
+    tiles.follow(&mut commands, &area(radius), eye, time.delta_secs(), build, |commands, plants| {
+        commands.spawn(plant_cell(plants, at_once(radius), Some(tree_far))).id()
+    });
 }
 
 #[cfg(test)]
@@ -199,5 +171,23 @@ mod tests {
         }
         assert!(low + high > 50, "в горах нет леса ({low} + {high})");
         assert!(tile_plants((0, 0)).is_empty());
+    }
+
+    /// На ходу участок появляется дальше, чем деревья ставятся все разом: они прибывают понемногу.
+    #[test]
+    fn new_tiles_start_out_of_sight() {
+        for radius in [RADIUS, 365.0] {
+            let area = area(radius);
+            for x in 0..200 {
+                for z in 0..200 {
+                    let (near, eye) = (Vec2::new(x as f32, z as f32) * 5.0, Vec2::ZERO);
+                    // Середина участка в `near + TILE / 2`; только что вошёл в круг.
+                    let d = (near + TILE * 0.5).distance(eye);
+                    if (area.radius - 3.0..=area.radius).contains(&d) {
+                        assert!(near.length() > at_once(radius), "{near}: до края {} м", near.length());
+                    }
+                }
+            }
+        }
     }
 }

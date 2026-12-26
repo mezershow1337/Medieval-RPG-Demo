@@ -77,6 +77,8 @@ struct SystemTaskMetadata {
     is_send: bool,
     /// Is `true` if the system is exclusive.
     is_exclusive: bool,
+    /// Medieval RPG patch: is `true` if the system may sleep for long (see `WaitsMarker`).
+    waits: bool,
 }
 
 /// The result of running a system that is sent across a channel.
@@ -211,6 +213,7 @@ impl SystemExecutor for MultiThreadedExecutor {
                 dependents: schedule.system_dependents[index].clone(),
                 is_send: schedule.systems[index].system.is_send(),
                 is_exclusive: schedule.systems[index].access.is_exclusive(),
+                waits: schedule.systems[index].system.waits(),
             });
             // A system with no dependencies is a starting system.
             if schedule.system_dependencies[index] == 0 {
@@ -537,7 +540,7 @@ impl ExecutorState {
             for system_index in ready_systems.ones() {
                 debug_assert!(!self.running_systems.contains(system_index));
                 let meta = &self.system_task_metadata[system_index];
-                if meta.is_send && !meta.is_exclusive && run_times[system_index].is_light() {
+                if meta.is_send && !meta.is_exclusive && !meta.waits && run_times[system_index].is_light() {
                     light = true;
                     continue;
                 }
@@ -797,11 +800,14 @@ impl ExecutorState {
             context.system_completed(system_index, res);
         };
 
-        if system_meta.is_send {
-            context.scope.spawn(task);
-        } else {
+        if !system_meta.is_send {
             self.local_thread_running = true;
             context.scope.spawn_on_external(task);
+        } else if system_meta.waits {
+            // Medieval RPG patch: no thread of the pool falls asleep in this system.
+            context.scope.spawn_on_scope(task);
+        } else {
+            context.scope.spawn(task);
         }
     }
 

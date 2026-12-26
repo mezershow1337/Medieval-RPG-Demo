@@ -2,6 +2,7 @@
 //! Используется и клиентом (движение), и сервером (проверка, что игрок не в стене).
 
 use bevy::prelude::*;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Aabb {
@@ -161,17 +162,18 @@ impl Grid {
 
 /// Все твёрдые коробки уровня (поле `.0`) плюс ускоритель поиска и карта высот.
 /// Создавать через [`LevelColliders::new`]: после создания коробки не меняются.
+/// Копия ничего не весит, данные у всех копий общие: их берут с собой фоновые потоки (`patches.rs`).
 #[derive(Resource, Default, Clone)]
-pub struct LevelColliders(pub Vec<Aabb>, Accel);
+pub struct LevelColliders(pub Arc<Vec<Aabb>>, Accel);
 
 #[derive(Clone, Default)]
 struct Accel {
-    grid: Grid,
-    ground: Option<std::sync::Arc<HeightField>>,
+    grid: Arc<Grid>,
+    ground: Option<Arc<HeightField>>,
     /// Двери: их коробки лежат в конце `.0` (с индекса `first`), открытая дверь не мешает.
     /// Флаги общие для всех копий ресурса и меняются без `&mut` (сервер и клиент держат
     /// по своему `LevelColliders`, состояние приходит по сети).
-    doors: std::sync::Arc<DoorFlags>,
+    doors: Arc<DoorFlags>,
 }
 
 #[derive(Default)]
@@ -264,7 +266,7 @@ impl LevelColliders {
         boxes.extend(switches.iter().map(|(a, _)| *a));
         let switch_on = (0..groups).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let grid = Grid::build(&boxes);
-        LevelColliders(boxes, Accel { grid, ground: ground.map(std::sync::Arc::new), doors: std::sync::Arc::new(DoorFlags { first, open, leaf_first, leaf_of, leafless, bodies_first, gone, switch_first, switch_of, switch_on }) })
+        LevelColliders(Arc::new(boxes), Accel { grid: Arc::new(grid), ground: ground.map(Arc::new), doors: Arc::new(DoorFlags { first, open, leaf_first, leaf_of, leafless, bodies_first, gone, switch_first, switch_of, switch_on }) })
     }
 
     /// Неподвижные коробки, которых нет в раскладке уровня, а ставятся позже (прилавки торговцев:
@@ -276,9 +278,10 @@ impl LevelColliders {
         if same {
             return;
         }
-        self.0.truncate(end);
-        self.0.extend(extra);
-        self.1.grid = Grid::build(&self.0);
+        let boxes = Arc::make_mut(&mut self.0);
+        boxes.truncate(end);
+        boxes.extend(extra);
+        self.1.grid = Arc::new(Grid::build(boxes));
     }
 
     /// Включить или выключить группу коробок.

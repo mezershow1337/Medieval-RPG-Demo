@@ -1,6 +1,5 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
-    iter,
     mem::{self, ManuallyDrop},
     num::NonZeroU64,
     ptr::NonNull,
@@ -396,6 +395,90 @@ pub(crate) struct PendingWrites {
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
     copied_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
     instance_flags: wgt::InstanceFlags,
+    /// Medieval RPG patch.
+    uploads: Uploads,
+}
+
+/// Medieval RPG patch: uploads to buffers that aren't in the command encoder yet.
+///
+/// wgpu records every upload on its own: a barrier, then a copy. A frame of the game has about two
+/// hundred of them, most are a few dozen bytes, and at each barrier the GPU waits for the previous
+/// copy. Here they are put off until the submission and recorded together, behind a single barrier.
+/// It is the same data in the same places: an upload that overlaps an earlier one still waits for it.
+///
+/// `MRPG_UPLOADS=0` records every upload right away.
+#[derive(Debug, Default)]
+struct Uploads {
+    /// The staging buffer where small pieces of data lie one after another. wgpu creates a buffer
+    /// for every one of them.
+    shared: Option<SharedStaging>,
+    /// The buffers and the states that they have to be transitioned from.
+    from: Vec<(TrackerIndex, wgt::BufferUses)>,
+    copies: Vec<UploadCopy>,
+    /// Which parts of the buffers these copies write.
+    written: FastHashMap<TrackerIndex, WrittenParts>,
+}
+
+#[derive(Debug)]
+struct SharedStaging {
+    buffer: StagingBuffer,
+    /// How much of it is taken.
+    taken: wgt::BufferAddress,
+    /// The copies from it start here in `Uploads::copies`, others may lie among them.
+    first_copy: usize,
+}
+
+/// Parts of a buffer that don't overlap: the start of each and its end. Those that touch are joined.
+///
+/// When the game starts, a quarter of a million meshes go into a dozen buffers at once, so looking
+/// through all the parts for every upload won't do.
+#[derive(Debug, Default)]
+struct WrittenParts(alloc::collections::BTreeMap<wgt::BufferAddress, wgt::BufferAddress>);
+
+impl WrittenParts {
+    fn overlap(&self, bytes: &core::ops::Range<wgt::BufferAddress>) -> bool {
+        let last_before_end = self.0.range(..bytes.end).next_back();
+        last_before_end.is_some_and(|(_, end)| *end > bytes.start)
+    }
+
+    /// Adds a part that overlaps none of the others.
+    fn add(&mut self, bytes: core::ops::Range<wgt::BufferAddress>) {
+        let start = match self.0.range(..bytes.start).next_back() {
+            Some((start, end)) if *end == bytes.start => *start,
+            _ => bytes.start,
+        };
+        let end = self.0.remove(&bytes.end).unwrap_or(bytes.end);
+        self.0.insert(start, end);
+    }
+}
+
+#[derive(Debug)]
+struct UploadCopy {
+    /// The staging buffer, as an index into `PendingWrites::temp_resources`; `None` is the shared one.
+    from: Option<usize>,
+    to: TrackerIndex,
+    region: hal::BufferCopy,
+}
+
+/// The data of an upload.
+pub(crate) enum UploadData<'a> {
+    Small(&'a [u8]),
+    Staging(FlushedStagingBuffer),
+}
+
+/// Pieces of data up to this size share a staging buffer.
+const SMALL_UPLOAD: usize = 1 << 15;
+const SHARED_STAGING_SIZE: wgt::BufferAddress = 1 << 18;
+
+#[cfg(feature = "std")]
+fn uploads_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MRPG_UPLOADS").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(not(feature = "std"))]
+fn uploads_together() -> bool {
+    true
 }
 
 impl PendingWrites {
@@ -411,6 +494,141 @@ impl PendingWrites {
             dst_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
             instance_flags,
+            uploads: Uploads::default(),
+        }
+    }
+
+    /// Medieval RPG patch: puts off an upload, see [`Uploads`]. `from` is the state that `buffer` has
+    /// to be transitioned from.
+    pub fn put_off_upload(
+        &mut self,
+        device: &Arc<Device>,
+        snatch_guard: &SnatchGuard,
+        buffer: &Arc<Buffer>,
+        from: Option<wgt::BufferUses>,
+        data: UploadData,
+        dst_offset: wgt::BufferAddress,
+        size: wgt::BufferSize,
+    ) -> Result<(), DeviceError> {
+        // So that the submission knows that there is something to submit.
+        self.activate();
+
+        let to = buffer.tracker_index();
+        let bytes = dst_offset..dst_offset + size.get();
+        if self.uploads.written.get(&to).is_some_and(|written| written.overlap(&bytes)) {
+            self.record_uploads(snatch_guard);
+        }
+
+        let (staging, src_offset) = match data {
+            UploadData::Staging(staging) => {
+                self.consume(staging);
+                (Some(self.temp_resources.len() - 1), 0)
+            }
+            UploadData::Small(data) => {
+                let len = data.len() as wgt::BufferAddress;
+                let taken = self.uploads.shared.as_ref().map_or(0, |shared| shared.taken);
+                if taken + len > SHARED_STAGING_SIZE {
+                    self.close_shared_staging();
+                }
+                let shared = match &mut self.uploads.shared {
+                    Some(shared) => shared,
+                    shared => {
+                        let size = wgt::BufferSize::new(SHARED_STAGING_SIZE).unwrap();
+                        shared.insert(SharedStaging {
+                            buffer: StagingBuffer::new(device, size)?,
+                            taken: 0,
+                            first_copy: self.uploads.copies.len(),
+                        })
+                    }
+                };
+                let offset = shared.taken;
+                // SAFETY: the piece fits, that has just been checked.
+                unsafe { shared.buffer.write_with_offset(data, 0, offset as isize, data.len()) };
+                shared.taken = (offset + len).next_multiple_of(16);
+                (None, offset)
+            }
+        };
+
+        let written = self.uploads.written.entry(to).or_default();
+        if written.0.is_empty() {
+            self.uploads.from.extend(from.map(|from| (to, from)));
+        }
+        written.add(bytes);
+        self.uploads.copies.push(UploadCopy {
+            from: staging,
+            to,
+            region: hal::BufferCopy {
+                src_offset,
+                dst_offset,
+                size,
+            },
+        });
+        self.insert_buffer(buffer);
+
+        if !uploads_together() {
+            self.record_uploads(snatch_guard);
+        }
+        Ok(())
+    }
+
+    /// Medieval RPG patch: nothing more goes into the shared staging buffer.
+    fn close_shared_staging(&mut self) {
+        let Some(shared) = self.uploads.shared.take() else {
+            return;
+        };
+        self.consume(shared.buffer.flush());
+        let index = self.temp_resources.len() - 1;
+        for copy in &mut self.uploads.copies[shared.first_copy..] {
+            copy.from.get_or_insert(index);
+        }
+    }
+
+    /// Medieval RPG patch: records the uploads that were put off.
+    fn record_uploads(&mut self, snatch_guard: &SnatchGuard) {
+        self.close_shared_staging();
+        let Uploads {
+            from, mut copies, ..
+        } = mem::take(&mut self.uploads);
+        if copies.is_empty() {
+            return;
+        }
+        self.activate();
+
+        // A buffer that was destroyed in the meantime is skipped: nobody can see what is in it.
+        let destination = |index| self.dst_buffers.get(index).and_then(|b| b.raw(snatch_guard));
+        let staging = |copy: &UploadCopy| match copy.from.map(|index| &self.temp_resources[index]) {
+            Some(TempResource::StagingBuffer(staging)) => staging.raw(),
+            _ => unreachable!(),
+        };
+
+        // Copies between the same two buffers go into one command.
+        copies.sort_by_key(|copy| (copy.from, copy.to));
+        let barriers = copies
+            .chunk_by(|a, b| a.from == b.from)
+            .map(|copies| hal::BufferBarrier {
+                buffer: staging(&copies[0]),
+                usage: hal::StateTransition {
+                    from: wgt::BufferUses::MAP_WRITE,
+                    to: wgt::BufferUses::COPY_SRC,
+                },
+            })
+            .chain(from.iter().filter_map(|(index, from)| {
+                Some(hal::BufferBarrier {
+                    buffer: destination(index)?,
+                    usage: hal::StateTransition {
+                        from: *from,
+                        to: wgt::BufferUses::COPY_DST,
+                    },
+                })
+            }))
+            .collect::<Vec<_>>();
+        let encoder = self.command_encoder.as_mut();
+        unsafe { encoder.transition_buffers(&barriers) };
+        for copies in copies.chunk_by(|a, b| (a.from, a.to) == (b.from, b.to)) {
+            if let Some(destination) = destination(&copies[0].to) {
+                let regions = copies.iter().map(|copy| copy.region.clone()).collect::<Vec<_>>();
+                unsafe { encoder.copy_buffer_to_buffer(staging(&copies[0]), destination, &regions) };
+            }
         }
     }
 
@@ -510,6 +728,7 @@ impl PendingWrites {
 
 impl Drop for PendingWrites {
     fn drop(&mut self) {
+        self.close_shared_staging();
         unsafe {
             if self.is_recording {
                 self.command_encoder.discard_encoding();
@@ -656,35 +875,28 @@ impl Queue {
             return Ok(());
         };
 
-        // Platform validation requires that the staging buffer always be
-        // freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
-        let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
+        // Medieval RPG patch: small pieces share a staging buffer.
+        let data = if data.len() <= SMALL_UPLOAD && uploads_together() {
+            UploadData::Small(data)
+        } else {
+            let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
 
-        let staging_buffer = {
             profiling::scope!("copy");
             staging_buffer.write(data);
-            staging_buffer.flush()
+            UploadData::Staging(staging_buffer.flush())
         };
 
         let snatch_guard = self.device.snatchable_lock.read();
         let mut pending_writes = self.pending_writes.lock();
 
-        let result = self.write_staging_buffer_impl(
+        self.write_staging_buffer_impl(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            data,
+            data_size,
             buffer,
             buffer_offset,
-        );
-
-        drop(snatch_guard);
-
-        pending_writes.consume(staging_buffer);
-
-        drop(pending_writes);
-
-        result
+        )
     }
 
     pub fn create_staging_buffer(
@@ -714,30 +926,20 @@ impl Queue {
 
         let buffer = buffer.get()?;
 
-        // At this point, we have taken ownership of the staging_buffer from the
-        // user. Platform validation requires that the staging buffer always
-        // be freed, even if an error occurs. All paths from here must call
-        // `device.pending_writes.consume`.
         let staging_buffer = staging_buffer.flush();
+        let size = staging_buffer.size;
 
         let snatch_guard = self.device.snatchable_lock.read();
         let mut pending_writes = self.pending_writes.lock();
 
-        let result = self.write_staging_buffer_impl(
+        self.write_staging_buffer_impl(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            UploadData::Staging(staging_buffer),
+            size,
             buffer,
             buffer_offset,
-        );
-
-        drop(snatch_guard);
-
-        pending_writes.consume(staging_buffer);
-
-        drop(pending_writes);
-
-        result
+        )
     }
 
     pub fn validate_write_buffer(
@@ -797,11 +999,18 @@ impl Queue {
         &self,
         snatch_guard: &SnatchGuard,
         pending_writes: &mut PendingWrites,
-        staging_buffer: &FlushedStagingBuffer,
+        data: UploadData,
+        size: wgt::BufferSize,
         buffer: Arc<Buffer>,
         buffer_offset: u64,
     ) -> Result<(), QueueWriteError> {
         self.device.check_is_valid()?;
+
+        buffer.try_raw(snatch_guard)?;
+
+        self.same_device_as(buffer.as_ref())?;
+
+        self.validate_write_buffer_impl(&buffer, buffer_offset, size.into())?;
 
         let transition = {
             let mut trackers = self.device.trackers.lock();
@@ -810,33 +1019,16 @@ impl Queue {
                 .set_single(&buffer, wgt::BufferUses::COPY_DST)
         };
 
-        let dst_raw = buffer.try_raw(snatch_guard)?;
-
-        self.same_device_as(buffer.as_ref())?;
-
-        self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
-
-        let region = hal::BufferCopy {
-            src_offset: 0,
-            dst_offset: buffer_offset,
-            size: staging_buffer.size,
-        };
-        let barriers = iter::once(hal::BufferBarrier {
-            buffer: staging_buffer.raw(),
-            usage: hal::StateTransition {
-                from: wgt::BufferUses::MAP_WRITE,
-                to: wgt::BufferUses::COPY_SRC,
-            },
-        })
-        .chain(transition.map(|pending| pending.into_hal(&buffer, snatch_guard)))
-        .collect::<Vec<_>>();
-        let encoder = pending_writes.activate();
-        unsafe {
-            encoder.transition_buffers(&barriers);
-            encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
-        }
-
-        pending_writes.insert_buffer(&buffer);
+        // Medieval RPG patch: recorded later, together with the others.
+        pending_writes.put_off_upload(
+            &self.device,
+            snatch_guard,
+            &buffer,
+            transition.map(|pending| pending.usage.from),
+            data,
+            buffer_offset,
+            size,
+        )?;
 
         // Ensure the overwritten bytes are marked as initialized so
         // they don't need to be nulled prior to mapping or binding.
@@ -844,7 +1036,7 @@ impl Queue {
             buffer
                 .initialization_status
                 .write()
-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
+                .drain(buffer_offset..(buffer_offset + size.get()));
         }
 
         Ok(())
@@ -1645,6 +1837,8 @@ impl Queue {
             mut surface_textures,
             index: submit_index,
         } = prepared;
+
+        pending_writes.record_uploads(&snatch_guard);
 
         let mut used_surface_textures = track::TextureUsageScope::default();
         used_surface_textures.set_size(self.device.tracker_indices.textures.size());

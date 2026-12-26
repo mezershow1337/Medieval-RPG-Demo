@@ -13,6 +13,7 @@
 //! `MRPG_GRASS=0` выключает траву, `MRPG_GRASS=0.5` — вдвое реже.
 
 use crate::level::{HERBS, Plant, PlantKind};
+use crate::patches::{Area, Patches};
 use bevy::asset::{RenderAssetUsages, embedded_asset};
 use bevy::camera::visibility::VisibilityRange;
 use bevy::gltf::{Gltf, GltfMesh};
@@ -103,6 +104,11 @@ impl MaterialExtension for FoliageExt {
             .fragment
             .as_ref()
             .is_some_and(|f| !f.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE")));
+        if main_pass && let Some(fragment) = descriptor.fragment.as_mut() {
+            // Каждая точка листвы идёт через расчёт света Bevy, и тень солнца для свечения дымки там уже
+            // прочитана (как у поверхностей, `graphics.rs`).
+            fragment.shader_defs.push("FOG_SHADOW_FROM_LIGHT".into());
+        }
         if main_pass
             && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::MAY_DISCARD)
             && !crate::bevy_shaders::as_in_bevy(crate::bevy_shaders::LEAF_SWITCH)
@@ -413,6 +419,10 @@ fn fill_of(kind: PlantKind) -> f32 {
 }
 
 fn foliage_material(base: StandardMaterial, kind: WindKind) -> FoliageMaterial {
+    // Шейдер листвы не ждёт здесь ни металла, ни своего свечения, ни толщины, ни полупрозрачности
+    // (foliage.wesl).
+    debug_assert!(base.metallic == 0.0 && base.emissive == LinearRgba::BLACK && base.thickness == 0.0);
+    debug_assert!(matches!(base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)));
     let (s, flutter, flex) = wind_of(kind);
     ExtendedMaterial { base, extension: FoliageExt { wind: Vec4::new(0.0, s, flutter, 0.0), dir: Vec4::new(0.8, 0.45, flex, 0.0), shade: Vec4::ZERO } }
 }
@@ -672,32 +682,19 @@ fn spawn_plants(
     let trees = models.iter().map(|(k, list)| (*k, list.iter().map(|m| (m.lod0.clone(), m.bark.clone(), m.leaf.clone(), m.height)).collect())).collect();
     let lib = PlantModels { models, rocks, fruit_mats };
     let mut counts: HashMap<PlantKind, usize> = HashMap::new();
-    let mut cells: HashMap<(i32, i32, u8), PlantCell> = HashMap::new();
+    let mut cells: HashMap<(i32, i32, u8), (f32, Vec<Plant>)> = HashMap::new();
     for plant in &pending.0 {
         *counts.entry(plant.kind).or_default() += 1;
         let (bucket, reach) = reach_bucket(plant_reach(plant));
         let key = ((plant.pos.x / CELL).floor() as i32, (plant.pos.z / CELL).floor() as i32, bucket);
-        let cell = cells.entry(key).or_insert_with(|| PlantCell {
-            min: Vec2::splat(f32::MAX),
-            max: Vec2::splat(f32::MIN),
-            reach,
-            near_reach: 0.0,
-            plants: Vec::new(),
-            live: false,
-            near: Vec::new(),
-        });
-        let xz = plant.pos.xz();
-        cell.min = cell.min.min(xz);
-        cell.max = cell.max.max(xz);
-        cell.near_reach = cell.near_reach.max(plant_near_reach(plant));
-        cell.plants.push(plant.clone());
+        cells.entry(key).or_insert_with(|| (reach, Vec::new())).1.push(plant.clone());
     }
     // Ячейки: растения одной клетки карты с похожей дальностью. Сущности растений есть только
     // у ячеек в пределах своей дальности (`stream_plant_cells`): дальние не перебираются
     // каждый кадр проверками видимости, дальностей LOD и теней солнца и факелов.
     let n_cells = cells.len();
-    for (_, cell) in cells {
-        commands.spawn((Transform::IDENTITY, Visibility::Visible, cell));
+    for (reach, plants) in cells.into_values() {
+        commands.spawn(plant_cell(plants, reach, None));
     }
     debug!("растительность: {n_cells} ячеек по {CELL} м");
     commands.insert_resource(lib);
@@ -747,7 +744,7 @@ struct Dressed;
 const CELL: f32 = 96.0;
 
 /// Ячейка растительности: прямоугольник растений (по корням), докуда видно самое дальнее,
-/// сами растения и есть ли сейчас их сущности.
+/// сами растения и какие из них сейчас созданы.
 ///
 /// У деревьев сущности в две ступени: дальняя (импостер) живёт, пока ячейка ближе своей
 /// дальности (до ~930 м), ближняя (стволы и кроны LOD0 и LOD1, грозди) — только ближе
@@ -761,11 +758,37 @@ struct PlantCell {
     reach: f32,
     /// Докуда видна ближняя ступень хоть одного дерева ячейки (0 — деревьев нет).
     near_reach: f32,
+    /// Докуда рисовать импостеры (`None` — по росту дерева).
+    far_end: Option<f32>,
     plants: Vec<Plant>,
-    live: bool,
-    /// Сущности ближних ступеней деревьев (пусто — не созданы).
-    near: Vec<Entity>,
+    /// Все растения; у деревьев — дальняя ступень.
+    far: Stage,
+    /// Ближние ступени деревьев.
+    near: Stage,
 }
+
+/// Ячейка с этими растениями: `reach` — ближе скольких метров они уже могут быть видны, `far_end` — докуда
+/// рисовать импостеры деревьев (`None` — по их росту).
+pub fn plant_cell(plants: Vec<Plant>, reach: f32, far_end: Option<f32>) -> impl Bundle {
+    let roots = || plants.iter().map(|p| p.pos.xz());
+    let (min, max) = (roots().fold(Vec2::MAX, Vec2::min), roots().fold(Vec2::MIN, Vec2::max));
+    let near_reach = plants.iter().map(plant_near_reach).fold(0.0, f32::max);
+    (Transform::IDENTITY, Visibility::Visible, PlantCell { min, max, reach, near_reach, far_end, plants, far: default(), near: default() })
+}
+
+/// Одна ступень растений ячейки.
+#[derive(Default)]
+struct Stage {
+    /// Нужна ли она сейчас.
+    wanted: bool,
+    /// Сколько первых растений ячейки уже создано.
+    done: usize,
+    entities: Vec<Entity>,
+}
+
+/// Сколько растений создаётся или убирается за кадр, пока их не видно. В ячейке их бывает под семь сотен, и
+/// все разом они задерживали кадр: на бегу игра запиналась у каждой рощи и у виноградника.
+const PLANTS_PER_FRAME: usize = 24;
 
 /// Докуда (м от камеры) видно хоть один LOD растения — те же дальности, что в `spawn_plant`
 /// и `herb_range`, с запасом на край растворения.
@@ -805,72 +828,117 @@ fn reach_bucket(reach: f32) -> (u8, f32) {
 
 /// Ячейки растений: ближе своей дальности — создать растения, дальше (с запасом) — убрать.
 /// На границе растения и так не видны (дальше конца их LOD), так что подмены не заметно.
+#[allow(clippy::too_many_arguments)]
 fn stream_plant_cells(
     mut commands: Commands,
     time: Res<Time>,
     mut next: Local<f32>,
+    // Ячейки, где создано или убрано ещё не всё.
+    mut unsettled: Local<Vec<Entity>>,
     lib: Option<Res<PlantModels>>,
     meshes: Option<Res<PlantMeshes>>,
     cameras: Query<(&GlobalTransform, &Camera), With<Camera3d>>,
     mut cells: Query<(Entity, &mut PlantCell)>,
 ) {
     let (Some(lib), Some(meshes)) = (lib, meshes) else { return };
+    let mut budget = PLANTS_PER_FRAME;
+    unsettled.retain(|e| cells.get_mut(*e).is_ok_and(|(e, mut cell)| cell.settle(&mut commands, e, &lib, &meshes.herbs, &mut budget)));
     let now = time.elapsed_secs();
-    if now < *next {
-        return;
+    let look = now >= *next;
+    if look {
+        *next = now + 0.25;
     }
-    *next = now + 0.25;
     let Some(cam) = crate::graphics::active_camera(&cameras) else { return };
     // `MRPG_PLANT_CELLS=0` — все растения всегда (сравнить картинку и скорость).
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var("MRPG_PLANT_CELLS").is_ok_and(|v| v == "0"));
     let c = cam.translation().xz();
-    let (mut live, mut made, mut gone) = (0, 0, 0);
     for (e, mut cell) in &mut cells {
+        // Новая ячейка очереди не ждёт: лес в горах прибывает по нескольку участков за кадр.
+        if !look && !cell.is_added() {
+            continue;
+        }
         // По горизонтали до прямоугольника корней (высоту не считаем — так ячейка живёт дольше).
-        let d = (c.clamp(cell.min, cell.max) - c).length();
-        if !cell.live && (all || d < cell.reach + 15.0) {
-            let mut ents = Vec::with_capacity(cell.plants.len() * 2);
-            for plant in &cell.plants {
+        let d = if all { 0.0 } else { (c.clamp(cell.min, cell.max) - c).length() };
+        if !cell.look(&mut commands, d) {
+            continue;
+        }
+        // Уже в пределах видимости (вход в игру, телепорт) — всё сразу.
+        if d < cell.reach && cell.far.unsettled(cell.plants.len()) || d < cell.near_reach {
+            let mut whole = usize::MAX;
+            cell.settle(&mut commands, e, &lib, &meshes.herbs, &mut whole);
+        } else if !unsettled.contains(&e) {
+            unsettled.push(e);
+        }
+    }
+}
+
+impl Stage {
+    /// До растений ступени `d` метров, видно их с `reach`. Запас на вход и на выход разный: на границе они не
+    /// создаются и не убираются по очереди.
+    fn look(&mut self, commands: &mut Commands, d: f32, reach: f32) {
+        if reach > 0.0 && d < reach + 15.0 {
+            if !self.wanted {
+                // Понадобилась снова, а прежние растения убраны ещё не все: начинаем с чистого места.
+                self.entities.drain(..).for_each(|n| commands.entity(n).despawn());
+                self.done = 0;
+            }
+            self.wanted = true;
+        } else if d > reach + 45.0 {
+            self.wanted = false;
+        }
+    }
+
+    /// Создано или убрано ещё не всё.
+    fn unsettled(&self, plants: usize) -> bool {
+        if self.wanted { self.done < plants } else { !self.entities.is_empty() }
+    }
+}
+
+impl PlantCell {
+    /// Решает, какие ступени нужны с расстояния `d`; `true` — есть что создать или убрать.
+    fn look(&mut self, commands: &mut Commands, d: f32) -> bool {
+        self.far.look(commands, d, self.reach);
+        self.near.look(commands, d, self.near_reach);
+        self.far.unsettled(self.plants.len()) || self.near.unsettled(self.plants.len())
+    }
+
+    /// Создаёт недостающие растения и убирает лишние, не больше `budget`; `true` — сделано ещё не всё.
+    fn settle(&mut self, commands: &mut Commands, e: Entity, lib: &PlantModels, herbs: &HerbModels, budget: &mut usize) -> bool {
+        for (stage, parts) in [(&mut self.far, PlantParts::Far), (&mut self.near, PlantParts::Near)] {
+            if !stage.wanted {
+                // У дерева вблизи сущностей четыре и больше.
+                let left = stage.entities.len().saturating_sub(budget.saturating_mul(4));
+                *budget -= (stage.entities.len() - left).div_ceil(4).min(*budget);
+                stage.entities.drain(left..).for_each(|n| commands.entity(n).despawn());
+                continue;
+            }
+            let end = stage.done.saturating_add(*budget).min(self.plants.len());
+            *budget -= end - stage.done;
+            let made = stage.entities.len();
+            for plant in &self.plants[stage.done..end] {
+                if parts == PlantParts::Near && plant_near_reach(plant) == 0.0 {
+                    continue;
+                }
                 if plant.kind == PlantKind::Herb {
-                    let Some((mesh, mat, s)) = meshes.herbs.pick(plant.variant, plant.height) else { continue };
+                    let Some((mesh, mat, s)) = herbs.pick(plant.variant, plant.height) else { continue };
                     let t = Transform::from_translation(plant.pos).with_rotation(Quat::from_rotation_y(plant.yaw)).with_scale(Vec3::splat(s));
                     let mut h = commands.spawn((Mesh3d(mesh), MeshMaterial3d(mat), t, herb_range(plant.height)));
                     // Чабрец и подорожник у самой земли: их тень не видна, а теней в зарослях тысячи.
                     if plant.height < 0.35 {
                         h.insert(NotShadowCaster);
                     }
-                    ents.push(h.id());
+                    stage.entities.push(h.id());
                     continue;
                 }
-                spawn_plant_parts(&mut commands, &lib, plant, None, PlantParts::Far, &mut |p| ents.push(p));
+                spawn_plant(commands, lib, plant, self.far_end, parts, &mut |p| stage.entities.push(p));
             }
-            commands.entity(e).add_children(&ents);
-            cell.live = true;
-            made += 1;
-        } else if cell.live && !all && d > cell.reach + 45.0 {
-            commands.entity(e).despawn_related::<Children>();
-            cell.live = false;
-            cell.near.clear();
-            gone += 1;
-        }
-        // Ближние ступени деревьев — только вблизи (с тем же запасом на вход и выход).
-        if cell.live && cell.near.is_empty() && cell.near_reach > 0.0 && (all || d < cell.near_reach + 15.0) {
-            let mut ents = Vec::with_capacity(cell.plants.len() * 4);
-            for plant in cell.plants.iter().filter(|p| plant_near_reach(p) > 0.0) {
-                spawn_plant_parts(&mut commands, &lib, plant, None, PlantParts::Near, &mut |p| ents.push(p));
-            }
-            commands.entity(e).add_children(&ents);
-            cell.near = ents;
-        } else if !cell.near.is_empty() && !all && d > cell.near_reach + 45.0 {
-            for n in cell.near.drain(..) {
-                commands.entity(n).despawn();
+            stage.done = end;
+            if stage.entities.len() > made {
+                commands.entity(e).add_children(&stage.entities[made..]);
             }
         }
-        live += cell.live as usize;
-    }
-    if made + gone > 0 {
-        debug!("ячейки растений: камера ({:.0}, {:.0}), живых {live}, создано {made}, убрано {gone}", c.x, c.y);
+        self.far.unsettled(self.plants.len()) || self.near.unsettled(self.plants.len())
     }
 }
 
@@ -958,7 +1026,7 @@ fn dress_plant_slots(mut commands: Commands, plants: Option<Res<PlantMeshes>>, s
     }
 }
 
-/// Модели растений, готовые к расстановке (их же берёт лес вокруг игрока в горах).
+/// Модели растений, готовые к расстановке.
 #[derive(Resource)]
 pub struct PlantModels {
     models: HashMap<PlantKind, Vec<TreeModel>>,
@@ -966,22 +1034,17 @@ pub struct PlantModels {
     fruit_mats: VineFruitMaterials,
 }
 
-/// Ставит одно растение (сущности — по LOD). `far_end` — докуда рисовать импостер (по
-/// умолчанию — по росту растения); `out` получает каждую созданную сущность.
-pub fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, out: &mut dyn FnMut(Entity)) {
-    spawn_plant_parts(commands, lib, plant, far_end, PlantParts::All, out);
-}
-
-/// Какие ступени дерева ставить: все, только ближние (LOD0, LOD1, грозди) или только дальнюю
-/// (импостер). Камни — целиком в дальней.
+/// Какие ступени дерева ставить: ближние (LOD0, LOD1, грозди) или дальнюю (импостер). Камни — целиком в
+/// дальней.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PlantParts {
-    All,
     Near,
     Far,
 }
 
-fn spawn_plant_parts(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, parts: PlantParts, out: &mut dyn FnMut(Entity)) {
+/// Ставит ступень одного растения. `far_end` — докуда рисовать импостер (по умолчанию — по росту растения);
+/// `out` получает каждую созданную сущность.
+fn spawn_plant(commands: &mut Commands, lib: &PlantModels, plant: &Plant, far_end: Option<f32>, parts: PlantParts, out: &mut dyn FnMut(Entity)) {
     if plant.kind == PlantKind::Rock {
         if parts == PlantParts::Near {
             return;
@@ -1027,10 +1090,8 @@ fn spawn_plant_parts(commands: &mut Commands, lib: &PlantModels, plant: &Plant, 
     let near = VisibilityRange { start_margin: 0.0..0.0, end_margin: d0..d0 + 8.0, use_aabb: false };
     let mid = VisibilityRange { start_margin: d0..d0 + 8.0, end_margin: d1..d1 + 15.0, use_aabb: false };
     let far = VisibilityRange { start_margin: d1..d1 + 15.0, end_margin: d2..d2 + 30.0, use_aabb: false };
-    if parts != PlantParts::Near {
-        spawn_plant_far(commands, m, t, far, out);
-    }
     if parts == PlantParts::Far {
+        spawn_plant_far(commands, m, t, far, out);
         return;
     }
     out(commands.spawn((Mesh3d(m.lod0.0.clone()), MeshMaterial3d(m.bark.clone()), t, near.clone())).id());
@@ -1099,16 +1160,13 @@ fn update_wind(clock: Option<Res<crate::world_clock::WorldClock>>, wind: Option<
 
 /// Сторона участка травы, м.
 const GRASS_CHUNK: f32 = 16.0;
-/// До какого расстояния от камеры растёт трава.
-const GRASS_RADIUS: f32 = 72.0;
-/// Ближе этого — густая трава, дальше — редкая.
-const GRASS_DENSE: f32 = 30.0;
+/// До какого расстояния от камеры растёт трава и докуда она густая.
+const GRASS: Area = Area { side: GRASS_CHUNK, radius: 72.0, dense: 30.0, at_once: 3.0 };
 
 #[derive(Resource, Default)]
 struct Grass {
-    chunks: HashMap<(i32, i32), (Entity, bool)>,
+    patches: Patches<Mesh>,
     material: Option<Handle<FoliageMaterial>>,
-    next: f32,
 }
 
 fn grass_density() -> f32 {
@@ -1131,80 +1189,39 @@ fn update_grass(
     if grass_density() <= 0.0 || crate::level::active() != crate::level::LevelKind::Chersonesus {
         return;
     }
-    let now = time.elapsed_secs();
-    if now < grass.next {
-        return;
-    }
-    grass.next = now + 0.2;
     // Трава растёт вокруг той камеры, что сейчас рисует (для снимков это камера `MRPG_CAM`).
     let cam = cameras.iter().find(|(_, c)| c.is_active).or_else(|| cameras.iter().next()).map(|(t, _)| t);
     let (Some(cam), Some(colliders), Some(assets)) = (cam, colliders, assets) else { return };
     let Some(wind) = wind.as_mut() else { return };
-    let material = grass
-        .material
-        .get_or_insert_with(|| {
-            let h = foliage.add(foliage_material(
-                StandardMaterial {
-                    base_color: Color::WHITE,
-                    base_color_texture: assets.atlases.get("grass").cloned(),
-                    alpha_mode: AlphaMode::Mask(0.42),
-                    // Обе стороны карточки светятся одинаково (нормаль вверх): без `double_sided`
-                    // Bevy не переворачивает нормаль у изнанки, и половина пучков не чернеет.
-                    double_sided: false,
-                    cull_mode: None,
-                    perceptual_roughness: 0.95,
-                    reflectance: 0.08,
-                    diffuse_transmission: 0.25,
-                    ..default()
-                },
-                WindKind::Grass,
-            ));
-            // Пучки в тени стены или дерева были чёрными: рассеянного света неба им, как и
-            // листве, добавляем (трава просвечивает).
-            if let Some(mut m) = foliage.get_mut(&h) {
-                m.extension.dir.w = 1.6;
-            }
-            wind.0.push((h.clone(), WindKind::Grass));
-            h
-        })
-        .clone();
-    let c = cam.translation();
-    let (cx, cz) = ((c.x / GRASS_CHUNK).floor() as i32, (c.z / GRASS_CHUNK).floor() as i32);
-    let r = (GRASS_RADIUS / GRASS_CHUNK).ceil() as i32;
-    let center = |k: (i32, i32)| Vec2::new((k.0 as f32 + 0.5) * GRASS_CHUNK, (k.1 as f32 + 0.5) * GRASS_CHUNK);
-    let cam2 = Vec2::new(c.x, c.z);
-    // Убираем дальние участки и те, у которых сменилась густота.
-    let keys: Vec<_> = grass.chunks.keys().copied().collect();
-    for k in keys {
-        let d = center(k).distance(cam2);
-        let dense = d < GRASS_DENSE;
-        let (e, was_dense) = grass.chunks[&k];
-        if d > GRASS_RADIUS + GRASS_CHUNK || (dense != was_dense && (d < GRASS_DENSE - 6.0 || d > GRASS_DENSE + 6.0)) {
-            commands.entity(e).despawn();
-            grass.chunks.remove(&k);
+    let Grass { patches, material } = &mut *grass;
+    let material = material.get_or_insert_with(|| {
+        let h = foliage.add(foliage_material(
+            StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: assets.atlases.get("grass").cloned(),
+                alpha_mode: AlphaMode::Mask(0.42),
+                // Обе стороны карточки светятся одинаково (нормаль вверх): без `double_sided`
+                // Bevy не переворачивает нормаль у изнанки, и половина пучков не чернеет.
+                double_sided: false,
+                cull_mode: None,
+                perceptual_roughness: 0.95,
+                reflectance: 0.08,
+                diffuse_transmission: 0.25,
+                ..default()
+            },
+            WindKind::Grass,
+        ));
+        // Пучки в тени стены или дерева были чёрными: рассеянного света неба им, как и
+        // листве, добавляем (трава просвечивает).
+        if let Some(mut m) = foliage.get_mut(&h) {
+            m.extension.dir.w = 1.6;
         }
-    }
-    // Строим недостающие, ближние — первыми; не больше нескольких за раз.
-    let mut todo: Vec<((i32, i32), f32)> = Vec::new();
-    for dz in -r..=r {
-        for dx in -r..=r {
-            let k = (cx + dx, cz + dz);
-            let d = center(k).distance(cam2);
-            if d <= GRASS_RADIUS && !grass.chunks.contains_key(&k) {
-                todo.push((k, d));
-            }
-        }
-    }
-    todo.sort_by(|a, b| a.1.total_cmp(&b.1));
-    for (k, d) in todo.into_iter().take(3) {
-        let dense = d < GRASS_DENSE;
-        let mesh = grass_chunk(k, dense, &colliders);
-        let e = match mesh {
-            Some(m) => commands.spawn((Mesh3d(meshes.add(m)), MeshMaterial3d(material.clone()), Transform::IDENTITY, NotShadowCaster)).id(),
-            None => commands.spawn(Transform::IDENTITY).id(),
-        };
-        grass.chunks.insert(k, (e, dense));
-    }
+        wind.0.push((h.clone(), WindKind::Grass));
+        h
+    });
+    let level = colliders.clone();
+    let build = move |k, dense| grass_chunk(k, dense, &level);
+    patches.follow_meshes(&mut commands, &mut meshes, material, &GRASS, Some(cam.translation().xz()), time.delta_secs(), build);
 }
 
 fn hash2(x: i32, z: i32, s: u32) -> f32 {
@@ -1237,6 +1254,17 @@ pub fn grass_allowed(x: f32, z: f32, y: f32, colliders: &crate::collision::Level
     // Под крышей (изба, шалаш, навес) трава не растёт: над точкой в 1–5 м — кровля или перекрытие.
     !colliders.box_over(x, z, y + 1.0, y + 5.0)
 }
+
+/// Очертания пучков в атласе травы: ряды карточки снизу вверх — высота и границы по ширине, в долях
+/// клетки атласа. Раньше карточкой была вся клетка, а в углах и над низкой дерниной травинок нет:
+/// видеокарта перебирала эти точки впустую — у дернины почти половину. Что ни одна травинка не
+/// обрезана (и на мелких мипах тоже), проверяет `grass_cards_keep_every_blade`.
+const GRASS_OUTLINE: [[(f32, f32, f32); 3]; 4] = [
+    [(0.0, 0.0, 1.0), (0.5, 0.0, 1.0), (0.928, 0.0, 0.951)],
+    [(0.0, 0.059, 0.652), (0.5, 0.195, 1.0), (0.956, 0.427, 1.0)],
+    [(0.0, 0.12, 0.949), (0.5, 0.07, 0.965), (0.927, 0.488, 0.557)],
+    [(0.0, 0.0, 1.0), (0.5, 0.0, 1.0), (0.586, 0.232, 0.951)],
+];
 
 /// Меш травы на участке: скрещённые карточки с пучками из атласа (луговой пучок, ковыль,
 /// разнотравье, низкая дернина — tools/vegetation/build_grass_atlas.py). На одной карточке
@@ -1356,10 +1384,10 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
                 // Полосы низкой дернины не сходятся в одной точке: сверху пучок выглядел
                 // «звездой» из скрещённых лент, а так они лежат вразброс, как кочки.
                 let off = if cell == 3 { Vec3::new(-a.sin(), 0.0, a.cos()) * (hash2(gx + 5 * q, gz - 2 * q, 13) - 0.5) * 0.7 } else { Vec3::ZERO };
-                let start = pos.len() as u32;
-                for row in 0..3 {
+                // Полоса карточки: три ряда по две вершины, изогнутая назад.
+                let strip: [[Vec3; 2]; 3] = std::array::from_fn(|row| {
                     let t = row as f32 * 0.5;
-                    for (side, u) in [(-0.5f32, 0.0f32), (0.5, 1.0)] {
+                    [-0.5f32, 0.5].map(|side| {
                         let px = x + off.x + dir.x * side * w + back.x * t * t;
                         let pz = z + off.z + dir.z * side * w + back.z * t * t;
                         // Низ карточки идёт по нарисованной земле, по её треугольникам: посаженный
@@ -1370,15 +1398,30 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
                         // проплешина) он лежал тёмной полосой с прямым нижним краем — «ямкой» под
                         // каждым пучком. Самый низ прячем в землю, остальной комель высветляем.
                         let root = if cell == 3 { 0.16 } else { 0.11 };
-                        pos.push([px, gy - 0.04 + h * (t - root * (1.0 - t)), pz]);
+                        Vec3::new(px, gy - 0.04 + h * (t - root * (1.0 - t)), pz)
+                    })
+                });
+                // Высветление и гибкость ряда полосы.
+                let lift = |row: usize| 1.0 + (if cell == 3 { 0.75 } else { 0.5 }) * (1.0 - row as f32 * 0.5).powi(2);
+                let flex = |row: usize| (row as f32 * 0.5).powf(1.5) * (h / 0.5).min(1.5);
+                let start = pos.len() as u32;
+                // Сама карточка — вырезка из полосы по очертанию пучка: травинки на тех же местах.
+                for (t, left, right) in GRASS_OUTLINE[cell] {
+                    let row = usize::from(t >= 0.5);
+                    let k = t * 2.0 - row as f32;
+                    let lift = lift(row) + (lift(row + 1) - lift(row)) * k;
+                    // Ветер гнёт траву по квадрату гибкости: по нему и смешиваем.
+                    let flex = (flex(row).powi(2) * (1.0 - k) + flex(row + 1).powi(2) * k).sqrt();
+                    for uu in if flip { [right, left] } else { [left, right] } {
+                        let side = if flip { 1.0 - uu } else { uu };
+                        let at = |row: usize| strip[row][0].lerp(strip[row][1], side);
+                        pos.push(at(row).lerp(at(row + 1), k).to_array());
                         // Нормаль вверх — трава освещается мягко, как ковёр, а не как забор.
                         let nn = (Vec3::Y + Vec3::new(-a.sin(), 0.0, a.cos()) * 0.2).normalize();
                         nrm.push(nn.to_array());
-                        let lift = 1.0 + (if cell == 3 { 0.75 } else { 0.5 }) * (1.0 - t) * (1.0 - t);
                         col.push([c.x * lift, c.y * lift, c.z * lift, 1.0]);
-                        let uu = if flip { 1.0 - u } else { u };
                         uv0.push([cu + 0.006 + uu * 0.488, cv + 0.497 - t * 0.49]);
-                        uv1.push([t.powf(1.5) * (h / 0.5).min(1.5), phase]);
+                        uv1.push([flex, phase]);
                     }
                 }
                 for row in 0..2 {
@@ -1418,6 +1461,59 @@ mod tests {
 
     use super::*;
 
+    /// Камера подходит к роще и уходит от неё: что должно быть видно — создано целиком, а понемногу растения
+    /// появляются и пропадают, только пока их не видно.
+    #[test]
+    fn plants_come_and_go_in_portions_out_of_sight() {
+        let tree = TreeModel {
+            kind: PlantKind::Fir,
+            height: 8.0,
+            lod0: default(),
+            lod1: default(),
+            imp: Some(default()),
+            fruit: None,
+            arbor: None,
+            bark: default(),
+            leaf: default(),
+            imp_mat: default(),
+        };
+        let fruit_mats = VineFruitMaterials { unripe: default(), red: default(), white: default() };
+        let herbs = HerbModels { meshes: vec![[Some(default()), None]; HERBS.len()], mats: vec![default(); HERBS.len()] };
+        let plants: Vec<Plant> = (0..600)
+            .map(|i| Plant { kind: if i % 3 == 0 { PlantKind::Herb } else { PlantKind::Fir }, pos: Vec3::ZERO, height: 8.0, yaw: 0.0, variant: 0 })
+            .collect();
+        let (reach, near_reach) = (plant_reach(&plants[1]), plant_near_reach(&plants[1]));
+        let mut app = App::new();
+        app.insert_resource(PlantModels { models: HashMap::from([(PlantKind::Fir, vec![tree])]), rocks: Vec::new(), fruit_mats });
+        app.insert_resource(PlantMeshes { herbs, trees: HashMap::new() }).init_resource::<Time>().add_systems(Update, stream_plant_cells);
+        app.world_mut().spawn(plant_cell(plants, reach, None));
+        let eye = app.world_mut().spawn((Camera3d::default(), Camera::default(), GlobalTransform::default())).id();
+        // Издали у дерева одна сущность, вблизи — ещё четыре; трав 200, деревьев 400.
+        let (far, near) = (600, 1600);
+        let mut frame = |x: f32| {
+            app.world_mut().entity_mut(eye).insert(GlobalTransform::from_xyz(x, 0.0, 0.0));
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(20));
+            app.update();
+            app.world_mut().query::<&Mesh3d>().iter(app.world()).count()
+        };
+        let mut was = frame(reach + 100.0);
+        assert_eq!(was, 0);
+        // Верхом, 12 м/с.
+        let steps = ((reach + 100.0) / 0.24) as i32;
+        for step in (0..=steps).chain((0..=steps).rev()) {
+            let x = reach + 100.0 - 0.24 * step as f32;
+            let n = frame(x);
+            assert!(n.abs_diff(was) <= PLANTS_PER_FRAME * 4, "на {x} м за кадр {was} -> {n}");
+            assert!(x > near_reach || n == far + near, "на {x} м создано {n}");
+            assert!(x > reach || n >= far, "на {x} м создано {n}");
+            was = n;
+        }
+        assert_eq!(was, 0);
+        // Телепорт к самой роще: всё сразу.
+        assert_eq!((0..20).map(|_| frame(5.0)).max(), Some(far + near));
+        assert!((0..13).map(|_| frame(5.0)).all(|n| n == far + near));
+    }
+
     /// Все модели и текстуры растительности на месте.
     #[test]
     fn vegetation_assets_exist() {
@@ -1438,6 +1534,44 @@ mod tests {
             assert!(root.join(format!("textures/vegetation/{a}_atlas.png")).exists());
         }
         assert!(root.join("models/vegetation/herbs.glb").exists(), "нет herbs.glb");
+    }
+
+    /// Карточки травы обрезаны по очертаниям пучков ([`GRASS_OUTLINE`]) — и ни одна травинка не
+    /// задета: точка карточки, где выборка из атласа может быть непрозрачной (на любом мипе, который
+    /// бывает на экране), лежит внутри очертания.
+    #[test]
+    fn grass_cards_keep_every_blade() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/textures/vegetation/grass_atlas.png");
+        let img = Image::from_buffer(&std::fs::read(path).unwrap(), ImageType::Extension("png"), CompressedImageFormats::NONE, true, ImageSampler::Default, RenderAssetUsages::all()).unwrap();
+        let mut img = img.convert(bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb).unwrap();
+        crate::textures::generate_mips(&mut img, false);
+        keep_alpha_coverage(&mut img, 0.45);
+        let data = img.data.unwrap();
+        let (mut n, mut at) = (img.texture_descriptor.size.width as usize, 0);
+        // На мипах мельче восьми точек на пучок карточка меньше точки экрана.
+        while n >= 16 {
+            for (i, px) in data[at..at + n * n * 4].chunks_exact(4).enumerate() {
+                if px[3] as f32 / 255.0 <= 0.42 {
+                    continue;
+                }
+                let (x, y) = (i % n, i / n);
+                let cell = x * 2 / n + y * 2 / n * 2;
+                let (cu, cv) = ((cell % 2) as f32 * 0.5, (cell / 2) as f32 * 0.5);
+                // Непрозрачная точка картинки видна в выборках не дальше одной точки от неё.
+                for (dx, dy) in [(-0.5, -0.5), (1.5, -0.5), (-0.5, 1.5), (1.5, 1.5)] {
+                    let u = (((x as f32 + dx) / n as f32 - cu - 0.006) / 0.488).clamp(0.0, 1.0);
+                    let t = ((cv + 0.497 - (y as f32 + dy) / n as f32) / 0.49).clamp(0.0, 1.0);
+                    let rows = &GRASS_OUTLINE[cell];
+                    assert!(t <= rows[2].0 + 2e-3, "пучок {cell}, {n} точек: травинка на высоте {t} срезана");
+                    let ((t0, l0, r0), (t1, l1, r1)) = if t < rows[1].0 { (rows[0], rows[1]) } else { (rows[1], rows[2]) };
+                    let k = ((t - t0) / (t1 - t0)).min(1.0);
+                    let (left, right) = (l0 + (l1 - l0) * k, r0 + (r1 - r0) * k);
+                    assert!(left <= u + 2e-3 && u - 2e-3 <= right, "пучок {cell}, {n} точек: травинка в ({u}, {t}) вне {left}..{right}");
+                }
+            }
+            at += n * n * 4;
+            n /= 2;
+        }
     }
 
     /// В herbs.glb есть сетки всех видов трав из [`HERBS`] (по два варианта).

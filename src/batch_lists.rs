@@ -16,7 +16,7 @@ use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::core_pipeline::Core3d;
 use bevy::core_pipeline::schedule::camera_driver;
 use bevy::ecs::schedule::ScheduleCleanupPolicy;
-use bevy::pbr::{MeshInputUniform, MeshUniform, allocate_uniforms, unpack_bins};
+use bevy::pbr::{MeshInputUniform, MeshUniform, PreprocessPipelines, allocate_uniforms, unpack_bins};
 use bevy::prelude::*;
 use bevy::render::batching::gpu_preprocessing::{BatchedInstanceBuffers, IndirectParametersBuffers, PreprocessWorkItemBuffers, SceneUnpackingBuffers};
 use bevy::render::batching::shared_unpacking;
@@ -100,11 +100,17 @@ fn fill_lists(
     buffers: Option<ResMut<SceneUnpackingBuffers>>,
     draws: Option<Res<IndirectParametersBuffers>>,
     instances: Option<Res<BatchedInstanceBuffers<MeshUniform, MeshInputUniform>>>,
+    culling: Option<ResMut<PreprocessPipelines>>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
+    let Some(mut culling) = culling else { return };
+    // Пока списки не заполнены (наши шейдеры ещё собираются), в них мусор: по ним видеокарта
+    // нарисовала бы первую попавшуюся вещь сотни тысяч раз и могла перестать отвечать. Отсев и
+    // рисование мешей ждут этой отметки.
+    culling.lists_filled = false;
     let (Some(mut lists), Some(mut buffers), Some(draws), Some(instances)) = (lists, buffers, draws, instances) else { return };
     let lists = &mut *lists;
     let shared = &mut buffers.shared;
@@ -139,6 +145,7 @@ fn fill_lists(
         instance_calls.push((place(work), out));
     }
     if bin_calls.is_empty() && instance_calls.is_empty() {
+        culling.lists_filled = true;
         return;
     }
     lists.workgroups.write_buffer(&device, &queue);
@@ -183,4 +190,5 @@ fn fill_lists(
         pass.dispatch_workgroups(range.len() as u32, 1, 1);
     }
     span.end(&mut pass);
+    culling.lists_filled = true;
 }
