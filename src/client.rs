@@ -309,6 +309,8 @@ fn mute_player_camera_for_shots(mut cams: Query<&mut Camera, With<crate::player:
 /// умолчанию 8), потом игра выходит.
 /// Одна загрузка уровня на много снимков: на программном рендере это минуты и гигабайты.
 /// `имя@часы:…` — снимок в другое время суток (`@75.5` — 03:30 четвёртых суток).
+/// `имя:…>vx,vz` — замер на ходу: камера едет с этой скоростью (м/с по осям X и Z), держась той же высоты над
+/// землёй, `>vx,vz,градусы` — и поворачивается (градусов в секунду).
 /// Рядом со снимками — `speed.txt`: FPS, средний, 99-й процентиль и худший кадр (мс) каждой точки,
 /// без первой трети стоянки (переезд камеры и подгрузка).
 #[allow(clippy::too_many_arguments)]
@@ -322,6 +324,7 @@ fn shot_tour(
     mut world_time: ResMut<Time<Virtual>>,
     scene: Option<Res<crate::settings::SceneTarget>>,
     mut speed: Local<SpotSpeed>,
+    mut set_off: Local<f32>,
 ) {
     // `MRPG_TOUR_WAIT=секунды` — первый снимок не раньше: на программном рендере шейдеры
     // собираются минуту-другую, кадры тем временем идут быстро и пустые (чёрные снимки).
@@ -345,7 +348,7 @@ fn shot_tour(
     let dir = std::env::var("MRPG_TOUR_DIR").unwrap_or_else(|_| ".".into());
     let (i, n, base) = &mut *state;
     *n += 1;
-    let Some(TourView { name, at, tf }) = views.get(*i) else {
+    let Some(view @ TourView { name, at, .. }) = views.get(*i) else {
         if *n > 12 {
             exit.write(AppExit::Success);
         }
@@ -353,23 +356,25 @@ fn shot_tour(
     };
     if *n == 1 {
         speed.0.clear();
+        *set_off = real.elapsed_secs();
     }
     for mut c in &mut cams {
-        *c = *tf;
+        *c = view.camera(real.elapsed_secs() - *set_off);
     }
     if at.is_some() {
         crate::graphics::set_shot_time(*at);
     }
     // Упрощённые копии людей и вещей или участки дальней земли ещё строятся или ждут выгрузки в
-    // видеокарту — снимать и мерить рано.
-    if crate::person_lod::building()
+    // видеокарту — снимать и мерить рано. На ходу новое строится всё время: это часть замера, ждём только
+    // перед стартом.
+    let building = crate::person_lod::building()
         || crate::person_shadow::building()
         || crate::item_lod::building()
         || crate::far_terrain::building()
         || level::shadow_tiles::building()
         || level::cover::building()
-        || crate::gpu_upload::uploads_pending() > 0
-    {
+        || crate::gpu_upload::uploads_pending() > 0;
+    if building && (*n == 1 || !view.moves()) {
         *n = 0;
         return;
     }
@@ -440,11 +445,31 @@ fn shot_tour(
     }
 }
 
-/// Точка обхода: имя, время суток (с; `None` — как идёт) и камера.
+/// Точка обхода: имя, время суток (с; `None` — как идёт), камера, её скорость по земле (м/с) и поворот
+/// (радиан в секунду).
 struct TourView {
     name: String,
     at: Option<f64>,
     tf: Transform,
+    speed: Vec2,
+    turn: f32,
+}
+
+impl TourView {
+    fn moves(&self) -> bool {
+        self.speed != Vec2::ZERO || self.turn != 0.0
+    }
+
+    /// Камера через `t` секунд после старта: на той же высоте над землёй.
+    fn camera(&self, t: f32) -> Transform {
+        if !self.moves() {
+            return self.tf;
+        }
+        let from = self.tf.translation;
+        let to = from.xz() + self.speed * t;
+        let climb = crate::level::ground_y(to.x, to.y) - crate::level::ground_y(from.x, from.z);
+        Transform::from_translation(Vec3::new(to.x, from.y + climb, to.y)).with_rotation(Quat::from_rotation_y(self.turn * t) * self.tf.rotation)
+    }
 }
 
 /// Точки обхода: `MRPG_TOUR` или, если там `@файл`, — из файла (по точке на строку или через `;`):
@@ -465,6 +490,10 @@ fn tour_view(v: &str) -> Option<TourView> {
         None => (name, None),
     };
     let name = name.trim().to_string();
+    let (cam, go) = cam.split_once('>').unwrap_or((cam, ""));
+    let go: Vec<f32> = go.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    let speed = go.get(..2).map_or(Vec2::ZERO, Vec2::from_slice);
+    let turn = go.get(2).map_or(0.0, |d| d.to_radians());
     // `имя:@место,dx,dy,dz,tx,ty,tz` — камера и цель относительно точки из `places()`.
     if let Some(rest) = cam.strip_prefix('@') {
         let t: Vec<&str> = rest.split(',').map(str::trim).collect();
@@ -474,7 +503,7 @@ fn tour_view(v: &str) -> Option<TourView> {
             return None;
         }
         let tf = Transform::from_translation(p + Vec3::new(d[0], d[1], d[2])).looking_at(p + Vec3::new(d[3], d[4], d[5]), Vec3::Y);
-        return Some(TourView { name, at, tf });
+        return Some(TourView { name, at, tf, speed, turn });
     }
     let t: Vec<&str> = cam.split(',').map(str::trim).collect();
     let mut f: Vec<f32> = t.iter().filter_map(|t| t.trim_start_matches('g').parse().ok()).collect();
@@ -488,7 +517,7 @@ fn tour_view(v: &str) -> Option<TourView> {
         }
     }
     let tf = Transform::from_xyz(f[0], f[1], f[2]).looking_at(Vec3::new(f[3], f[4], f[5]), Vec3::Y);
-    Some(TourView { name, at, tf })
+    Some(TourView { name, at, tf, speed, turn })
 }
 
 /// Кадры (с) на точке обхода.

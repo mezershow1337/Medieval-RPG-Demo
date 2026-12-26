@@ -542,14 +542,15 @@ impl MaterialCensus<'_, '_> {
 #[derive(Default)]
 struct Acc {
     secs: f32,
-    /// Все кадры, мс.
+    /// Все кадры, мс: от показа до показа.
     times: Vec<f32>,
-    /// Части мира в каждом из них.
-    parts: Vec<[f32; 3]>,
+    /// Кадры мира по порядку: весь, от начала до начала следующего, и его части, мс. Долгий кадр мира виден на
+    /// экране двумя кадрами позже, так что с `times` они не совпадают.
+    world: Vec<(f32, [f32; 3])>,
     main: [f32; 3],
-    /// Части прошлого кадра мира: `delta_secs` — про него, а отметки уже про этот.
-    prev: [f32; 3],
-    /// Худший кадр, мс, и части мира в нём.
+    /// Начало прошлого кадра мира (мкс) и его части: сейчас идёт уже следующий.
+    prev: (u64, [f32; 3]),
+    /// Худший кадр мира, мс, и части в нём.
     worst: (f32, [f32; 3]),
     header: bool,
     dumped: bool,
@@ -575,19 +576,20 @@ fn write_report(
     parts: PartCensus,
     mut acc: Local<Acc>,
 ) {
-    let prev = std::mem::replace(&mut acc.prev, laps(&MAIN));
+    let start = MAIN[0].load(Ordering::Relaxed);
+    let (since, parts_of_last) = std::mem::replace(&mut acc.prev, (start, laps(&MAIN)));
     if own_frame() {
         OWN_FRAMES.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    let ms = time.delta_secs() * 1000.0;
-    if ms > acc.worst.0 {
-        acc.worst = (ms, prev);
+    let world = (start.saturating_sub(since) as f32 / 1000.0, parts_of_last);
+    if world.0 > acc.worst.0 {
+        acc.worst = world;
     }
     acc.secs += time.delta_secs();
-    acc.times.push(ms);
-    acc.parts.push(prev);
-    acc.main.iter_mut().zip(prev).for_each(|(s, v)| *s += v);
+    acc.times.push(time.delta_secs() * 1000.0);
+    acc.world.push(world);
+    acc.main.iter_mut().zip(world.1).for_each(|(s, v)| *s += v);
     let place = {
         let mut place = PLACE.lock().unwrap_or_else(|e| e.into_inner());
         match &*place {
@@ -596,7 +598,7 @@ fn write_report(
             Place::Stay => return,
             Place::Start => {
                 *place = Place::Stay;
-                *acc = Acc { header: acc.header, dumped: acc.dumped, ..default() };
+                *acc = Acc { header: acc.header, dumped: acc.dumped, prev: acc.prev, ..default() };
                 *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = RenderFrames::NONE;
                 crate::cascade_turns::take_drawn();
                 gpu_gaps_lines();
@@ -613,9 +615,9 @@ fn write_report(
     let store = &*store;
     let render = std::mem::replace(&mut *RENDER_FRAMES.lock().unwrap_or_else(|e| e.into_inner()), RenderFrames::NONE);
     let render_mean = render.sum.map(|v| v / render.count.max(1) as f32);
-    let slow = slow_frames("мир", &acc.times, |i| {
-        let own: f32 = acc.parts[i].iter().sum();
-        format!("сам {own:.1}, ждал {:.1}", acc.times[i] - own)
+    let slow = slow_frames("мир", &acc.world.iter().map(|w| w.0).collect::<Vec<_>>(), |i| {
+        let (whole, [before, update, after]) = acc.world[i];
+        format!("Update {update:.1}, PostUpdate {after:.1}, ждал {:.1}", whole - before - update - after)
     }) + &slow_frames("отрисовка", &render.all.iter().map(|f| f.0).collect::<Vec<_>>(), |i| {
         let (_, part, ms) = render.all[i];
         format!("{} {ms:.1}", RENDER_NAMES[part])
@@ -754,7 +756,7 @@ fn write_report(
         }
     }
     let (header, dumped) = (acc.header, acc.dumped);
-    *acc = Acc { header, dumped, ..default() };
+    *acc = Acc { header, dumped, prev: acc.prev, ..default() };
     own_work();
     WANT_DRAWS.store(true, Ordering::Relaxed);
 }
