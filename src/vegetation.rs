@@ -1238,6 +1238,17 @@ pub fn grass_allowed(x: f32, z: f32, y: f32, colliders: &crate::collision::Level
     !colliders.box_over(x, z, y + 1.0, y + 5.0)
 }
 
+/// Очертания пучков в атласе травы: ряды карточки снизу вверх — высота и границы по ширине, в долях
+/// клетки атласа. Раньше карточкой была вся клетка, а в углах и над низкой дерниной травинок нет:
+/// видеокарта перебирала эти точки впустую — у дернины почти половину. Что ни одна травинка не
+/// обрезана (и на мелких мипах тоже), проверяет `grass_cards_keep_every_blade`.
+const GRASS_OUTLINE: [[(f32, f32, f32); 3]; 4] = [
+    [(0.0, 0.0, 1.0), (0.5, 0.0, 1.0), (0.928, 0.0, 0.951)],
+    [(0.0, 0.059, 0.652), (0.5, 0.195, 1.0), (0.956, 0.427, 1.0)],
+    [(0.0, 0.12, 0.949), (0.5, 0.07, 0.965), (0.927, 0.488, 0.557)],
+    [(0.0, 0.0, 1.0), (0.5, 0.0, 1.0), (0.586, 0.232, 0.951)],
+];
+
 /// Меш травы на участке: скрещённые карточки с пучками из атласа (луговой пучок, ковыль,
 /// разнотравье, низкая дернина — tools/vegetation/build_grass_atlas.py). На одной карточке
 /// десятки тонких травин, поэтому ковёр густой и мелкий, а треугольников на порядок меньше,
@@ -1356,10 +1367,10 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
                 // Полосы низкой дернины не сходятся в одной точке: сверху пучок выглядел
                 // «звездой» из скрещённых лент, а так они лежат вразброс, как кочки.
                 let off = if cell == 3 { Vec3::new(-a.sin(), 0.0, a.cos()) * (hash2(gx + 5 * q, gz - 2 * q, 13) - 0.5) * 0.7 } else { Vec3::ZERO };
-                let start = pos.len() as u32;
-                for row in 0..3 {
+                // Полоса карточки: три ряда по две вершины, изогнутая назад.
+                let strip: [[Vec3; 2]; 3] = std::array::from_fn(|row| {
                     let t = row as f32 * 0.5;
-                    for (side, u) in [(-0.5f32, 0.0f32), (0.5, 1.0)] {
+                    [-0.5f32, 0.5].map(|side| {
                         let px = x + off.x + dir.x * side * w + back.x * t * t;
                         let pz = z + off.z + dir.z * side * w + back.z * t * t;
                         // Низ карточки идёт по нарисованной земле, по её треугольникам: посаженный
@@ -1370,15 +1381,30 @@ fn grass_chunk(k: (i32, i32), dense: bool, colliders: &crate::collision::LevelCo
                         // проплешина) он лежал тёмной полосой с прямым нижним краем — «ямкой» под
                         // каждым пучком. Самый низ прячем в землю, остальной комель высветляем.
                         let root = if cell == 3 { 0.16 } else { 0.11 };
-                        pos.push([px, gy - 0.04 + h * (t - root * (1.0 - t)), pz]);
+                        Vec3::new(px, gy - 0.04 + h * (t - root * (1.0 - t)), pz)
+                    })
+                });
+                // Высветление и гибкость ряда полосы.
+                let lift = |row: usize| 1.0 + (if cell == 3 { 0.75 } else { 0.5 }) * (1.0 - row as f32 * 0.5).powi(2);
+                let flex = |row: usize| (row as f32 * 0.5).powf(1.5) * (h / 0.5).min(1.5);
+                let start = pos.len() as u32;
+                // Сама карточка — вырезка из полосы по очертанию пучка: травинки на тех же местах.
+                for (t, left, right) in GRASS_OUTLINE[cell] {
+                    let row = usize::from(t >= 0.5);
+                    let k = t * 2.0 - row as f32;
+                    let lift = lift(row) + (lift(row + 1) - lift(row)) * k;
+                    // Ветер гнёт траву по квадрату гибкости: по нему и смешиваем.
+                    let flex = (flex(row).powi(2) * (1.0 - k) + flex(row + 1).powi(2) * k).sqrt();
+                    for uu in if flip { [right, left] } else { [left, right] } {
+                        let side = if flip { 1.0 - uu } else { uu };
+                        let at = |row: usize| strip[row][0].lerp(strip[row][1], side);
+                        pos.push(at(row).lerp(at(row + 1), k).to_array());
                         // Нормаль вверх — трава освещается мягко, как ковёр, а не как забор.
                         let nn = (Vec3::Y + Vec3::new(-a.sin(), 0.0, a.cos()) * 0.2).normalize();
                         nrm.push(nn.to_array());
-                        let lift = 1.0 + (if cell == 3 { 0.75 } else { 0.5 }) * (1.0 - t) * (1.0 - t);
                         col.push([c.x * lift, c.y * lift, c.z * lift, 1.0]);
-                        let uu = if flip { 1.0 - u } else { u };
                         uv0.push([cu + 0.006 + uu * 0.488, cv + 0.497 - t * 0.49]);
-                        uv1.push([t.powf(1.5) * (h / 0.5).min(1.5), phase]);
+                        uv1.push([flex, phase]);
                     }
                 }
                 for row in 0..2 {
@@ -1438,6 +1464,44 @@ mod tests {
             assert!(root.join(format!("textures/vegetation/{a}_atlas.png")).exists());
         }
         assert!(root.join("models/vegetation/herbs.glb").exists(), "нет herbs.glb");
+    }
+
+    /// Карточки травы обрезаны по очертаниям пучков ([`GRASS_OUTLINE`]) — и ни одна травинка не
+    /// задета: точка карточки, где выборка из атласа может быть непрозрачной (на любом мипе, который
+    /// бывает на экране), лежит внутри очертания.
+    #[test]
+    fn grass_cards_keep_every_blade() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/textures/vegetation/grass_atlas.png");
+        let img = Image::from_buffer(&std::fs::read(path).unwrap(), ImageType::Extension("png"), CompressedImageFormats::NONE, true, ImageSampler::Default, RenderAssetUsages::all()).unwrap();
+        let mut img = img.convert(bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb).unwrap();
+        crate::textures::generate_mips(&mut img, false);
+        keep_alpha_coverage(&mut img, 0.45);
+        let data = img.data.unwrap();
+        let (mut n, mut at) = (img.texture_descriptor.size.width as usize, 0);
+        // На мипах мельче восьми точек на пучок карточка меньше точки экрана.
+        while n >= 16 {
+            for (i, px) in data[at..at + n * n * 4].chunks_exact(4).enumerate() {
+                if px[3] as f32 / 255.0 <= 0.42 {
+                    continue;
+                }
+                let (x, y) = (i % n, i / n);
+                let cell = x * 2 / n + y * 2 / n * 2;
+                let (cu, cv) = ((cell % 2) as f32 * 0.5, (cell / 2) as f32 * 0.5);
+                // Непрозрачная точка картинки видна в выборках не дальше одной точки от неё.
+                for (dx, dy) in [(-0.5, -0.5), (1.5, -0.5), (-0.5, 1.5), (1.5, 1.5)] {
+                    let u = (((x as f32 + dx) / n as f32 - cu - 0.006) / 0.488).clamp(0.0, 1.0);
+                    let t = ((cv + 0.497 - (y as f32 + dy) / n as f32) / 0.49).clamp(0.0, 1.0);
+                    let rows = &GRASS_OUTLINE[cell];
+                    assert!(t <= rows[2].0 + 2e-3, "пучок {cell}, {n} точек: травинка на высоте {t} срезана");
+                    let ((t0, l0, r0), (t1, l1, r1)) = if t < rows[1].0 { (rows[0], rows[1]) } else { (rows[1], rows[2]) };
+                    let k = ((t - t0) / (t1 - t0)).min(1.0);
+                    let (left, right) = (l0 + (l1 - l0) * k, r0 + (r1 - r0) * k);
+                    assert!(left <= u + 2e-3 && u - 2e-3 <= right, "пучок {cell}, {n} точек: травинка в ({u}, {t}) вне {left}..{right}");
+                }
+            }
+            at += n * n * 4;
+            n /= 2;
+        }
     }
 
     /// В herbs.glb есть сетки всех видов трав из [`HERBS`] (по два варианта).
