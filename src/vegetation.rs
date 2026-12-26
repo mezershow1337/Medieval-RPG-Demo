@@ -103,6 +103,11 @@ impl MaterialExtension for FoliageExt {
             .fragment
             .as_ref()
             .is_some_and(|f| !f.shader_defs.iter().any(|d| matches!(d, bevy::shader::ShaderDefVal::Bool(name, true) if name == "PREPASS_PIPELINE")));
+        if main_pass && let Some(fragment) = descriptor.fragment.as_mut() {
+            // Каждая точка листвы идёт через расчёт света Bevy, и тень солнца для свечения дымки там уже
+            // прочитана (как у поверхностей, `graphics.rs`).
+            fragment.shader_defs.push("FOG_SHADOW_FROM_LIGHT".into());
+        }
         if main_pass
             && key.mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::MAY_DISCARD)
             && !crate::bevy_shaders::as_in_bevy(crate::bevy_shaders::LEAF_SWITCH)
@@ -413,6 +418,10 @@ fn fill_of(kind: PlantKind) -> f32 {
 }
 
 fn foliage_material(base: StandardMaterial, kind: WindKind) -> FoliageMaterial {
+    // Шейдер листвы не ждёт здесь ни металла, ни своего свечения, ни толщины, ни полупрозрачности
+    // (foliage.wesl).
+    debug_assert!(base.metallic == 0.0 && base.emissive == LinearRgba::BLACK && base.thickness == 0.0);
+    debug_assert!(matches!(base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)));
     let (s, flutter, flex) = wind_of(kind);
     ExtendedMaterial { base, extension: FoliageExt { wind: Vec4::new(0.0, s, flutter, 0.0), dir: Vec4::new(0.8, 0.45, flex, 0.0), shade: Vec4::ZERO } }
 }
